@@ -1,0 +1,15 @@
+# Rust build output
+/target/
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Local Claude Code files and AI-generated docs (not tracked)
+CLAUDE.md
+**/CLAUDE.md
+.claude/settings.local.json
+/doc/

@@ -1,0 +1,11 @@
+[package]
+name = "rust-pane"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Cross-platform (Windows/macOS) dual-pane desktop file manager"
+publish = false
+
+[dependencies]
+# GUI framework: egui + native window/render backend. Chosen in project brief.
+eframe = "0.32"
