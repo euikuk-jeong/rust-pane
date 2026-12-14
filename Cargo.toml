@@ -4,8 +4,26 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Cross-platform (Windows/macOS) dual-pane desktop file manager"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/euikuk-jeong/rust-pane"
 publish = false
 
 [dependencies]
 # GUI framework: egui + native window/render backend. Chosen in project brief.
 eframe = "0.32"
+# Settings (de)serialization. Alternative: hand-written parser (error-prone).
+serde = { version = "1.0.230", features = ["derive"] }
+# Settings file format, human-editable. Alternatives: RON via eframe storage
+# (not friendly to hand-edit), JSON (no comments).
+toml = "1.2.3"
+# OS-standard config directory (%APPDATA%, ~/Library/Application Support).
+# Alternative: `dirs` (lower level, same author) or per-OS env lookups.
+directories = "6.0.0"
+# NFC normalization for name comparison (macOS returns NFD Hangul).
+# Alternative: `icu_normalizer` (heavier).
+unicode-normalization = "0.1.26"
+
+[dev-dependencies]
+# Real temp directories for file system tests. Alternative: manual dirs in
+# std::env::temp_dir (no automatic cleanup).
+tempfile = "3.27.0"

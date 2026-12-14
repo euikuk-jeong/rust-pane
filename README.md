@@ -33,8 +33,10 @@ cargo test
 
 ```text
 src/
-├── main.rs        # entry point, window setup
+├── main.rs        # entry point, window setup (thin launcher)
+├── lib.rs         # library target, reachable from tests/
 ├── app/           # UI state and screen composition
+├── config.rs      # settings file (TOML, OS config dir)
 ├── filesystem/    # file listing and operations (GUI-independent)
 └── platform/      # OS-specific differences
 ```
@@ -47,3 +49,19 @@ Integration tests go in `tests/` when the first one is added.
 |---------|-------|-----|-------|
 | Windows | not verified yet | not verified yet | |
 | macOS   | not verified yet | not verified yet | |
+
+CI runs `fmt`, `clippy` and `test` on Linux, Windows and macOS for every pull
+request. Linux is a development build target only, not a supported platform.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in the work by you, as defined in the Apache-2.0 license, shall be
+dual licensed as above, without any additional terms or conditions.
