@@ -1,9 +1,7 @@
 // Hide the console window on Windows release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod app;
-mod filesystem;
-mod platform;
+use rust_pane::app;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
