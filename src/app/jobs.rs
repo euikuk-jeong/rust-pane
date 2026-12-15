@@ -32,6 +32,8 @@ pub enum JobResult {
         index: usize,
         exists: bool,
     },
+    /// Volumes for the sidebar and drive tabs.
+    Volumes { generation: u64, list: Vec<PathBuf> },
 }
 
 pub struct Jobs {

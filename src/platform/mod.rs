@@ -4,6 +4,9 @@
 //! Add code here only when a real OS difference appears. Linux is a
 //! development target only and follows the macOS (Unix) rules.
 
+pub mod fonts;
+pub mod volumes;
+
 use std::ffi::OsStr;
 use std::fs::Metadata;
 

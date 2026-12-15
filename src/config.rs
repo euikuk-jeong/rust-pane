@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::filesystem::sort::SortOrder;
+
 /// Current settings schema version.
 pub const CURRENT_VERSION: u32 = 1;
 
@@ -28,14 +30,38 @@ pub enum Theme {
     Dark,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// UI zoom (`Cmd/Ctrl + +/-/0`) range kept on load.
+pub const ZOOM_RANGE: (f32, f32) = (0.5, 3.0);
+/// Sidebar width drag range in points.
+pub const SIDEBAR_WIDTH_RANGE: (f32, f32) = (160.0, 320.0);
+/// Left pane share of the pane area.
+pub const SPLIT_RANGE: (f32, f32) = (0.15, 0.85);
+
+/// Settings file contents. Paths are stored as UTF-8 strings: a path that
+/// is not valid UTF-8 is left out when saving (see [`Settings::storable`]).
+///
+/// Window position and last paths are device-specific (left out of the
+/// M4 export); the rest is preference.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub version: u32,
     pub theme: Theme,
     pub show_hidden: bool,
     pub show_sidebar: bool,
+    /// Default: on for Windows, off for macOS (the sidebar lists volumes).
     pub show_drive_tabs: bool,
+    pub zoom: f32,
+    pub sidebar_width: f32,
+    /// Left pane share of the pane area; double-click on the divider = 0.5.
+    pub split: f32,
+    /// 0 left, 1 right.
+    pub active_pane: usize,
+    pub favorites: Vec<PathBuf>,
+    // Tables last: TOML puts plain values of a table before its sub-tables.
+    pub window: Option<WindowGeometry>,
+    /// Left, then right. Missing entries start at the home folder.
+    pub panes: Vec<PaneSettings>,
 }
 
 impl Default for Settings {
@@ -45,13 +71,107 @@ impl Default for Settings {
             theme: Theme::System,
             show_hidden: false,
             show_sidebar: true,
-            show_drive_tabs: true,
+            show_drive_tabs: cfg!(windows),
+            zoom: 1.0,
+            sidebar_width: 200.0,
+            split: 0.5,
+            active_pane: 0,
+            favorites: Vec::new(),
+            window: None,
+            panes: Vec::new(),
         }
     }
 }
 
+/// Window size and position in OS logical points (zoom not applied).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowGeometry {
+    pub width: f32,
+    pub height: f32,
+    /// Outer position; not known on every platform (Wayland).
+    pub x: Option<f32>,
+    pub y: Option<f32>,
+    pub maximized: bool,
+}
+
+impl Default for WindowGeometry {
+    fn default() -> Self {
+        Self {
+            width: 1100.0,
+            height: 700.0,
+            x: None,
+            y: None,
+            maximized: false,
+        }
+    }
+}
+
+/// One pane's last state. History is per pane (shared by its tabs).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PaneSettings {
+    pub path: Option<PathBuf>,
+    pub sort: SortOrder,
+    /// Back stack, oldest first.
+    pub back: Vec<PathBuf>,
+    /// Forward stack, oldest first.
+    pub forward: Vec<PathBuf>,
+    /// Recent folders, newest first.
+    pub recent: Vec<PathBuf>,
+}
+
+impl Settings {
+    /// Out-of-range or non-finite numbers (hand edits) replaced by the
+    /// nearest allowed value, or the default when not a number.
+    pub fn sanitized(mut self) -> Self {
+        let d = Self::default();
+        self.zoom = clamp_or(self.zoom, ZOOM_RANGE, d.zoom);
+        self.sidebar_width = clamp_or(self.sidebar_width, SIDEBAR_WIDTH_RANGE, d.sidebar_width);
+        self.split = clamp_or(self.split, SPLIT_RANGE, d.split);
+        if self.active_pane > 1 {
+            self.active_pane = 0;
+        }
+        if let Some(w) = self.window.as_mut() {
+            let dw = WindowGeometry::default();
+            w.width = clamp_or(w.width, (800.0, 16384.0), dw.width);
+            w.height = clamp_or(w.height, (500.0, 16384.0), dw.height);
+            w.x = w.x.filter(|v| v.is_finite());
+            w.y = w.y.filter(|v| v.is_finite());
+        }
+        self
+    }
+
+    /// A copy without paths TOML cannot hold (not valid UTF-8): a pane
+    /// whose path is dropped starts at home next time.
+    pub fn storable(&self) -> Self {
+        let mut s = self.clone();
+        s.favorites.retain(|p| is_storable(p));
+        for pane in &mut s.panes {
+            pane.path = pane.path.take().filter(|p| is_storable(p));
+            for list in [&mut pane.back, &mut pane.forward, &mut pane.recent] {
+                list.retain(|p| is_storable(p));
+            }
+        }
+        s
+    }
+}
+
+fn clamp_or(v: f32, (lo, hi): (f32, f32), default: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        default
+    }
+}
+
+/// Whether `path` can be written to the settings file.
+pub fn is_storable(path: &Path) -> bool {
+    path.to_str().is_some()
+}
+
 /// Result of a successful parse.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Parsed {
     pub settings: Settings,
     /// Top-level keys the current version does not know, sorted.
@@ -96,15 +216,18 @@ pub fn parse(text: &str) -> Result<Parsed, ConfigError> {
         .cloned()
         .collect();
     unknown_keys.sort();
-    let settings = Settings::deserialize(table).map_err(ConfigError::Parse)?;
+    let settings = Settings::deserialize(table)
+        .map_err(ConfigError::Parse)?
+        .sanitized();
     Ok(Parsed {
         settings,
         unknown_keys,
     })
 }
 
+/// Paths that are not valid UTF-8 are left out (see [`Settings::storable`]).
 pub fn to_toml(settings: &Settings) -> String {
-    toml::to_string(settings).expect("Settings always serializes to TOML")
+    toml::to_string(&settings.storable()).expect("storable settings always serialize to TOML")
 }
 
 /// Reads and parses `path`. `Ok(None)` if the file does not exist.
@@ -175,8 +298,12 @@ pub fn load_at_startup(path: &Path) -> Startup {
 }
 
 fn known_keys() -> Vec<String> {
-    let table: toml::Table =
-        toml::from_str(&to_toml(&Settings::default())).expect("default settings round-trip");
+    // Every optional key filled, or `None` fields would count as unknown.
+    let sample = Settings {
+        window: Some(WindowGeometry::default()),
+        ..Settings::default()
+    };
+    let table: toml::Table = toml::from_str(&to_toml(&sample)).expect("settings round-trip");
     table.keys().cloned().collect()
 }
 
@@ -215,6 +342,97 @@ mod tests {
         let parsed = parse(&to_toml(&s)).unwrap();
         assert_eq!(parsed.settings, s);
         assert!(parsed.unknown_keys.is_empty());
+    }
+
+    fn full_sample() -> Settings {
+        use crate::filesystem::sort::SortKey;
+        Settings {
+            theme: Theme::Dark,
+            zoom: 1.25,
+            sidebar_width: 240.0,
+            split: 0.4,
+            active_pane: 1,
+            favorites: vec![PathBuf::from("/home/u/작업"), PathBuf::from("/tmp")],
+            window: Some(WindowGeometry {
+                width: 1280.0,
+                height: 800.0,
+                x: Some(-1200.0),
+                y: Some(40.0),
+                maximized: true,
+            }),
+            panes: vec![
+                PaneSettings {
+                    path: Some(PathBuf::from("/home/u/漢字")),
+                    sort: SortOrder {
+                        key: SortKey::Size,
+                        descending: true,
+                    },
+                    back: vec![PathBuf::from("/a"), PathBuf::from("/b")],
+                    forward: vec![PathBuf::from("/c")],
+                    recent: vec![PathBuf::from("/home/u/漢字"), PathBuf::from("/b")],
+                },
+                PaneSettings::default(),
+            ],
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn full_settings_round_trip() {
+        let s = full_sample();
+        let parsed = parse(&to_toml(&s)).unwrap();
+        assert_eq!(parsed.settings, s);
+        assert!(parsed.unknown_keys.is_empty());
+    }
+
+    #[test]
+    fn window_and_panes_are_known_keys() {
+        let parsed =
+            parse("[window]\nwidth = 900.0\nheight = 600.0\n\n[[panes]]\npath = \"/x\"\n").unwrap();
+        assert!(parsed.unknown_keys.is_empty());
+        assert_eq!(parsed.settings.window.unwrap().width, 900.0);
+        assert_eq!(parsed.settings.panes[0].path, Some(PathBuf::from("/x")));
+    }
+
+    #[test]
+    fn out_of_range_numbers_are_clamped() {
+        let text = "zoom = 10.0\nsidebar_width = 5.0\nsplit = nan\nactive_pane = 7\n\
+                    [window]\nwidth = 10.0\nheight = inf\nx = nan\n";
+        let s = parse(text).unwrap().settings;
+        assert_eq!(s.zoom, ZOOM_RANGE.1);
+        assert_eq!(s.sidebar_width, SIDEBAR_WIDTH_RANGE.0);
+        assert_eq!(s.split, 0.5);
+        assert_eq!(s.active_pane, 0);
+        let w = s.window.unwrap();
+        assert_eq!(w.width, 800.0);
+        assert_eq!(w.height, WindowGeometry::default().height);
+        assert_eq!(w.x, None);
+    }
+
+    #[test]
+    fn bad_sort_key_is_parse_error() {
+        assert!(matches!(
+            parse("[[panes]]\nsort = { key = \"color\" }\n"),
+            Err(ConfigError::Parse(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_paths_are_left_out_when_saving() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let bad = PathBuf::from(OsStr::from_bytes(b"/tmp/\xFF\xFE"));
+        let mut s = full_sample();
+        s.favorites.push(bad.clone());
+        s.panes[0].path = Some(bad.clone());
+        s.panes[0].recent.insert(0, bad.clone());
+
+        let back = parse(&to_toml(&s)).unwrap().settings;
+
+        assert_eq!(back.favorites, full_sample().favorites);
+        assert_eq!(back.panes[0].path, None);
+        assert_eq!(back.panes[0].recent, full_sample().panes[0].recent);
     }
 
     #[test]

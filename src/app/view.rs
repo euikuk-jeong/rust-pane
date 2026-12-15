@@ -7,6 +7,9 @@ use eframe::egui::{
     TextFormat, TextStyle, Ui, Vec2, text::LayoutJob,
 };
 
+use std::path::{Path, PathBuf};
+
+use super::layout;
 use super::pane::{LoadState, Row, TabState};
 use super::path_bar::{self, PathBarEvent, PathEdit};
 use super::theme::Palette;
@@ -23,6 +26,7 @@ pub struct PaneOutput {
     pub double_clicked_row: Option<usize>,
     pub clicked_empty: bool,
     pub sort_clicked: Option<SortKey>,
+    pub drive_clicked: Option<PathBuf>,
     /// Full rows that fit in the list (for PageUp/PageDown).
     pub page_rows: usize,
     pub path_events: Vec<PathBarEvent>,
@@ -40,6 +44,7 @@ impl Default for PaneOutput {
             double_clicked_row: None,
             clicked_empty: false,
             sort_clicked: None,
+            drive_clicked: None,
             page_rows: 1,
             path_events: Vec::new(),
             path_bar_rect: Rect::NOTHING,
@@ -74,6 +79,7 @@ pub fn pane_ui(
     id: Id,
     tab: &mut TabState,
     edit: Option<&mut PathEdit>,
+    drives: Option<&[(PathBuf, String)]>,
     active: bool,
     pal: &Palette,
 ) -> PaneOutput {
@@ -88,6 +94,9 @@ pub fn pane_ui(
         .inner_margin(2.0)
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
+            if let Some(drives) = drives {
+                drive_tabs(ui, drives, &tab.path, &mut out);
+            }
             let (events, rect) = path_bar::path_bar(ui, id, &tab.path, edit, active, pal);
             if events.contains(&PathBarEvent::Activated) {
                 out.interacted = true;
@@ -98,6 +107,25 @@ pub fn pane_ui(
             list(ui, id, tab, active, pal, &mut out);
         });
     out
+}
+
+/// One button per volume (path, label); the one holding the pane's folder
+/// is selected.
+fn drive_tabs(ui: &mut Ui, drives: &[(PathBuf, String)], current: &Path, out: &mut PaneOutput) {
+    let paths: Vec<PathBuf> = drives.iter().map(|(p, _)| p.clone()).collect();
+    let selected = layout::best_match(&paths, current);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for (i, (drive, label)) in drives.iter().enumerate() {
+            let resp = ui
+                .add(egui::Button::selectable(selected == Some(i), label.as_str()).small())
+                .on_hover_text(name::display(drive.as_os_str()));
+            if resp.clicked() {
+                out.drive_clicked = Some(drive.clone());
+                out.interacted = true;
+            }
+        }
+    });
 }
 
 fn header(ui: &mut Ui, id: Id, tab: &TabState, pal: &Palette, out: &mut PaneOutput) {

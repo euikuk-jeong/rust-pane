@@ -1,0 +1,201 @@
+//! Status bar: `active pane info | message | jobs + ⚙`.
+//!
+//! One message at a time, by priority: quick search > error > info >
+//! listing state. Errors stay until the next key or click.
+
+use eframe::egui;
+
+use super::pane::LoadState;
+use super::theme::Palette;
+use crate::config::Theme;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Normal,
+    Weak,
+    Warn,
+    Error,
+}
+
+/// Temporary message; cleared by the next key or click.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub text: String,
+    pub error: bool,
+}
+
+/// Quick search as the status bar shows it.
+pub struct Search<'a> {
+    pub text: &'a str,
+    pub failed: bool,
+}
+
+/// The middle message, by priority.
+pub fn message(
+    search: Option<Search<'_>>,
+    notice: Option<&Notice>,
+    load: &LoadState,
+    skipped: usize,
+) -> Option<(String, Tone)> {
+    if let Some(s) = search {
+        return Some(if s.failed {
+            (format!("검색: {}▏ 일치 없음", s.text), Tone::Error)
+        } else {
+            (format!("검색: {}▏", s.text), Tone::Normal)
+        });
+    }
+    if let Some(n) = notice {
+        let tone = if n.error { Tone::Error } else { Tone::Weak };
+        return Some((n.text.clone(), tone));
+    }
+    match load {
+        LoadState::Loading => Some(("불러오는 중…".into(), Tone::Weak)),
+        LoadState::Failed { message, .. } => Some((format!("오류: {message}"), Tone::Error)),
+        LoadState::Ready if skipped > 0 => {
+            Some((format!("항목 {skipped}개를 읽지 못했습니다"), Tone::Warn))
+        }
+        LoadState::Ready => None,
+    }
+}
+
+/// Settings the ⚙ menu changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewPrefs {
+    pub theme: Theme,
+    pub show_hidden: bool,
+    pub show_sidebar: bool,
+    pub show_drive_tabs: bool,
+}
+
+/// Draws the bar; `prefs` is changed by the ⚙ menu.
+pub fn status_bar(
+    ui: &mut egui::Ui,
+    info: &str,
+    msg: Option<(String, Tone)>,
+    prefs: &mut ViewPrefs,
+    pal: &Palette,
+) {
+    let h = ui.spacing().interact_size.y;
+    let total = ui.available_width();
+    // The jobs area (M2) shares the right zone with ⚙.
+    let right_w = 160.0_f32.min(total * 0.25);
+    let left_w = (total * 0.3).min(360.0);
+    ui.horizontal(|ui| {
+        zone(ui, left_w, h, |ui| {
+            ui.add(egui::Label::new(info).truncate());
+        });
+        ui.separator();
+        let mid_w = (ui.available_width() - right_w).max(0.0);
+        zone(ui, mid_w, h, |ui| {
+            if let Some((text, tone)) = msg {
+                let color = match tone {
+                    Tone::Normal => pal.text_fg,
+                    Tone::Weak => pal.weak_fg,
+                    Tone::Warn => pal.warn_fg,
+                    Tone::Error => pal.error_fg,
+                };
+                let resp =
+                    ui.add(egui::Label::new(egui::RichText::new(&text).color(color)).truncate());
+                resp.on_hover_text(text);
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.menu_button("⚙", |ui| prefs_menu(ui, prefs))
+                .response
+                .on_hover_text("보기 설정");
+            if prefs.show_hidden {
+                ui.label(egui::RichText::new("숨김 표시").color(pal.weak_fg));
+            }
+        });
+    });
+}
+
+fn zone(ui: &mut egui::Ui, w: f32, h: f32, add: impl FnOnce(&mut egui::Ui)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(w, h),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_width(w);
+            add(ui);
+        },
+    );
+}
+
+fn prefs_menu(ui: &mut egui::Ui, prefs: &mut ViewPrefs) {
+    ui.label("테마");
+    ui.radio_value(&mut prefs.theme, Theme::System, "시스템 설정 따름");
+    ui.radio_value(&mut prefs.theme, Theme::Light, "라이트");
+    ui.radio_value(&mut prefs.theme, Theme::Dark, "다크");
+    ui.separator();
+    ui.checkbox(&mut prefs.show_sidebar, "사이드바");
+    ui.checkbox(&mut prefs.show_drive_tabs, "드라이브 탭");
+    ui.checkbox(&mut prefs.show_hidden, "숨김 파일 표시");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    fn err(text: &str) -> Notice {
+        Notice {
+            text: text.into(),
+            error: true,
+        }
+    }
+
+    #[test]
+    fn search_beats_notice_and_load_state() {
+        let n = err("열 수 없습니다");
+        let s = Search {
+            text: "ab",
+            failed: false,
+        };
+        let got = message(Some(s), Some(&n), &LoadState::Loading, 0);
+        assert_eq!(got, Some(("검색: ab▏".into(), Tone::Normal)));
+    }
+
+    #[test]
+    fn failed_search_is_error_with_words() {
+        let s = Search {
+            text: "zz",
+            failed: true,
+        };
+        let (text, tone) = message(Some(s), None, &LoadState::Ready, 0).unwrap();
+        assert_eq!(tone, Tone::Error);
+        assert!(text.contains("일치 없음"));
+    }
+
+    #[test]
+    fn notice_beats_load_state() {
+        let n = Notice {
+            text: "경로를 복사했습니다".into(),
+            error: false,
+        };
+        let got = message(None, Some(&n), &LoadState::Loading, 3);
+        assert_eq!(got, Some(("경로를 복사했습니다".into(), Tone::Weak)));
+        assert_eq!(
+            message(None, Some(&err("x")), &LoadState::Ready, 0)
+                .unwrap()
+                .1,
+            Tone::Error
+        );
+    }
+
+    #[test]
+    fn load_state_messages() {
+        assert_eq!(message(None, None, &LoadState::Ready, 0), None);
+        assert_eq!(
+            message(None, None, &LoadState::Ready, 2).unwrap().1,
+            Tone::Warn
+        );
+        let failed = LoadState::Failed {
+            kind: io::ErrorKind::PermissionDenied,
+            message: "denied".into(),
+        };
+        assert_eq!(
+            message(None, None, &failed, 0),
+            Some(("오류: denied".into(), Tone::Error))
+        );
+    }
+}

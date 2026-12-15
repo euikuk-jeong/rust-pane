@@ -1,5 +1,5 @@
 //! Per-pane path history: back/forward stacks and a recent list.
-//! Shared by the pane's tabs. Saving to settings comes with M1-c.
+//! Shared by the pane's tabs. Saved in the settings file (not exported).
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -54,6 +54,32 @@ impl History {
 
     pub fn recent(&self) -> impl Iterator<Item = &PathBuf> {
         self.recent.iter()
+    }
+
+    /// Rebuilds history from the settings file: stacks oldest first, recent
+    /// newest first. Hand-edited lists are capped and de-duplicated.
+    pub fn from_saved(back: Vec<PathBuf>, forward: Vec<PathBuf>, recent: Vec<PathBuf>) -> Self {
+        let mut h = Self::default();
+        for path in back {
+            push_capped(&mut h.back, path);
+        }
+        for path in forward {
+            push_capped(&mut h.forward, path);
+        }
+        // Oldest first so the newest ends on top.
+        for path in recent.iter().rev() {
+            h.remember(path);
+        }
+        h
+    }
+
+    /// `(back, forward, recent)` in [`Self::from_saved`] order.
+    pub fn to_saved(&self) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
+        (
+            self.back.clone(),
+            self.forward.clone(),
+            self.recent.iter().cloned().collect(),
+        )
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -136,6 +162,38 @@ mod tests {
             h.recent().next(),
             Some(&p(&format!("/d{}", MAX_RECENT + 4)))
         );
+    }
+
+    #[test]
+    fn saved_round_trip_keeps_order() {
+        let mut h = History::default();
+        h.visit(&p("/a"), &p("/b"));
+        h.visit(&p("/b"), &p("/c"));
+        h.back(&p("/c"));
+        let (back, forward, recent) = h.to_saved();
+
+        let mut r = History::from_saved(back, forward, recent);
+
+        assert_eq!(r.to_saved(), h.to_saved());
+        assert_eq!(r.back(&p("/b")), Some(p("/a")));
+        assert_eq!(r.forward(&p("/a")), Some(p("/b")));
+        assert_eq!(r.forward(&p("/b")), Some(p("/c")));
+    }
+
+    #[test]
+    fn from_saved_caps_and_dedups_hand_edits() {
+        let many: Vec<_> = (0..MAX_STACK + 7).map(|i| p(&format!("/s{i}"))).collect();
+        let recent: Vec<_> = (0..MAX_RECENT + 3)
+            .map(|i| p(&format!("/r{i}")))
+            .chain([p("/r0")])
+            .collect();
+        let h = History::from_saved(many.clone(), Vec::new(), recent);
+        let (back, _, recent) = h.to_saved();
+        assert_eq!(back.len(), MAX_STACK);
+        assert_eq!(back.last(), many.last());
+        assert_eq!(recent.len(), MAX_RECENT);
+        // The duplicate at the end is older than its first place.
+        assert_eq!(recent.first(), Some(&p("/r0")));
     }
 
     #[test]

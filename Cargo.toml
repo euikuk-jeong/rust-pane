@@ -32,6 +32,13 @@ chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 # command (more code; `windows-sys` may still come in M3 for shell menus).
 open = "5.4.5"
 
+[target.'cfg(windows)'.dependencies]
+# Drive letters for the sidebar and drive tabs (`GetLogicalDrives`: a bit
+# mask, touches no drive, so a dead network drive cannot stall it).
+# Alternative: probe `A:\`..`Z:\` with `fs::metadata` (can hang per drive).
+# 0.61 is already in the tree via winit's dependencies.
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 # Real temp directories for file system tests. Alternative: manual dirs in
 # std::env::temp_dir (no automatic cleanup).

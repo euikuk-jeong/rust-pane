@@ -3,10 +3,14 @@
 
 use std::cmp::Ordering;
 
+use serde::{Deserialize, Serialize};
+
 use super::listing::Entry;
 use super::name;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+// Serialized into the settings file (per-pane sort).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SortKey {
     #[default]
     Name,
@@ -15,7 +19,8 @@ pub enum SortKey {
     Modified,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SortOrder {
     pub key: SortKey,
     pub descending: bool,
