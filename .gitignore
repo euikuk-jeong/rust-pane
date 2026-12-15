@@ -12,4 +12,5 @@ Thumbs.db
 CLAUDE.md
 **/CLAUDE.md
 .claude/settings.local.json
+/.claude/worktrees/
 /doc/
