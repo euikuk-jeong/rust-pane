@@ -1,0 +1,613 @@
+//! Pane and tab state: listing, cursor, selection. No egui here, so the
+//! rules can be unit-tested.
+//!
+//! Rows are what the list shows: an optional `..` row first, then the
+//! visible entries. The cursor is a row index; the selection is a set of
+//! names so it survives refresh and re-sorting.
+
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::filesystem::listing::{Entry, Listing};
+use crate::filesystem::sort::{self, SortKey, SortOrder};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadState {
+    Loading,
+    Ready,
+    Failed {
+        kind: io::ErrorKind,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Row<'a> {
+    Parent,
+    Entry(&'a Entry),
+}
+
+#[derive(Debug)]
+pub struct TabState {
+    pub path: PathBuf,
+    pub sort: SortOrder,
+    pub load: LoadState,
+    /// Id of the newest listing request; older results are dropped.
+    pub generation: u64,
+    /// Entries the OS reported but could not be read.
+    pub skipped: usize,
+    /// Sorted, hidden ones included.
+    entries: Vec<Entry>,
+    /// Indices into `entries` of the rows after the `..` row.
+    visible: Vec<usize>,
+    cursor: usize,
+    selection: HashSet<OsString>,
+    /// Name to put the cursor on when the next listing arrives.
+    focus_after_load: Option<OsString>,
+    /// Set when the cursor moved and the view should scroll to it.
+    pub scroll_to_cursor: bool,
+}
+
+impl TabState {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            sort: SortOrder::default(),
+            load: LoadState::Loading,
+            generation: 0,
+            skipped: 0,
+            entries: Vec::new(),
+            visible: Vec::new(),
+            cursor: 0,
+            selection: HashSet::new(),
+            focus_after_load: None,
+            scroll_to_cursor: true,
+        }
+    }
+
+    /// Starts showing `path`: clears the list and selection. After the
+    /// listing arrives the cursor goes to `focus` if given (e.g. the folder
+    /// we came out of), else to the first row.
+    pub fn navigate(&mut self, path: PathBuf, focus: Option<OsString>, generation: u64) {
+        self.path = path;
+        self.entries.clear();
+        self.visible.clear();
+        self.selection.clear();
+        self.cursor = 0;
+        self.skipped = 0;
+        self.focus_after_load = focus;
+        self.load = LoadState::Loading;
+        self.generation = generation;
+    }
+
+    /// Re-reads the same path, keeping list, cursor and selection until the
+    /// new listing replaces them.
+    pub fn refresh(&mut self, generation: u64) {
+        if self.focus_after_load.is_none() {
+            self.focus_after_load = self.cursor_entry().map(|e| e.name.clone());
+        }
+        self.generation = generation;
+        if self.load != LoadState::Ready {
+            self.load = LoadState::Loading;
+        }
+    }
+
+    /// Applies a finished listing. Returns `false` (and changes nothing) if
+    /// a newer request was made since.
+    pub fn apply(
+        &mut self,
+        generation: u64,
+        result: io::Result<Listing>,
+        show_hidden: bool,
+    ) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        match result {
+            Ok(listing) => {
+                let focus = self.focus_after_load.take();
+                self.path = listing.path;
+                self.entries = listing.entries;
+                self.skipped = listing.skipped;
+                sort::sort_entries(&mut self.entries, self.sort);
+                self.load = LoadState::Ready;
+                self.rebuild(show_hidden, focus);
+            }
+            Err(e) => {
+                self.focus_after_load = None;
+                self.entries.clear();
+                self.visible.clear();
+                self.selection.clear();
+                self.cursor = 0;
+                self.load = LoadState::Failed {
+                    kind: e.kind(),
+                    message: e.to_string(),
+                };
+            }
+        }
+        true
+    }
+
+    pub fn set_sort(&mut self, order: SortOrder, show_hidden: bool) {
+        let focus = self.cursor_entry().map(|e| e.name.clone());
+        self.sort = order;
+        sort::sort_entries(&mut self.entries, order);
+        self.rebuild(show_hidden, focus);
+    }
+
+    pub fn select_sort_key(&mut self, key: SortKey, show_hidden: bool) {
+        self.set_sort(self.sort.select(key), show_hidden);
+    }
+
+    /// Hidden entries that stop being visible are also deselected, so no
+    /// later operation acts on rows the user cannot see.
+    pub fn set_show_hidden(&mut self, show_hidden: bool) {
+        let focus = self.cursor_entry().map(|e| e.name.clone());
+        self.rebuild(show_hidden, focus);
+    }
+
+    /// Recomputes visible rows, drops selected names no longer visible, and
+    /// puts the cursor on `focus` (or keeps it in range).
+    fn rebuild(&mut self, show_hidden: bool, focus: Option<OsString>) {
+        let at_parent = self.has_parent_row() && self.cursor == 0 && focus.is_none();
+        let old_cursor = self.cursor;
+        self.visible = (0..self.entries.len())
+            .filter(|&i| show_hidden || !self.entries[i].hidden)
+            .collect();
+        let visible_names: HashSet<&OsString> = self
+            .visible
+            .iter()
+            .map(|&i| &self.entries[i].name)
+            .collect();
+        self.selection.retain(|n| visible_names.contains(n));
+        let found = focus.and_then(|name| self.row_of(&name));
+        self.cursor = match found {
+            Some(row) => row,
+            None if at_parent => 0,
+            None => old_cursor.min(self.row_count().saturating_sub(1)),
+        };
+        self.scroll_to_cursor = true;
+    }
+
+    fn row_of(&self, name: &OsString) -> Option<usize> {
+        let offset = self.row_offset();
+        self.visible
+            .iter()
+            .position(|&i| &self.entries[i].name == name)
+            .map(|p| p + offset)
+    }
+
+    /// `..` row shown when the path has a parent (not at a root).
+    pub fn has_parent_row(&self) -> bool {
+        self.path.parent().is_some()
+    }
+
+    fn row_offset(&self) -> usize {
+        usize::from(self.has_parent_row())
+    }
+
+    pub fn row_count(&self) -> usize {
+        self.visible.len() + self.row_offset()
+    }
+
+    /// Number of visible entries, `..` not counted.
+    pub fn entry_count(&self) -> usize {
+        self.visible.len()
+    }
+
+    pub fn row(&self, index: usize) -> Option<Row<'_>> {
+        let offset = self.row_offset();
+        if offset == 1 && index == 0 {
+            return Some(Row::Parent);
+        }
+        let i = *self.visible.get(index.checked_sub(offset)?)?;
+        Some(Row::Entry(&self.entries[i]))
+    }
+
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn cursor_row(&self) -> Option<Row<'_>> {
+        self.row(self.cursor)
+    }
+
+    pub fn cursor_entry(&self) -> Option<&Entry> {
+        match self.cursor_row()? {
+            Row::Entry(e) => Some(e),
+            Row::Parent => None,
+        }
+    }
+
+    pub fn set_cursor(&mut self, row: usize) {
+        let last = self.row_count().saturating_sub(1);
+        self.cursor = row.min(last);
+        self.scroll_to_cursor = true;
+    }
+
+    pub fn move_cursor(&mut self, delta: isize) {
+        let target = self.cursor.saturating_add_signed(delta);
+        self.set_cursor(target);
+    }
+
+    pub fn is_selected(&self, entry: &Entry) -> bool {
+        self.selection.contains(&entry.name)
+    }
+
+    pub fn selection_len(&self) -> usize {
+        self.selection.len()
+    }
+
+    /// Total bytes of selected files (folders count 0 until sized).
+    pub fn selection_size(&self) -> u64 {
+        self.visible
+            .iter()
+            .map(|&i| &self.entries[i])
+            .filter(|e| self.selection.contains(&e.name))
+            .filter_map(|e| e.size)
+            .sum()
+    }
+
+    /// `Space`: toggle the cursor row. `..` is never selected.
+    pub fn toggle_cursor(&mut self) {
+        let Some(name) = self.cursor_entry().map(|e| e.name.clone()) else {
+            return;
+        };
+        if !self.selection.remove(&name) {
+            self.selection.insert(name);
+        }
+    }
+
+    /// `Cmd/Ctrl+click`: toggle that row and move the cursor there.
+    pub fn toggle_row(&mut self, row: usize) {
+        self.set_cursor(row);
+        self.toggle_cursor();
+    }
+
+    /// `Shift+arrow` / `Shift+click`: add rows from the cursor to `row`
+    /// (both ends included, `..` skipped) to the selection, then move the
+    /// cursor to `row`.
+    pub fn extend_to(&mut self, row: usize) {
+        let row = row.min(self.row_count().saturating_sub(1));
+        let (lo, hi) = (self.cursor.min(row), self.cursor.max(row));
+        for r in lo..=hi {
+            if let Some(Row::Entry(e)) = self.row(r) {
+                let name = e.name.clone();
+                self.selection.insert(name);
+            }
+        }
+        self.set_cursor(row);
+    }
+
+    pub fn select_all(&mut self) {
+        let names: Vec<OsString> = self
+            .visible
+            .iter()
+            .map(|&i| self.entries[i].name.clone())
+            .collect();
+        self.selection.extend(names);
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection.clear();
+    }
+
+    /// Path to open for the cursor row: the folder under the cursor, or the
+    /// parent for `..`. `None` for files and when nothing is listed.
+    pub fn enter_target(&self) -> Option<(PathBuf, Option<OsString>)> {
+        match self.cursor_row()? {
+            Row::Parent => self.parent_target(),
+            Row::Entry(e) if e.is_dir() => Some((self.path.join(&e.name), None)),
+            Row::Entry(_) => None,
+        }
+    }
+
+    /// Parent folder and the name to focus there (the folder we leave).
+    pub fn parent_target(&self) -> Option<(PathBuf, Option<OsString>)> {
+        let parent = self.path.parent()?;
+        Some((parent.to_path_buf(), self.path.file_name().map(Into::into)))
+    }
+}
+
+/// One side of the window. Tabs are M3; M1 keeps exactly one, but the
+/// state already has the final shape.
+#[derive(Debug)]
+pub struct Pane {
+    pub tabs: Vec<TabState>,
+    pub active: usize,
+}
+
+impl Pane {
+    pub fn new(path: &Path) -> Self {
+        Self {
+            tabs: vec![TabState::new(path.to_path_buf())],
+            active: 0,
+        }
+    }
+
+    pub fn tab(&self) -> &TabState {
+        &self.tabs[self.active]
+    }
+
+    pub fn tab_mut(&mut self) -> &mut TabState {
+        &mut self.tabs[self.active]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::filesystem::listing::EntryKind;
+
+    fn entry(name: &str, kind: EntryKind, hidden: bool, size: u64) -> Entry {
+        Entry {
+            name: name.into(),
+            kind,
+            is_symlink: false,
+            hidden,
+            size: (kind == EntryKind::File).then_some(size),
+            modified: None,
+        }
+    }
+
+    fn listing(path: &str, entries: Vec<Entry>) -> io::Result<Listing> {
+        Ok(Listing {
+            path: path.into(),
+            entries,
+            skipped: 0,
+        })
+    }
+
+    /// Tab at `/home/u` with rows: `..`, dir `docs`, `a.txt`(10), `b.txt`(20),
+    /// and hidden `.env`(5) when `show_hidden`.
+    fn loaded(show_hidden: bool) -> TabState {
+        let mut tab = TabState::new("/home/u".into());
+        tab.navigate("/home/u".into(), None, 1);
+        let entries = vec![
+            entry("b.txt", EntryKind::File, false, 20),
+            entry(".env", EntryKind::File, true, 5),
+            entry("docs", EntryKind::Dir, false, 0),
+            entry("a.txt", EntryKind::File, false, 10),
+        ];
+        assert!(tab.apply(1, listing("/home/u", entries), show_hidden));
+        tab
+    }
+
+    fn row_names(tab: &TabState) -> Vec<String> {
+        (0..tab.row_count())
+            .map(|i| match tab.row(i).unwrap() {
+                Row::Parent => "..".to_string(),
+                Row::Entry(e) => e.name.to_string_lossy().into_owned(),
+            })
+            .collect()
+    }
+
+    fn cursor_name(tab: &TabState) -> String {
+        match tab.cursor_row().unwrap() {
+            Row::Parent => "..".into(),
+            Row::Entry(e) => e.name.to_string_lossy().into_owned(),
+        }
+    }
+
+    #[test]
+    fn rows_are_parent_then_sorted_visible() {
+        let tab = loaded(false);
+        assert_eq!(row_names(&tab), ["..", "docs", "a.txt", "b.txt"]);
+        assert_eq!(tab.entry_count(), 3);
+        assert_eq!(tab.cursor(), 0);
+        assert_eq!(tab.load, LoadState::Ready);
+    }
+
+    #[test]
+    fn hidden_rows_when_shown() {
+        let tab = loaded(true);
+        assert_eq!(row_names(&tab), ["..", "docs", ".env", "a.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn root_has_no_parent_row() {
+        let mut tab = TabState::new("/".into());
+        tab.navigate("/".into(), None, 1);
+        tab.apply(
+            1,
+            listing("/", vec![entry("x", EntryKind::Dir, false, 0)]),
+            false,
+        );
+        assert_eq!(row_names(&tab), ["x"]);
+        assert!(tab.parent_target().is_none());
+    }
+
+    #[test]
+    fn stale_result_is_dropped() {
+        let mut tab = loaded(false);
+        tab.navigate("/other".into(), None, 2);
+        assert!(!tab.apply(1, listing("/home/u", vec![]), false));
+        assert_eq!(tab.load, LoadState::Loading);
+        assert_eq!(tab.path, Path::new("/other"));
+    }
+
+    #[test]
+    fn error_result_shows_failed_with_parent_row() {
+        let mut tab = loaded(false);
+        tab.navigate("/home/u/locked".into(), None, 2);
+        let err = io::Error::from(io::ErrorKind::PermissionDenied);
+        assert!(tab.apply(2, Err(err), false));
+        assert!(matches!(
+            tab.load,
+            LoadState::Failed {
+                kind: io::ErrorKind::PermissionDenied,
+                ..
+            }
+        ));
+        assert_eq!(row_names(&tab), [".."]);
+        assert_eq!(
+            tab.enter_target().unwrap().0,
+            Path::new("/home/u"),
+            "can still go up"
+        );
+    }
+
+    #[test]
+    fn cursor_clamps_to_rows() {
+        let mut tab = loaded(false);
+        tab.move_cursor(-5);
+        assert_eq!(tab.cursor(), 0);
+        tab.move_cursor(100);
+        assert_eq!(cursor_name(&tab), "b.txt");
+        tab.set_cursor(usize::MAX);
+        assert_eq!(tab.cursor(), 3);
+    }
+
+    #[test]
+    fn empty_listing_cursor_on_parent() {
+        let mut tab = TabState::new("/e".into());
+        tab.navigate("/e".into(), None, 1);
+        tab.apply(1, listing("/e", vec![]), false);
+        tab.move_cursor(1);
+        assert_eq!(cursor_name(&tab), "..");
+        tab.toggle_cursor();
+        tab.select_all();
+        assert_eq!(tab.selection_len(), 0);
+    }
+
+    #[test]
+    fn space_toggles_but_never_parent() {
+        let mut tab = loaded(false);
+        tab.toggle_cursor(); // on ".."
+        assert_eq!(tab.selection_len(), 0);
+        tab.set_cursor(2); // a.txt
+        tab.toggle_cursor();
+        assert_eq!(tab.selection_len(), 1);
+        assert_eq!(tab.cursor(), 2, "Space keeps the cursor");
+        tab.toggle_cursor();
+        assert_eq!(tab.selection_len(), 0);
+    }
+
+    #[test]
+    fn extend_adds_range_skipping_parent() {
+        let mut tab = loaded(false);
+        tab.extend_to(2);
+        assert_eq!(tab.selection_len(), 2, "docs and a.txt, not ..");
+        assert_eq!(tab.cursor(), 2);
+        // Extending again adds to, never removes from, the selection.
+        tab.set_cursor(3);
+        tab.extend_to(3);
+        assert_eq!(tab.selection_len(), 3);
+    }
+
+    #[test]
+    fn extend_upward() {
+        let mut tab = loaded(false);
+        tab.set_cursor(3);
+        tab.extend_to(1);
+        assert_eq!(tab.selection_len(), 3);
+        assert_eq!(tab.cursor(), 1);
+    }
+
+    #[test]
+    fn select_all_and_clear() {
+        let mut tab = loaded(true);
+        tab.select_all();
+        assert_eq!(tab.selection_len(), 4);
+        assert_eq!(tab.selection_size(), 35);
+        tab.clear_selection();
+        assert_eq!(tab.selection_len(), 0);
+    }
+
+    #[test]
+    fn hiding_deselects_hidden_and_keeps_cursor_entry() {
+        let mut tab = loaded(true);
+        tab.select_all();
+        tab.set_cursor(4); // b.txt
+        tab.set_show_hidden(false);
+        assert_eq!(tab.selection_len(), 3, ".env dropped");
+        assert_eq!(cursor_name(&tab), "b.txt");
+    }
+
+    #[test]
+    fn hiding_the_cursor_entry_keeps_position_in_range() {
+        let mut tab = loaded(true);
+        tab.set_cursor(2); // .env
+        tab.set_show_hidden(false);
+        assert_eq!(tab.cursor(), 2);
+        assert_eq!(cursor_name(&tab), "a.txt");
+    }
+
+    #[test]
+    fn resort_keeps_cursor_entry_and_flips() {
+        let mut tab = loaded(false);
+        tab.set_cursor(2); // a.txt
+        tab.select_sort_key(SortKey::Name, false); // same key → descending
+        assert!(tab.sort.descending);
+        assert_eq!(row_names(&tab), ["..", "docs", "b.txt", "a.txt"]);
+        assert_eq!(cursor_name(&tab), "a.txt");
+        tab.select_sort_key(SortKey::Size, false);
+        assert_eq!(row_names(&tab), ["..", "docs", "a.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn refresh_keeps_cursor_and_selection() {
+        let mut tab = loaded(false);
+        tab.set_cursor(3); // b.txt
+        tab.toggle_cursor();
+        tab.refresh(2);
+        let entries = vec![
+            entry("new.txt", EntryKind::File, false, 1),
+            entry("b.txt", EntryKind::File, false, 20),
+            entry("docs", EntryKind::Dir, false, 0),
+        ];
+        tab.apply(2, listing("/home/u", entries), false);
+        assert_eq!(row_names(&tab), ["..", "docs", "b.txt", "new.txt"]);
+        assert_eq!(cursor_name(&tab), "b.txt");
+        assert_eq!(tab.selection_len(), 1);
+    }
+
+    #[test]
+    fn refresh_drops_selection_of_removed_entries() {
+        let mut tab = loaded(false);
+        tab.select_all();
+        tab.refresh(2);
+        tab.apply(
+            2,
+            listing("/home/u", vec![entry("docs", EntryKind::Dir, false, 0)]),
+            false,
+        );
+        assert_eq!(tab.selection_len(), 1);
+    }
+
+    #[test]
+    fn parent_focuses_folder_we_left() {
+        let mut tab = TabState::new("/home/u/docs".into());
+        let (parent, focus) = tab.parent_target().unwrap();
+        assert_eq!(parent, Path::new("/home/u"));
+        tab.navigate(parent, focus, 7);
+        let entries = vec![
+            entry("a.txt", EntryKind::File, false, 1),
+            entry("docs", EntryKind::Dir, false, 0),
+            entry("zzz", EntryKind::Dir, false, 0),
+        ];
+        tab.apply(7, listing("/home/u", entries), false);
+        assert_eq!(cursor_name(&tab), "docs");
+    }
+
+    #[test]
+    fn enter_target_dir_parent_and_file() {
+        let mut tab = loaded(false);
+        assert_eq!(tab.enter_target().unwrap().0, Path::new("/home"));
+        tab.set_cursor(1);
+        assert_eq!(tab.enter_target().unwrap().0, Path::new("/home/u/docs"));
+        tab.set_cursor(2);
+        assert!(tab.enter_target().is_none());
+    }
+
+    #[test]
+    fn navigate_clears_selection() {
+        let mut tab = loaded(false);
+        tab.select_all();
+        tab.navigate("/home/u/docs".into(), None, 2);
+        assert_eq!(tab.selection_len(), 0);
+        assert_eq!(tab.row_count(), 1);
+    }
+}
