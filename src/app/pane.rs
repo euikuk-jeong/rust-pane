@@ -397,6 +397,17 @@ impl Pane {
         }
     }
 
+    /// A pane from the settings file: last folder, sort and history.
+    pub fn restore(path: &Path, sort: SortOrder, history: History) -> Self {
+        let mut tab = TabState::new(path.to_path_buf());
+        tab.sort = sort;
+        Self {
+            tabs: vec![tab],
+            active: 0,
+            history,
+        }
+    }
+
     pub fn tab(&self) -> &TabState {
         &self.tabs[self.active]
     }

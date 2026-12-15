@@ -46,6 +46,8 @@ pub enum Action {
     PatternSelect,
     /// `Num-`: deselect by pattern.
     PatternDeselect,
+    /// `F1`: shortcut overlay.
+    Help,
 }
 
 /// Plain modifier sets. `command` replaces Ctrl/Cmd in comparisons.
@@ -112,6 +114,7 @@ pub fn action_for(key: Key, physical: Option<Key>, m: Modifiers, is_mac: bool) -
         Key::F5 if cmd => Some(Sort(SortKey::Modified)),
         Key::F6 if cmd => Some(Sort(SortKey::Size)),
         Key::R if cmd => Some(Refresh),
+        Key::F1 if none => Some(Help),
         Key::H if !is_mac && cmd => Some(ToggleHidden),
         _ if is_mac && cmd_shift && physical == Some(Key::Period) => Some(ToggleHidden),
         _ => None,
@@ -302,6 +305,14 @@ mod tests {
     fn refresh() {
         for mac in [false, true] {
             assert_eq!(act(Key::R, cmd(mac), mac), Some(Action::Refresh));
+        }
+    }
+
+    #[test]
+    fn help_key() {
+        for mac in [false, true] {
+            assert_eq!(act(Key::F1, NONE, mac), Some(Action::Help));
+            assert_eq!(act(Key::F1, cmd(mac), mac), None);
         }
     }
 

@@ -5,33 +5,44 @@
 //! every other disk access ([`jobs`]) run on background threads so slow
 //! drives never freeze the window.
 
+mod fonts;
+mod help;
 mod history;
 mod jobs;
 mod keys;
+mod layout;
 mod loader;
 pub mod pane;
 mod path_bar;
 mod quick_search;
+mod saver;
+mod sidebar;
+mod status;
 mod theme;
 mod view;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use crate::config::{self, PaneSettings, Settings, Theme, WindowGeometry};
 use crate::filesystem::matcher::PatternSet;
 use crate::filesystem::path_input::{self, Resolved};
 use crate::filesystem::{format, listing, name};
 use crate::platform;
+use history::History;
 use jobs::{JobResult, Jobs};
 use keys::{Action, Move};
 use loader::{Loader, Target};
-use pane::{LoadState, Pane};
+use pane::Pane;
 use path_bar::{PathBarEvent, PathEdit};
 use quick_search::QuickSearch;
+use saver::Saver;
+use sidebar::{Places, SidebarOutput};
+use status::{Notice, ViewPrefs};
 use theme::Palette;
 use view::PaneOutput;
 
@@ -39,12 +50,8 @@ const IS_MAC: bool = cfg!(target_os = "macos");
 const IS_WINDOWS: bool = cfg!(windows);
 /// Path bar suggestions shown at most.
 const MAX_COMPLETIONS: usize = 50;
-
-/// Temporary status bar message; cleared by the next key or click.
-struct Notice {
-    text: String,
-    error: bool,
-}
+/// How often changed settings are written while running (also on exit).
+const SAVE_INTERVAL: Duration = Duration::from_secs(2);
 
 /// `Alt+↓` popup for one pane.
 struct RecentPopup {
@@ -93,17 +100,79 @@ pub struct RustPaneApp {
     /// Errors from background work (opening files).
     notice_tx: Sender<String>,
     notice_rx: Receiver<String>,
+    help_open: bool,
+
+    // Settings (written to the file; see `snapshot`).
+    theme: Theme,
+    show_sidebar: bool,
+    show_drive_tabs: bool,
+    sidebar_width: f32,
+    split: f32,
+    zoom: f32,
+    favorites: Vec<PathBuf>,
+    /// Last normal (not maximized) window size and position.
+    window: Option<WindowGeometry>,
+    /// `None`: do not write (no config folder, or a file we must not
+    /// overwrite: unreadable, or from a newer version).
+    saver: Option<Saver>,
+    /// What was last queued; `None` after a failed write (retry).
+    last_saved: Option<Settings>,
+    last_save_check: Instant,
+    /// Last write error shown, so a retry loop does not repeat it.
+    save_error: Option<String>,
+
+    home: Option<PathBuf>,
+    volumes: Vec<PathBuf>,
+    volumes_generation: u64,
 }
 
 impl RustPaneApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    /// `settings_path`: where to save; `None` disables saving.
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        startup: config::Startup,
+        settings_path: Option<PathBuf>,
+    ) -> Self {
+        let ctx = &cc.egui_ctx;
+        let mut warnings = Vec::new();
+        if let Some(w) = fonts::install(ctx) {
+            warnings.push(w);
+        }
+        // Never overwrite a file we could not read, or one with keys we do
+        // not know (newer version, hand edits): saving would drop them.
+        let unreadable = startup.warning.is_some() && startup.moved_broken_to.is_none();
+        let foreign =
+            !startup.unknown_keys.is_empty() || startup.settings.version > config::CURRENT_VERSION;
+        if let Some(w) = &startup.warning {
+            warnings.push(w.clone());
+        }
+        if !startup.unknown_keys.is_empty() {
+            warnings.push(format!(
+                "설정 파일에 알 수 없는 항목이 있습니다: {}",
+                startup.unknown_keys.join(", ")
+            ));
+        } else if foreign {
+            warnings.push("새 버전의 설정 파일입니다".into());
+        }
+        if unreadable || foreign {
+            warnings.push("이번 실행에서는 설정을 저장하지 않습니다".into());
+        }
+        let saver = settings_path
+            .filter(|_| !(unreadable || foreign))
+            .map(|path| Saver::new(ctx, path));
+
+        let s = startup.settings;
+        ctx.set_theme(theme_preference(s.theme));
+        ctx.set_zoom_factor(s.zoom);
+        let home = home_dir();
         let start = start_dir();
+        let panes = [0, 1].map(|i| restore_pane(s.panes.get(i), &start));
         let (notice_tx, notice_rx) = channel();
         let mut app = Self {
-            panes: [Pane::new(&start), Pane::new(&start)],
-            active: 0,
-            show_hidden: false,
-            loader: Loader::new(),
+            panes,
+            active: s.active_pane.min(1),
+            show_hidden: s.show_hidden,
+            loader: Loader::new(home.clone()),
             jobs: Jobs::new(),
             page_rows: [1, 1],
             path_edit: [None, None],
@@ -112,14 +181,202 @@ impl RustPaneApp {
             quick_search: QuickSearch::default(),
             recent_popup: None,
             pattern_dialog: None,
-            notice: None,
+            notice: (!warnings.is_empty()).then(|| Notice {
+                text: warnings.join(" · "),
+                error: true,
+            }),
             notice_tx,
             notice_rx,
+            help_open: false,
+            theme: s.theme,
+            show_sidebar: s.show_sidebar,
+            show_drive_tabs: s.show_drive_tabs,
+            sidebar_width: s.sidebar_width,
+            split: s.split,
+            zoom: s.zoom,
+            favorites: s.favorites.clone(),
+            window: s.window,
+            saver,
+            last_saved: Some(s),
+            last_save_check: Instant::now(),
+            save_error: None,
+            home,
+            volumes: Vec::new(),
+            volumes_generation: 0,
         };
         for pane in 0..2 {
-            app.load(&cc.egui_ctx, pane, start.clone(), None, false);
+            let path = app.panes[pane].tab().path.clone();
+            // A folder gone since last run: nearest ancestor, else home.
+            app.load(ctx, pane, path, None, true);
         }
+        app.refresh_volumes(ctx);
         app
+    }
+
+    /// Current state as the settings file stores it.
+    fn snapshot(&self) -> Settings {
+        Settings {
+            version: config::CURRENT_VERSION,
+            theme: self.theme,
+            show_hidden: self.show_hidden,
+            show_sidebar: self.show_sidebar,
+            show_drive_tabs: self.show_drive_tabs,
+            zoom: self.zoom,
+            sidebar_width: self.sidebar_width,
+            split: self.split,
+            active_pane: self.active,
+            favorites: self.favorites.clone(),
+            window: self.window,
+            panes: self
+                .panes
+                .iter()
+                .map(|p| {
+                    let (back, forward, recent) = p.history.to_saved();
+                    PaneSettings {
+                        path: Some(p.tab().path.clone()),
+                        sort: p.tab().sort,
+                        back,
+                        forward,
+                        recent,
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    /// The snapshot to write, if it differs from what was last queued.
+    fn changed_snapshot(&self) -> Option<Settings> {
+        let snap = self.snapshot();
+        (self.last_saved.as_ref() != Some(&snap)).then_some(snap)
+    }
+
+    /// Queues a write (background thread) when the settings changed, at
+    /// most once per [`SAVE_INTERVAL`]. A failed write is retried at the
+    /// next interval; its error is shown once.
+    fn save_settings(&mut self) {
+        let Some(saver) = self.saver.as_ref() else {
+            return;
+        };
+        if let Some(e) = saver.try_error() {
+            self.last_saved = None;
+            if self.save_error.as_ref() != Some(&e) {
+                self.notice = Some(Notice {
+                    text: format!("설정을 저장하지 못했습니다: {e}"),
+                    error: true,
+                });
+                self.save_error = Some(e);
+            }
+        }
+        if self.last_save_check.elapsed() < SAVE_INTERVAL {
+            return;
+        }
+        self.last_save_check = Instant::now();
+        if let Some(snap) = self.changed_snapshot() {
+            if saver.save(snap.clone()) {
+                self.last_saved = Some(snap);
+            }
+        }
+    }
+
+    /// Records window size and position (OS logical points) while it is
+    /// in its normal state, so maximizing keeps the size to return to.
+    fn track_window(&mut self, ctx: &egui::Context) {
+        let zoom = ctx.zoom_factor();
+        self.zoom = zoom;
+        let (inner, outer, maximized, other) = ctx.input(|i| {
+            let vp = i.viewport();
+            (
+                vp.inner_rect,
+                vp.outer_rect,
+                vp.maximized.unwrap_or(false),
+                vp.minimized == Some(true) || vp.fullscreen == Some(true),
+            )
+        });
+        if other {
+            return;
+        }
+        let mut g = self.window.unwrap_or_default();
+        g.maximized = maximized;
+        if !maximized {
+            // egui rects are in zoomed UI points; the OS wants unzoomed.
+            if let Some(r) = inner {
+                g.width = r.width() * zoom;
+                g.height = r.height() * zoom;
+            }
+            if let Some(r) = outer {
+                g.x = Some(r.min.x * zoom);
+                g.y = Some(r.min.y * zoom);
+            }
+        }
+        self.window = Some(g);
+    }
+
+    fn refresh_volumes(&mut self, ctx: &egui::Context) {
+        let generation = self.jobs.next_generation();
+        self.volumes_generation = generation;
+        self.jobs.spawn(ctx, move || JobResult::Volumes {
+            generation,
+            list: platform::volumes::list(),
+        });
+    }
+
+    /// Drive tabs: volumes, plus home on macOS/Linux (`~`).
+    fn drive_tabs(&self) -> Vec<(PathBuf, String)> {
+        let mut v: Vec<(PathBuf, String)> = self
+            .volumes
+            .iter()
+            .map(|p| (p.clone(), sidebar::place_label(p)))
+            .collect();
+        if !IS_WINDOWS {
+            if let Some(home) = &self.home {
+                v.push((home.clone(), "~".into()));
+            }
+        }
+        v
+    }
+
+    fn prefs(&self) -> ViewPrefs {
+        ViewPrefs {
+            theme: self.theme,
+            show_hidden: self.show_hidden,
+            show_sidebar: self.show_sidebar,
+            show_drive_tabs: self.show_drive_tabs,
+        }
+    }
+
+    fn apply_prefs(&mut self, ctx: &egui::Context, prefs: ViewPrefs) {
+        if prefs.theme != self.theme {
+            self.theme = prefs.theme;
+            ctx.set_theme(theme_preference(prefs.theme));
+        }
+        if prefs.show_hidden != self.show_hidden {
+            self.set_show_hidden(prefs.show_hidden);
+        }
+        self.show_sidebar = prefs.show_sidebar;
+        self.show_drive_tabs = prefs.show_drive_tabs;
+    }
+
+    fn apply_sidebar_output(&mut self, ctx: &egui::Context, out: SidebarOutput) {
+        let p = self.active;
+        if let Some(path) = out.navigate {
+            self.quick_search.end();
+            self.notice = None;
+            self.go(ctx, p, path, None);
+        }
+        if out.add_favorite {
+            let path = self.panes[p].tab().path.clone();
+            if !self.favorites.contains(&path) {
+                self.favorites.push(path);
+            }
+        }
+        if let Some(i) = out.remove_favorite {
+            if i < self.favorites.len() {
+                self.favorites.remove(i);
+            }
+        }
+        if out.collapse {
+            self.show_sidebar = false;
+        }
     }
 
     fn target(&self, pane: usize) -> Target {
@@ -217,6 +474,11 @@ impl RustPaneApp {
                             item.1 = Some(exists);
                         }
                     }
+                }
+            }
+            JobResult::Volumes { generation, list } => {
+                if generation == self.volumes_generation {
+                    self.volumes = list;
                 }
             }
         }
@@ -343,11 +605,10 @@ impl RustPaneApp {
         self.after_search_input();
     }
 
+    /// Typing replaces any message; a failed search shows in the status
+    /// bar's search text.
     fn after_search_input(&mut self) {
-        self.notice = self.quick_search.failed.then(|| Notice {
-            text: "일치 없음".into(),
-            error: true,
-        });
+        self.notice = None;
     }
 
     /// Keys that mean something else while quick search is active.
@@ -524,6 +785,7 @@ impl RustPaneApp {
                     just_opened: true,
                 });
             }
+            Action::Help => self.help_open = true,
         }
     }
 
@@ -538,6 +800,9 @@ impl RustPaneApp {
         }
         for event in out.path_events {
             self.apply_path_event(ctx, p, event);
+        }
+        if let Some(drive) = out.drive_clicked {
+            self.go(ctx, p, drive, None);
         }
         let show_hidden = self.show_hidden;
         let tab = self.panes[p].tab_mut();
@@ -761,47 +1026,149 @@ impl RustPaneApp {
         }
     }
 
-    fn status_bar(&self, ui: &mut egui::Ui, pal: &Palette) {
+    /// Draws the status bar; returns the ⚙ menu's settings.
+    fn status_bar(&self, ui: &mut egui::Ui, pal: &Palette) -> ViewPrefs {
         let tab = self.panes[self.active].tab();
-        ui.horizontal(|ui| {
-            let mut info = format!("항목 {}개", tab.entry_count());
-            if tab.selection_len() > 0 {
-                let size = format::size(tab.selection_size(), platform::SIZE_UNIT_BASE);
-                info.push_str(&format!(" · 선택 {}개 ({size})", tab.selection_len()));
+        let mut info = format!("항목 {}개", tab.entry_count());
+        if tab.selection_len() > 0 {
+            let size = format::size(tab.selection_size(), platform::SIZE_UNIT_BASE);
+            info.push_str(&format!(" · 선택 {}개 ({size})", tab.selection_len()));
+        }
+        let qs = &self.quick_search;
+        let text = qs.text();
+        let search = (qs.is_active() || qs.failed).then(|| status::Search {
+            text: &text,
+            failed: qs.failed,
+        });
+        let msg = status::message(search, self.notice.as_ref(), &tab.load, tab.skipped);
+        let mut prefs = self.prefs();
+        status::status_bar(ui, &info, msg, &mut prefs, pal);
+        prefs
+    }
+
+    /// Sidebar, then the two panes with the divider between them.
+    fn main_area(&mut self, ctx: &egui::Context, pal: &Palette) {
+        let window_w = ctx.screen_rect().width() * ctx.zoom_factor();
+        if layout::sidebar_shown(self.show_sidebar, window_w) {
+            let (lo, hi) = config::SIDEBAR_WIDTH_RANGE;
+            let current = self.panes[self.active].tab().path.clone();
+            let mut out = SidebarOutput::default();
+            let panel = egui::SidePanel::left("sidebar")
+                .resizable(true)
+                .width_range(lo..=hi)
+                .default_width(self.sidebar_width)
+                .show(ctx, |ui| {
+                    let places = Places {
+                        home: self.home.as_deref(),
+                        favorites: &self.favorites,
+                        volumes: &self.volumes,
+                    };
+                    out = sidebar::sidebar_ui(ui, &places, &current, pal);
+                });
+            self.sidebar_width = panel.response.rect.width().clamp(lo, hi);
+            self.apply_sidebar_output(ctx, out);
+        }
+
+        let drives = self.show_drive_tabs.then(|| self.drive_tabs());
+        let mut outputs = Vec::with_capacity(2);
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let area = ui.available_rect_before_wrap();
+            let (lw, rw) = layout::pane_widths(area.width(), self.split);
+            let h = area.height();
+            let left = egui::Rect::from_min_size(area.min, egui::vec2(lw, h));
+            let divider =
+                egui::Rect::from_min_size(left.right_top(), egui::vec2(layout::DIVIDER_WIDTH, h));
+            let right = egui::Rect::from_min_size(divider.right_top(), egui::vec2(rw, h));
+
+            for (p, rect) in [(0, left), (1, right)] {
+                let active = p == self.active;
+                let id = egui::Id::new(("pane", p));
+                let edit = self.path_edit[p].as_mut();
+                let tab = self.panes[p].tab_mut();
+                let out = ui
+                    .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                        // Content wider than the pane must not cover the
+                        // divider or the other pane.
+                        // (1pt spare for the 2pt active border.)
+                        ui.set_clip_rect(rect.expand(1.0).intersect(ui.clip_rect()));
+                        view::pane_ui(ui, id, tab, edit, drives.as_deref(), active, pal)
+                    })
+                    .inner;
+                outputs.push((p, out));
             }
-            ui.label(info);
-            ui.separator();
-            // Priority: quick search > notice (error/info) > listing state.
-            if self.quick_search.is_active() || self.quick_search.failed {
-                ui.label(format!("검색: {}▏", self.quick_search.text()));
-            }
-            if let Some(n) = &self.notice {
-                let color = if n.error { pal.error_fg } else { pal.weak_fg };
-                ui.label(egui::RichText::new(&n.text).color(color));
-            } else if !self.quick_search.is_active() {
-                match &tab.load {
-                    LoadState::Loading => {
-                        ui.label(egui::RichText::new("불러오는 중…").color(pal.weak_fg));
-                    }
-                    LoadState::Failed { message, .. } => {
-                        ui.label(
-                            egui::RichText::new(format!("오류: {message}")).color(pal.error_fg),
-                        );
-                    }
-                    LoadState::Ready if tab.skipped > 0 => {
-                        let text = format!("항목 {}개를 읽지 못했습니다", tab.skipped);
-                        ui.label(egui::RichText::new(text).color(pal.warn_fg));
-                    }
-                    LoadState::Ready => {}
+
+            // After the panes so it wins hit-testing on its strip. Not
+            // focusable: `Tab` must stay pane switching.
+            let resp = ui.interact(
+                divider,
+                egui::Id::new("pane-divider"),
+                egui::Sense::CLICK | egui::Sense::DRAG,
+            );
+            if resp.double_clicked() {
+                self.split = 0.5;
+            } else if resp.dragged() {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    self.split = layout::split_at(pos.x - area.left(), area.width());
                 }
             }
-            if self.show_hidden {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new("숨김 파일 표시").color(pal.weak_fg));
-                });
+            let hot = resp.hovered() || resp.dragged();
+            if hot {
+                ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
+            let stroke = if hot {
+                egui::Stroke::new(2.0_f32, pal.active_border)
+            } else {
+                ui.visuals().widgets.noninteractive.bg_stroke
+            };
+            ui.painter()
+                .vline(divider.center().x, divider.y_range(), stroke);
         });
+        for (p, out) in outputs {
+            self.apply_pane_output(ctx, p, out);
+        }
     }
+}
+
+/// Text fields that may own the keyboard: the path fields and the
+/// pattern dialog field.
+fn is_text_field(id: egui::Id) -> bool {
+    let path_field = |p: usize| egui::Id::new(("pane", p)).with("edit");
+    id == path_field(0) || id == path_field(1) || id == egui::Id::new("pattern-field")
+}
+
+/// `Tab` makes egui give focus to the next focusable widget (a sidebar or
+/// ⚙ button), which would then take the list's keys (`Space` "clicks" it).
+/// The list is keyboard-driven, so any focus but a text field's is
+/// dropped at the start of the frame.
+fn release_stray_focus(ctx: &egui::Context) {
+    if let Some(id) = ctx.memory(|m| m.focused()) {
+        if !is_text_field(id) {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+    }
+}
+
+fn theme_preference(theme: Theme) -> egui::ThemePreference {
+    match theme {
+        Theme::System => egui::ThemePreference::System,
+        Theme::Light => egui::ThemePreference::Light,
+        Theme::Dark => egui::ThemePreference::Dark,
+    }
+}
+
+/// A pane as saved last time; a missing entry or a path that is not
+/// absolute (hand edit) starts at `start`.
+fn restore_pane(saved: Option<&PaneSettings>, start: &Path) -> Pane {
+    let Some(s) = saved else {
+        return Pane::new(start);
+    };
+    let path = s
+        .path
+        .clone()
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| start.to_path_buf());
+    let history = History::from_saved(s.back.clone(), s.forward.clone(), s.recent.clone());
+    Pane::restore(&path, s.sort, history)
 }
 
 fn env_var(name: &str) -> Option<OsString> {
@@ -822,6 +1189,7 @@ fn start_dir() -> PathBuf {
 impl eframe::App for RustPaneApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive_background(ctx);
+        release_stray_focus(ctx);
 
         // External changes: re-read both panes when the window comes back.
         let regained_focus = ctx.input(|i| {
@@ -833,9 +1201,16 @@ impl eframe::App for RustPaneApp {
             for p in 0..2 {
                 self.refresh(ctx, p);
             }
+            self.refresh_volumes(ctx);
         }
 
-        if self.pattern_dialog.is_none() {
+        // `F1` closes the help it opened; keys never reach the list
+        // behind it (Esc there would also clear the selection).
+        let help_was_open = self.help_open;
+        if help_was_open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1)) {
+            self.help_open = false;
+        }
+        if self.pattern_dialog.is_none() && !help_was_open {
             self.handle_input(ctx);
         }
         if let Some(wait) = self.quick_search.tick(Instant::now()) {
@@ -843,28 +1218,24 @@ impl eframe::App for RustPaneApp {
         }
 
         let pal = Palette::for_visuals(&ctx.style().visuals);
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| self.status_bar(ui, &pal));
-        let mut outputs = Vec::with_capacity(2);
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.columns(2, |cols| {
-                for (p, col) in cols.iter_mut().enumerate() {
-                    let active = p == self.active;
-                    let id = egui::Id::new(("pane", p));
-                    let edit = self.path_edit[p].as_mut();
-                    let out = view::pane_ui(col, id, self.panes[p].tab_mut(), edit, active, &pal);
-                    outputs.push((p, out));
-                }
-            });
-        });
-        for (p, out) in outputs {
-            self.apply_pane_output(ctx, p, out);
-        }
+        let prefs = egui::TopBottomPanel::bottom("status")
+            .show(ctx, |ui| self.status_bar(ui, &pal))
+            .inner;
+        self.apply_prefs(ctx, prefs);
+        self.main_area(ctx, &pal);
         self.recent_popup_ui(ctx, &pal);
         self.pattern_dialog_ui(ctx);
+        if self.help_open && help::show(ctx, IS_MAC, &pal) {
+            self.help_open = false;
+        }
+
+        self.track_window(ctx);
+        self.save_settings();
 
         // Let the IME compose for quick search while the list has the
         // keyboard (no text field focused). Candidate window by the list.
-        if ctx.memory(|m| m.focused().is_none()) && self.pattern_dialog.is_none() {
+        if ctx.memory(|m| m.focused().is_none()) && self.pattern_dialog.is_none() && !self.help_open
+        {
             let list = self.list_rect[self.active];
             ctx.output_mut(|o| {
                 o.ime = Some(egui::output::IMEOutput {
@@ -875,6 +1246,16 @@ impl eframe::App for RustPaneApp {
                     ),
                 })
             });
+        }
+    }
+
+    // Default eframe features include `glow`, which fixes this signature.
+    /// Writes the final state and waits for the saver thread, so no older
+    /// queued snapshot lands after it.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let last = self.changed_snapshot();
+        if let Some(saver) = self.saver.as_mut() {
+            saver.finish(last);
         }
     }
 }

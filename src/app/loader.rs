@@ -30,15 +30,19 @@ pub struct Loader {
     tx: Sender<Finished>,
     rx: Receiver<Finished>,
     next_generation: u64,
+    /// Last resort when no ancestor of a missing folder exists either
+    /// (unplugged drive).
+    home: Option<PathBuf>,
 }
 
 impl Loader {
-    pub fn new() -> Self {
+    pub fn new(home: Option<PathBuf>) -> Self {
         let (tx, rx) = channel();
         Self {
             tx,
             rx,
             next_generation: 1,
+            home,
         }
     }
 
@@ -50,7 +54,8 @@ impl Loader {
     }
 
     /// Lists `path` in the background. With `fallback_up`, a missing folder
-    /// (deleted while shown) lists its nearest existing ancestor instead.
+    /// (deleted while shown, gone since last run) lists its nearest
+    /// existing ancestor instead, or the home folder if none exists.
     pub fn spawn(
         &self,
         ctx: &egui::Context,
@@ -61,13 +66,14 @@ impl Loader {
     ) {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
+        let home = self.home.clone();
         let spawned = thread::Builder::new()
             .name("list-dir".into())
             .spawn(move || {
                 let mut result = listing::list_dir(&path);
                 let gone = matches!(&result, Err(e) if e.kind() == io::ErrorKind::NotFound);
                 if fallback_up && gone {
-                    if let Some(up) = listing::nearest_existing_dir(&path) {
+                    if let Some(up) = listing::nearest_existing_dir(&path).or(home) {
                         result = listing::list_dir(&up);
                     }
                 }

@@ -1,0 +1,137 @@
+//! `F1` shortcut overlay. The table is built per OS so the names match the
+//! keyboard (mac `Cmd`/`Option`, Windows `Ctrl`/`Alt`).
+
+use eframe::egui;
+
+use super::theme::Palette;
+
+pub struct Section {
+    pub title: &'static str,
+    pub rows: Vec<(String, &'static str)>,
+}
+
+/// Shortcut table. `{C}` = command (Cmd/Ctrl), `{A}` = Alt/Option.
+pub fn sections(is_mac: bool) -> Vec<Section> {
+    let (c, a) = if is_mac {
+        ("Cmd", "Option")
+    } else {
+        ("Ctrl", "Alt")
+    };
+    let k = |s: &str| s.replace("{C}", c).replace("{A}", a);
+    let mut sections = vec![
+        Section {
+            title: "이동",
+            rows: vec![
+                (k("↑ ↓ PgUp PgDn Home End"), "커서 이동"),
+                (k("Enter / 더블클릭"), "폴더 열기 · 파일을 기본 앱으로"),
+                (k("Backspace / {A}+↑"), "상위 폴더"),
+                (k("Tab / Shift+Tab"), "다른 pane으로"),
+                (k("{A}+← / {A}+→"), "뒤로 / 앞으로"),
+                (k("{A}+↓"), "최근 폴더"),
+                (k("{A}+D"), "경로 편집"),
+                (k("{C}+R"), "새로고침"),
+            ],
+        },
+        Section {
+            title: "선택",
+            rows: vec![
+                (k("Space"), "선택 토글"),
+                (k("Insert"), "선택 토글 후 아래로"),
+                (k("Shift+↑/↓, Shift+클릭"), "범위 선택"),
+                (k("{C}+클릭"), "항목 선택 토글"),
+                (k("{C}+A"), "전체 선택"),
+                (k("Esc / {C}+Shift+A"), "선택 해제"),
+                (k("Num+ / Num-"), "패턴으로 선택 / 해제"),
+            ],
+        },
+        Section {
+            title: "보기",
+            rows: vec![
+                (k("문자 입력"), "빠른 검색(초성 가능), ↑/↓ 다음 일치"),
+                (k("{C}+F3 F4 F5 F6"), "이름 · 확장자 · 수정일 · 크기 정렬"),
+                (
+                    if is_mac { k("{C}+Shift+.") } else { k("{C}+H") },
+                    "숨김 파일 표시",
+                ),
+                (k("{C}+ + / - / 0"), "확대 / 축소 / 원래 크기"),
+                (k("F1"), "이 도움말"),
+            ],
+        },
+    ];
+    if is_mac {
+        let nav = &mut sections[0].rows;
+        nav.push(("Cmd+↑".into(), "상위 폴더"));
+        nav.push(("Cmd+[ / Cmd+]".into(), "뒤로 / 앞으로"));
+        nav.push(("Cmd+Shift+G".into(), "경로 편집"));
+    }
+    sections
+}
+
+/// Draws the overlay. Returns `true` when it should close (Esc, a click
+/// outside, the close button). `F1` is handled by the caller.
+pub fn show(ctx: &egui::Context, is_mac: bool, pal: &Palette) -> bool {
+    let mut close = false;
+    let modal = egui::Modal::new(egui::Id::new("help")).show(ctx, |ui| {
+        ui.set_width(520.0);
+        ui.heading("단축키");
+        ui.label(egui::RichText::new("F1 또는 Esc로 닫기").color(pal.weak_fg));
+        egui::ScrollArea::vertical()
+            .max_height(ctx.screen_rect().height() * 0.7)
+            .show(ui, |ui| {
+                for (n, section) in sections(is_mac).into_iter().enumerate() {
+                    ui.add_space(8.0);
+                    ui.strong(section.title);
+                    egui::Grid::new(("help-grid", n))
+                        .num_columns(2)
+                        .spacing([24.0, 4.0])
+                        .show(ui, |ui| {
+                            for (keys, what) in &section.rows {
+                                ui.label(egui::RichText::new(keys).monospace());
+                                ui.label(*what);
+                                ui.end_row();
+                            }
+                        });
+                }
+            });
+        ui.add_space(8.0);
+        if ui.button("닫기").clicked() {
+            close = true;
+        }
+    });
+    close || modal.should_close()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn all_keys(is_mac: bool) -> Vec<String> {
+        sections(is_mac)
+            .into_iter()
+            .flat_map(|s| s.rows.into_iter().map(|(k, _)| k))
+            .collect()
+    }
+
+    #[test]
+    fn placeholders_are_filled() {
+        for mac in [false, true] {
+            assert!(all_keys(mac).iter().all(|k| !k.contains('{')));
+        }
+    }
+
+    #[test]
+    fn modifier_names_follow_os() {
+        let mac = all_keys(true);
+        assert!(
+            mac.iter()
+                .all(|k| !k.contains("Ctrl") && !k.contains("Alt+"))
+        );
+        assert!(mac.iter().any(|k| k == "Cmd+Shift+."));
+        let win = all_keys(false);
+        assert!(
+            win.iter()
+                .all(|k| !k.contains("Cmd") && !k.contains("Option"))
+        );
+        assert!(win.iter().any(|k| k == "Ctrl+H"));
+    }
+}
