@@ -27,6 +27,10 @@ unicode-normalization = "0.1.26"
 # (local offset refuses to work in multi-threaded Unix processes), `jiff`
 # (bundles more tz handling than needed).
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+# Open a file with the OS default app (Windows ShellExecuteW, macOS `open`)
+# from an OsStr path. Alternative: own `windows-sys` ShellExecuteW + `open`
+# command (more code; `windows-sys` may still come in M3 for shell menus).
+open = "5.4.5"
 
 [dev-dependencies]
 # Real temp directories for file system tests. Alternative: manual dirs in

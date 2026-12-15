@@ -10,7 +10,10 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use super::history::History;
 use crate::filesystem::listing::{Entry, Listing};
+use crate::filesystem::matcher::{self, PatternSet};
+use crate::filesystem::name;
 use crate::filesystem::sort::{self, SortKey, SortOrder};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,7 +110,14 @@ impl TabState {
         }
         match result {
             Ok(listing) => {
-                let focus = self.focus_after_load.take();
+                let mut focus = self.focus_after_load.take();
+                if listing.path != self.path {
+                    // Fell back to an ancestor (the folder is gone): names
+                    // selected there mean other files here.
+                    self.selection.clear();
+                    self.cursor = 0;
+                    focus = None;
+                }
                 self.path = listing.path;
                 self.entries = listing.entries;
                 self.skipped = listing.skipped;
@@ -294,6 +304,54 @@ impl TabState {
         self.selection.clear();
     }
 
+    /// `Num+`/`Num-`: add or remove visible entries matching `patterns`.
+    pub fn select_pattern(&mut self, patterns: &PatternSet, select: bool) {
+        let names: Vec<OsString> = self
+            .visible
+            .iter()
+            .map(|&i| &self.entries[i])
+            .filter(|e| patterns.matches(&name::compare_key(&e.name), e.is_dir()))
+            .map(|e| e.name.clone())
+            .collect();
+        for n in names {
+            if select {
+                self.selection.insert(n);
+            } else {
+                self.selection.remove(&n);
+            }
+        }
+    }
+
+    /// Quick search: the row of the first entry whose name starts with
+    /// `query` (see [`matcher::quick_match`]), looking from `from` in
+    /// `forward` direction and wrapping around. `..` never matches.
+    pub fn find_match(
+        &self,
+        query: &str,
+        composing: bool,
+        from: usize,
+        forward: bool,
+    ) -> Option<usize> {
+        let n = self.row_count();
+        if n == 0 {
+            return None;
+        }
+        (0..n)
+            .map(|k| {
+                if forward {
+                    (from + k) % n
+                } else {
+                    (from + n - k % n) % n
+                }
+            })
+            .find(|&row| match self.row(row) {
+                Some(Row::Entry(e)) => {
+                    matcher::quick_match(&name::compare_key(&e.name), query, composing)
+                }
+                _ => false,
+            })
+    }
+
     /// Path to open for the cursor row: the folder under the cursor, or the
     /// parent for `..`. `None` for files and when nothing is listed.
     pub fn enter_target(&self) -> Option<(PathBuf, Option<OsString>)> {
@@ -309,6 +367,13 @@ impl TabState {
         let parent = self.path.parent()?;
         Some((parent.to_path_buf(), self.path.file_name().map(Into::into)))
     }
+
+    /// Full path of the file under the cursor (`None` for folders and `..`).
+    pub fn cursor_file(&self) -> Option<PathBuf> {
+        self.cursor_entry()
+            .filter(|e| !e.is_dir())
+            .map(|e| self.path.join(&e.name))
+    }
 }
 
 /// One side of the window. Tabs are M3; M1 keeps exactly one, but the
@@ -317,13 +382,18 @@ impl TabState {
 pub struct Pane {
     pub tabs: Vec<TabState>,
     pub active: usize,
+    /// Shared by the pane's tabs.
+    pub history: History,
 }
 
 impl Pane {
     pub fn new(path: &Path) -> Self {
+        let mut history = History::default();
+        history.remember(path);
         Self {
             tabs: vec![TabState::new(path.to_path_buf())],
             active: 0,
+            history,
         }
     }
 
@@ -578,6 +648,24 @@ mod tests {
     }
 
     #[test]
+    fn refresh_fallback_to_ancestor_clears_selection() {
+        let mut tab = loaded(false);
+        tab.select_all();
+        tab.move_cursor(2);
+        tab.refresh(2);
+        // /home/u was deleted; the loader listed /home, which also has an
+        // `a.txt`.
+        let entries = vec![
+            entry("a.txt", EntryKind::File, false, 1),
+            entry("u2", EntryKind::Dir, false, 0),
+        ];
+        tab.apply(2, listing("/home", entries), false);
+        assert_eq!(tab.path, Path::new("/home"));
+        assert_eq!(tab.selection_len(), 0);
+        assert_eq!(tab.cursor(), 0);
+    }
+
+    #[test]
     fn parent_focuses_folder_we_left() {
         let mut tab = TabState::new("/home/u/docs".into());
         let (parent, focus) = tab.parent_target().unwrap();
@@ -609,5 +697,77 @@ mod tests {
         tab.navigate("/home/u/docs".into(), None, 2);
         assert_eq!(tab.selection_len(), 0);
         assert_eq!(tab.row_count(), 1);
+    }
+
+    /// Rows: `..`, `바나나`(dir), `apple.txt`, `banana.txt`, `berry.rs`.
+    fn search_tab() -> TabState {
+        let mut tab = TabState::new("/s".into());
+        tab.navigate("/s".into(), None, 1);
+        let entries = vec![
+            entry("banana.txt", EntryKind::File, false, 1),
+            entry("berry.rs", EntryKind::File, false, 1),
+            entry("apple.txt", EntryKind::File, false, 1),
+            entry("바나나", EntryKind::Dir, false, 0),
+        ];
+        tab.apply(1, listing("/s", entries), false);
+        tab
+    }
+
+    #[test]
+    fn find_match_forward_wraps_and_skips_parent() {
+        let tab = search_tab();
+        assert_eq!(tab.find_match("b", false, 0, true), Some(3));
+        assert_eq!(tab.find_match("b", false, 4, true), Some(4));
+        // From the last row, wraps to the top (skipping `..`).
+        assert_eq!(tab.find_match("a", false, 4, true), Some(2));
+        assert_eq!(tab.find_match("x", false, 0, true), None);
+        assert_eq!(tab.find_match("..", false, 0, true), None);
+    }
+
+    #[test]
+    fn find_match_backward() {
+        let tab = search_tab();
+        assert_eq!(tab.find_match("b", false, 3, false), Some(3));
+        assert_eq!(
+            tab.find_match("b", false, 2, false),
+            Some(4),
+            "wraps to end"
+        );
+    }
+
+    #[test]
+    fn find_match_choseong_and_composing() {
+        let tab = search_tab();
+        assert_eq!(tab.find_match("ㅂㄴ", false, 0, true), Some(1));
+        assert_eq!(tab.find_match("반", true, 0, true), Some(1));
+        assert_eq!(tab.find_match("반", false, 0, true), None);
+    }
+
+    #[test]
+    fn pattern_select_and_deselect() {
+        let mut tab = search_tab();
+        tab.select_pattern(&PatternSet::parse("*.txt"), true);
+        assert_eq!(tab.selection_len(), 2);
+        tab.select_pattern(&PatternSet::parse("*/"), true);
+        assert_eq!(tab.selection_len(), 3, "folder pattern");
+        tab.select_pattern(&PatternSet::parse("b*"), false);
+        assert_eq!(tab.selection_len(), 2, "banana.txt removed");
+    }
+
+    #[test]
+    fn pattern_skips_hidden_rows() {
+        let mut tab = loaded(false);
+        tab.select_pattern(&PatternSet::parse("*.*"), true);
+        assert_eq!(tab.selection_len(), 2, ".env hidden, docs is a folder");
+    }
+
+    #[test]
+    fn cursor_file_only_for_files() {
+        let mut tab = loaded(false);
+        assert_eq!(tab.cursor_file(), None, "..");
+        tab.set_cursor(1);
+        assert_eq!(tab.cursor_file(), None, "folder");
+        tab.set_cursor(2);
+        assert_eq!(tab.cursor_file(), Some(PathBuf::from("/home/u/a.txt")));
     }
 }

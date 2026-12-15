@@ -8,13 +8,14 @@ use eframe::egui::{
 };
 
 use super::pane::{LoadState, Row, TabState};
+use super::path_bar::{self, PathBarEvent, PathEdit};
 use super::theme::Palette;
 use crate::filesystem::listing::Entry;
 use crate::filesystem::sort::SortKey;
 use crate::filesystem::{format, name};
 use crate::platform;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PaneOutput {
     /// Any click inside the pane: make it the active pane.
     pub interacted: bool,
@@ -24,6 +25,27 @@ pub struct PaneOutput {
     pub sort_clicked: Option<SortKey>,
     /// Full rows that fit in the list (for PageUp/PageDown).
     pub page_rows: usize,
+    pub path_events: Vec<PathBarEvent>,
+    /// Where the path bar is (recent-paths popup opens below it).
+    pub path_bar_rect: Rect,
+    /// Where the list is (IME candidate window placement).
+    pub list_rect: Rect,
+}
+
+impl Default for PaneOutput {
+    fn default() -> Self {
+        Self {
+            interacted: false,
+            clicked_row: None,
+            double_clicked_row: None,
+            clicked_empty: false,
+            sort_clicked: None,
+            page_rows: 1,
+            path_events: Vec::new(),
+            path_bar_rect: Rect::NOTHING,
+            list_rect: Rect::NOTHING,
+        }
+    }
 }
 
 const EXT_W: f32 = 64.0;
@@ -47,7 +69,14 @@ fn columns(row: Rect) -> [Rect; 4] {
     ]
 }
 
-pub fn pane_ui(ui: &mut Ui, id: Id, tab: &mut TabState, active: bool, pal: &Palette) -> PaneOutput {
+pub fn pane_ui(
+    ui: &mut Ui,
+    id: Id,
+    tab: &mut TabState,
+    edit: Option<&mut PathEdit>,
+    active: bool,
+    pal: &Palette,
+) -> PaneOutput {
     let mut out = PaneOutput::default();
     let border = if active {
         Stroke::new(2.0_f32, pal.active_border)
@@ -59,21 +88,16 @@ pub fn pane_ui(ui: &mut Ui, id: Id, tab: &mut TabState, active: bool, pal: &Pale
         .inner_margin(2.0)
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
-            path_line(ui, tab, active, pal);
+            let (events, rect) = path_bar::path_bar(ui, id, &tab.path, edit, active, pal);
+            if events.contains(&PathBarEvent::Activated) {
+                out.interacted = true;
+            }
+            out.path_events = events;
+            out.path_bar_rect = rect;
             header(ui, id, tab, pal, &mut out);
             list(ui, id, tab, active, pal, &mut out);
         });
     out
-}
-
-fn path_line(ui: &mut Ui, tab: &TabState, active: bool, pal: &Palette) {
-    let text = name::display(tab.path.as_os_str());
-    let color = if active {
-        pal.active_border
-    } else {
-        pal.weak_fg
-    };
-    ui.add(egui::Label::new(egui::RichText::new(text).color(color)).truncate());
 }
 
 fn header(ui: &mut Ui, id: Id, tab: &TabState, pal: &Palette, out: &mut PaneOutput) {
@@ -131,6 +155,7 @@ fn list(
 ) {
     let row_h = ui.text_style_height(&TextStyle::Body) + 6.0;
     let area = ui.available_rect_before_wrap();
+    out.list_rect = area;
     // Registered before the rows, so rows win the hit test and this only
     // sees clicks on empty space.
     let bg = ui.interact(area, id.with("list-bg"), Sense::CLICK);

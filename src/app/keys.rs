@@ -36,6 +36,16 @@ pub enum Action {
     Sort(SortKey),
     ToggleHidden,
     Refresh,
+    Back,
+    Forward,
+    /// `Alt+↓`: recent paths popup.
+    RecentList,
+    /// `Alt+D` (mac also `Cmd+Shift+G`): edit the path bar.
+    EditPath,
+    /// `Num+`: select by pattern.
+    PatternSelect,
+    /// `Num-`: deselect by pattern.
+    PatternDeselect,
 }
 
 /// Plain modifier sets. `command` replaces Ctrl/Cmd in comparisons.
@@ -66,10 +76,25 @@ pub fn action_for(key: Key, physical: Option<Key>, m: Modifiers, is_mac: bool) -
         }
     };
 
+    // Brackets by position too: on many layouts `[` needs AltGr/Option.
+    let is = |k: Key| key == k || physical == Some(k);
+
     match key {
         Key::ArrowUp if alt || (is_mac && cmd) => Some(Parent),
         Key::ArrowUp => mv(self::Move::Up),
+        Key::ArrowDown if alt => Some(RecentList),
         Key::ArrowDown => mv(self::Move::Down),
+        Key::ArrowLeft if alt => Some(Back),
+        Key::ArrowRight if alt => Some(Forward),
+        _ if is_mac && cmd && is(Key::OpenBracket) => Some(Back),
+        _ if is_mac && cmd && is(Key::CloseBracket) => Some(Forward),
+        Key::D if alt => Some(EditPath),
+        Key::G if is_mac && cmd_shift => Some(EditPath),
+        // Numpad `+` only: Shift+`=` also gives logical `+` but its
+        // physical key is `=`. Numpad `-` and the main `-` are the same
+        // key to egui, so plain `-` also opens deselect (not in search).
+        Key::Plus if none && physical == Some(Key::Plus) => Some(PatternSelect),
+        Key::Minus if none => Some(PatternDeselect),
         Key::PageUp => mv(self::Move::PageUp),
         Key::PageDown => mv(self::Move::PageDown),
         Key::Home => mv(self::Move::Home),
@@ -91,6 +116,14 @@ pub fn action_for(key: Key, physical: Option<Key>, m: Modifiers, is_mac: bool) -
         _ if is_mac && cmd_shift && physical == Some(Key::Period) => Some(ToggleHidden),
         _ => None,
     }
+}
+
+/// Whether text typed with modifiers `m` goes to quick search. Cmd/Ctrl
+/// are shortcuts and mac Option types symbols, so those are dropped; but
+/// Windows AltGr (reported as Ctrl+Alt) types ordinary letters (`ł`, `@`).
+pub fn is_search_text(m: Modifiers, is_windows: bool) -> bool {
+    let alt_gr = is_windows && m.ctrl && m.alt;
+    alt_gr || !(m.alt || m.command || m.ctrl)
 }
 
 #[cfg(test)]
@@ -225,9 +258,65 @@ mod tests {
     }
 
     #[test]
+    fn history_keys() {
+        for mac in [false, true] {
+            assert_eq!(act(Key::ArrowLeft, ALT, mac), Some(Action::Back));
+            assert_eq!(act(Key::ArrowRight, ALT, mac), Some(Action::Forward));
+            assert_eq!(act(Key::ArrowDown, ALT, mac), Some(Action::RecentList));
+        }
+        assert_eq!(act(Key::OpenBracket, cmd(true), true), Some(Action::Back));
+        assert_eq!(
+            act(Key::CloseBracket, cmd(true), true),
+            Some(Action::Forward)
+        );
+        // Layouts where `[` is typed differently: the key position counts.
+        assert_eq!(
+            action_for(Key::A, Some(Key::OpenBracket), cmd(true), true),
+            Some(Action::Back)
+        );
+        assert_eq!(act(Key::OpenBracket, cmd(false), false), None);
+        assert_eq!(act(Key::ArrowLeft, NONE, false), None);
+    }
+
+    #[test]
+    fn edit_path_keys() {
+        for mac in [false, true] {
+            assert_eq!(act(Key::D, ALT, mac), Some(Action::EditPath));
+        }
+        assert_eq!(act(Key::G, cmd(true) | SHIFT, true), Some(Action::EditPath));
+        assert_eq!(act(Key::G, cmd(false) | SHIFT, false), None);
+    }
+
+    #[test]
+    fn pattern_keys() {
+        assert_eq!(act(Key::Plus, NONE, false), Some(Action::PatternSelect));
+        // Shift+`=` → logical `+`, physical `=`: left to quick search.
+        assert_eq!(action_for(Key::Plus, Some(Key::Equals), SHIFT, false), None);
+        assert_eq!(action_for(Key::Plus, Some(Key::Equals), NONE, false), None);
+        assert_eq!(act(Key::Minus, NONE, false), Some(Action::PatternDeselect));
+        // Cmd/Ctrl +/- stay UI zoom (handled by eframe).
+        assert_eq!(act(Key::Minus, cmd(false), false), None);
+    }
+
+    #[test]
     fn refresh() {
         for mac in [false, true] {
             assert_eq!(act(Key::R, cmd(mac), mac), Some(Action::Refresh));
         }
+    }
+
+    #[test]
+    fn search_text_modifiers() {
+        assert!(is_search_text(NONE, false));
+        assert!(is_search_text(SHIFT, true));
+        // mac Option symbols, Cmd/Ctrl shortcuts: dropped.
+        assert!(!is_search_text(ALT, false));
+        assert!(!is_search_text(cmd(true), false));
+        assert!(!is_search_text(cmd(false), true));
+        // Windows AltGr = Ctrl+Alt (Shift may be held too).
+        let alt_gr = cmd(false) | ALT;
+        assert!(is_search_text(alt_gr, true));
+        assert!(is_search_text(alt_gr | SHIFT, true));
+        assert!(!is_search_text(alt_gr, false));
     }
 }
