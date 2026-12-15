@@ -7,6 +7,13 @@
 use std::ffi::OsStr;
 use std::fs::Metadata;
 
+/// Opens `path` with the OS default app (Windows `ShellExecuteW`, macOS
+/// `open`, Linux `xdg-open`). May block briefly (macOS waits for `open`),
+/// so call it off the UI thread. The path goes to the OS unconverted.
+pub fn open_with_default_app(path: &std::path::Path) -> std::io::Result<()> {
+    open::that_detached(path)
+}
+
 /// Size unit base the OS file manager uses: Finder 1000, Explorer 1024.
 pub const SIZE_UNIT_BASE: u64 = if cfg!(target_os = "macos") {
     1000

@@ -1,0 +1,75 @@
+//! Small file system checks off the UI thread: path bar completion and
+//! resolution, existence of recent folders. Any of them can hang on an
+//! unreachable network drive, so none runs on the UI thread.
+//!
+//! Like [`super::loader`]: one short-lived thread per request, results
+//! tagged with a generation so the receiver drops stale ones.
+
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread;
+
+use eframe::egui;
+
+use crate::filesystem::path_input::Resolved;
+
+pub enum JobResult {
+    /// Folder suggestions for a pane's path field.
+    Completions {
+        pane: usize,
+        generation: u64,
+        paths: Vec<PathBuf>,
+    },
+    /// What `Enter` in a pane's path field points at.
+    Resolved {
+        pane: usize,
+        generation: u64,
+        resolved: Resolved,
+    },
+    /// Whether entry `index` of the recent-folders popup still exists.
+    RecentExists {
+        generation: u64,
+        index: usize,
+        exists: bool,
+    },
+}
+
+pub struct Jobs {
+    tx: Sender<JobResult>,
+    rx: Receiver<JobResult>,
+    next_generation: u64,
+}
+
+impl Jobs {
+    pub fn new() -> Self {
+        let (tx, rx) = channel();
+        Self {
+            tx,
+            rx,
+            next_generation: 1,
+        }
+    }
+
+    pub fn next_generation(&mut self) -> u64 {
+        let g = self.next_generation;
+        self.next_generation += 1;
+        g
+    }
+
+    /// Runs `job` on its own thread and repaints when it is done. If no
+    /// thread can be started the request is dropped; the caller's pending
+    /// state stays until the user tries again.
+    pub fn spawn(&self, ctx: &egui::Context, job: impl FnOnce() -> JobResult + Send + 'static) {
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        let _ = thread::Builder::new().name("fs-job".into()).spawn(move || {
+            // Receiver gone means the app is closing; nothing to do.
+            let _ = tx.send(job());
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn try_recv(&self) -> Option<JobResult> {
+        self.rx.try_recv().ok()
+    }
+}

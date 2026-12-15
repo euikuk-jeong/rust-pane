@@ -127,10 +127,26 @@ pub fn nearest_existing_dir(path: &Path) -> Option<PathBuf> {
     path.ancestors().find(|p| p.is_dir()).map(Path::to_path_buf)
 }
 
+/// Whether `path` is an existing folder (symlinks followed). Can block on
+/// a slow or unreachable drive: call it off the UI thread.
+pub fn is_existing_dir(path: &Path) -> bool {
+    path.is_dir()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn existing_dir_check() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("f");
+        fs::write(&file, b"").unwrap();
+        assert!(is_existing_dir(dir.path()));
+        assert!(!is_existing_dir(&file));
+        assert!(!is_existing_dir(&dir.path().join("gone")));
+    }
 
     fn find<'a>(listing: &'a Listing, name: &str) -> &'a Entry {
         listing
