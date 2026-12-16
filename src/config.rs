@@ -36,6 +36,8 @@ pub const ZOOM_RANGE: (f32, f32) = (0.5, 3.0);
 pub const SIDEBAR_WIDTH_RANGE: (f32, f32) = (160.0, 320.0);
 /// Left pane share of the pane area.
 pub const SPLIT_RANGE: (f32, f32) = (0.15, 0.85);
+/// Width range of a draggable list column (extension, size, modified).
+pub const COLUMN_WIDTH_RANGE: (f32, f32) = (32.0, 400.0);
 
 /// Settings file contents. Paths are stored as UTF-8 strings: a path that
 /// is not valid UTF-8 is left out when saving (see [`Settings::storable`]).
@@ -59,6 +61,8 @@ pub struct Settings {
     pub active_pane: usize,
     pub favorites: Vec<PathBuf>,
     // Tables last: TOML puts plain values of a table before its sub-tables.
+    /// Shared by both panes; the name column takes the rest.
+    pub columns: ColumnWidths,
     pub window: Option<WindowGeometry>,
     /// Left, then right. Missing entries start at the home folder.
     pub panes: Vec<PaneSettings>,
@@ -77,8 +81,28 @@ impl Default for Settings {
             split: 0.5,
             active_pane: 0,
             favorites: Vec::new(),
+            columns: ColumnWidths::default(),
             window: None,
             panes: Vec::new(),
+        }
+    }
+}
+
+/// List column widths in points (zoom not applied).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColumnWidths {
+    pub extension: f32,
+    pub size: f32,
+    pub modified: f32,
+}
+
+impl Default for ColumnWidths {
+    fn default() -> Self {
+        Self {
+            extension: 64.0,
+            size: 84.0,
+            modified: 128.0,
         }
     }
 }
@@ -132,6 +156,11 @@ impl Settings {
         if self.active_pane > 1 {
             self.active_pane = 0;
         }
+        let dc = ColumnWidths::default();
+        let c = &mut self.columns;
+        c.extension = clamp_or(c.extension, COLUMN_WIDTH_RANGE, dc.extension);
+        c.size = clamp_or(c.size, COLUMN_WIDTH_RANGE, dc.size);
+        c.modified = clamp_or(c.modified, COLUMN_WIDTH_RANGE, dc.modified);
         if let Some(w) = self.window.as_mut() {
             let dw = WindowGeometry::default();
             w.width = clamp_or(w.width, (800.0, 16384.0), dw.width);
@@ -353,6 +382,11 @@ mod tests {
             split: 0.4,
             active_pane: 1,
             favorites: vec![PathBuf::from("/home/u/작업"), PathBuf::from("/tmp")],
+            columns: ColumnWidths {
+                extension: 50.0,
+                size: 100.0,
+                modified: 140.0,
+            },
             window: Some(WindowGeometry {
                 width: 1280.0,
                 height: 800.0,
@@ -407,6 +441,20 @@ mod tests {
         assert_eq!(w.width, 800.0);
         assert_eq!(w.height, WindowGeometry::default().height);
         assert_eq!(w.x, None);
+    }
+
+    #[test]
+    fn column_widths_are_clamped_and_partial_table_keeps_defaults() {
+        let text = "[columns]\nextension = 1.0\nsize = nan\n";
+        let c = parse(text).unwrap().settings.columns;
+        assert_eq!(c.extension, COLUMN_WIDTH_RANGE.0);
+        assert_eq!(c.size, ColumnWidths::default().size);
+        assert_eq!(c.modified, ColumnWidths::default().modified);
+        let c = parse("[columns]\nmodified = 9999.0\n")
+            .unwrap()
+            .settings
+            .columns;
+        assert_eq!(c.modified, COLUMN_WIDTH_RANGE.1);
     }
 
     #[test]

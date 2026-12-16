@@ -5,11 +5,13 @@
 //! every other disk access ([`jobs`]) run on background threads so slow
 //! drives never freeze the window.
 
+mod elide;
 mod fonts;
 mod help;
 mod history;
 mod jobs;
 mod keys;
+mod layers;
 mod layout;
 mod loader;
 pub mod pane;
@@ -28,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::config::{self, PaneSettings, Settings, Theme, WindowGeometry};
+use crate::config::{self, ColumnWidths, PaneSettings, Settings, Theme, WindowGeometry};
 use crate::filesystem::matcher::PatternSet;
 use crate::filesystem::path_input::{self, Resolved};
 use crate::filesystem::{format, listing, name};
@@ -36,6 +38,7 @@ use crate::platform;
 use history::History;
 use jobs::{JobResult, Jobs};
 use keys::{Action, Move};
+use layers::Layer;
 use loader::{Loader, Target};
 use pane::Pane;
 use path_bar::{PathBarEvent, PathEdit};
@@ -108,6 +111,7 @@ pub struct RustPaneApp {
     show_drive_tabs: bool,
     sidebar_width: f32,
     split: f32,
+    columns: ColumnWidths,
     zoom: f32,
     favorites: Vec<PathBuf>,
     /// Last normal (not maximized) window size and position.
@@ -193,6 +197,7 @@ impl RustPaneApp {
             show_drive_tabs: s.show_drive_tabs,
             sidebar_width: s.sidebar_width,
             split: s.split,
+            columns: s.columns,
             zoom: s.zoom,
             favorites: s.favorites.clone(),
             window: s.window,
@@ -226,6 +231,7 @@ impl RustPaneApp {
             split: self.split,
             active_pane: self.active,
             favorites: self.favorites.clone(),
+            columns: self.columns,
             window: self.window,
             panes: self
                 .panes
@@ -521,19 +527,33 @@ impl RustPaneApp {
         }
     }
 
+    /// What is open, for [`layers::top`]. An open path field counts even
+    /// when egui has just taken its focus away (Esc, a press on its
+    /// suggestion list): that key or click belongs to the field, which
+    /// settles it while drawn.
+    fn open_layers(&self, ctx: &egui::Context) -> layers::Open {
+        layers::Open {
+            help: self.help_open,
+            dialog: self.pattern_dialog.is_some(),
+            menu: egui::Popup::is_any_open(ctx),
+            recent_popup: self.recent_popup.is_some(),
+            path_completions: self
+                .path_edit
+                .iter()
+                .flatten()
+                .any(|e| !e.completions.is_empty()),
+            path_edit: self.path_edit.iter().any(Option::is_some),
+            quick_search: self.quick_search.is_active(),
+        }
+    }
+
+    /// Keys for the list (and quick search on it).
     fn handle_input(&mut self, ctx: &egui::Context) {
-        // A focused widget (path field, dialog field) owns the keyboard.
-        // An open path field does too even when egui has just taken its
-        // focus away (Esc, a press on its suggestion list): that key or
-        // click belongs to the field, which settles it while drawn.
-        if ctx.memory(|m| m.focused().is_some()) || self.path_edit.iter().any(Option::is_some) {
+        // A focused text field owns the keyboard.
+        if ctx.memory(|m| m.focused().is_some()) {
             return;
         }
         let events = ctx.input(|i| i.events.clone());
-        if self.recent_popup.is_some() {
-            self.handle_popup_keys(ctx, &events);
-            return;
-        }
         let now = Instant::now();
         // The text a key produces arrives right after its key event; drop
         // it when the key already did something (`Num+` → no `+` search).
@@ -793,6 +813,9 @@ impl RustPaneApp {
         self.page_rows[p] = out.page_rows;
         self.path_bar_rect[p] = out.path_bar_rect;
         self.list_rect[p] = out.list_rect;
+        if let Some(columns) = out.columns {
+            self.columns = columns;
+        }
         if out.interacted {
             self.set_active(p);
             self.quick_search.end();
@@ -831,6 +854,8 @@ impl RustPaneApp {
         match event {
             PathBarEvent::Navigate(path) => self.go(ctx, p, path, None),
             PathBarEvent::BeginEdit => {
+                // The field takes the keyboard; the popup must not keep it.
+                self.recent_popup = None;
                 self.path_edit[p] = Some(PathEdit::new(&self.panes[p].tab().path));
             }
             PathBarEvent::Cancel => self.close_path_edit(ctx, p),
@@ -1085,13 +1110,14 @@ impl RustPaneApp {
                 let id = egui::Id::new(("pane", p));
                 let edit = self.path_edit[p].as_mut();
                 let tab = self.panes[p].tab_mut();
+                let columns = self.columns;
                 let out = ui
                     .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                         // Content wider than the pane must not cover the
                         // divider or the other pane.
                         // (1pt spare for the 2pt active border.)
                         ui.set_clip_rect(rect.expand(1.0).intersect(ui.clip_rect()));
-                        view::pane_ui(ui, id, tab, edit, drives.as_deref(), active, pal)
+                        view::pane_ui(ui, id, tab, edit, drives.as_deref(), columns, active, pal)
                     })
                     .inner;
                 outputs.push((p, out));
@@ -1204,14 +1230,24 @@ impl eframe::App for RustPaneApp {
             self.refresh_volumes(ctx);
         }
 
-        // `F1` closes the help it opened; keys never reach the list
-        // behind it (Esc there would also clear the selection).
-        let help_was_open = self.help_open;
-        if help_was_open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1)) {
-            self.help_open = false;
-        }
-        if self.pattern_dialog.is_none() && !help_was_open {
-            self.handle_input(ctx);
+        // Keys go to the topmost open layer only, so one `Esc` closes one
+        // thing (a menu's Esc must not also clear the selection).
+        match layers::top(&self.open_layers(ctx)) {
+            // `F1` closes the help it opened; Esc is the overlay's own.
+            Layer::Help => {
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1)) {
+                    self.help_open = false;
+                }
+            }
+            // A focused text field keeps its keys (Enter or a digit must
+            // not open a recent folder while typing).
+            Layer::RecentPopup if ctx.memory(|m| m.focused().is_none()) => {
+                let events = ctx.input(|i| i.events.clone());
+                self.handle_popup_keys(ctx, &events);
+            }
+            Layer::RecentPopup => {}
+            layer if layer.widget_owned() => {}
+            _ => self.handle_input(ctx),
         }
         if let Some(wait) = self.quick_search.tick(Instant::now()) {
             ctx.request_repaint_after(wait);
