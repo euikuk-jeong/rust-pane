@@ -9,10 +9,11 @@ use eframe::egui::{
 
 use std::path::{Path, PathBuf};
 
-use super::layout;
 use super::pane::{LoadState, Row, TabState};
 use super::path_bar::{self, PathBarEvent, PathEdit};
 use super::theme::Palette;
+use super::{elide, layout};
+use crate::config::ColumnWidths;
 use crate::filesystem::listing::Entry;
 use crate::filesystem::sort::SortKey;
 use crate::filesystem::{format, name};
@@ -27,6 +28,8 @@ pub struct PaneOutput {
     pub clicked_empty: bool,
     pub sort_clicked: Option<SortKey>,
     pub drive_clicked: Option<PathBuf>,
+    /// New column widths (header edge dragged or reset).
+    pub columns: Option<ColumnWidths>,
     /// Full rows that fit in the list (for PageUp/PageDown).
     pub page_rows: usize,
     pub path_events: Vec<PathBarEvent>,
@@ -45,6 +48,7 @@ impl Default for PaneOutput {
             clicked_empty: false,
             sort_clicked: None,
             drive_clicked: None,
+            columns: None,
             page_rows: 1,
             path_events: Vec::new(),
             path_bar_rect: Rect::NOTHING,
@@ -53,33 +57,42 @@ impl Default for PaneOutput {
     }
 }
 
-const EXT_W: f32 = 64.0;
-const SIZE_W: f32 = 84.0;
-const DATE_W: f32 = 128.0;
 const MARK_W: f32 = 14.0;
 const ICON_W: f32 = 18.0;
 const PAD: f32 = 6.0;
+/// Half width of the draggable strip on a header column edge.
+const EDGE_GRAB: f32 = 3.0;
 
 /// Column rects inside a row: name, extension, size, date.
-fn columns(row: Rect) -> [Rect; 4] {
-    let date_x = row.right() - DATE_W;
-    let size_x = date_x - SIZE_W;
-    let ext_x = (size_x - EXT_W).max(row.left() + 80.0);
+fn columns(row: Rect, widths: ColumnWidths) -> [Rect; 4] {
+    let e = layout::column_edges(row.left(), row.right(), widths);
     let span = |l: f32, r: f32| Rect::from_x_y_ranges(l..=r, row.y_range());
     [
-        span(row.left(), ext_x),
-        span(ext_x, size_x),
-        span(size_x, date_x),
-        span(date_x, row.right()),
+        span(e[0], e[1]),
+        span(e[1], e[2]),
+        span(e[2], e[3]),
+        span(e[3], e[4]),
     ]
 }
 
+/// The width a header edge resizes: edge 0 = extension, 1 = size,
+/// 2 = modified (the column right of the edge).
+fn width_mut(w: &mut ColumnWidths, edge: usize) -> &mut f32 {
+    match edge {
+        0 => &mut w.extension,
+        1 => &mut w.size,
+        _ => &mut w.modified,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn pane_ui(
     ui: &mut Ui,
     id: Id,
     tab: &mut TabState,
     edit: Option<&mut PathEdit>,
     drives: Option<&[(PathBuf, String)]>,
+    widths: ColumnWidths,
     active: bool,
     pal: &Palette,
 ) -> PaneOutput {
@@ -103,8 +116,8 @@ pub fn pane_ui(
             }
             out.path_events = events;
             out.path_bar_rect = rect;
-            header(ui, id, tab, pal, &mut out);
-            list(ui, id, tab, active, pal, &mut out);
+            header(ui, id, tab, widths, pal, &mut out);
+            list(ui, id, tab, widths, active, pal, &mut out);
         });
     out
 }
@@ -128,12 +141,19 @@ fn drive_tabs(ui: &mut Ui, drives: &[(PathBuf, String)], current: &Path, out: &m
     });
 }
 
-fn header(ui: &mut Ui, id: Id, tab: &TabState, pal: &Palette, out: &mut PaneOutput) {
+fn header(
+    ui: &mut Ui,
+    id: Id,
+    tab: &TabState,
+    widths: ColumnWidths,
+    pal: &Palette,
+    out: &mut PaneOutput,
+) {
     let h = ui.text_style_height(&TextStyle::Body) + 6.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
     ui.painter()
         .rect_filled(rect, CornerRadius::ZERO, pal.header_bg);
-    let cols = columns(rect);
+    let cols = columns(rect, widths);
     let specs = [
         ("이름", SortKey::Name, Align2::LEFT_CENTER),
         ("확장자", SortKey::Extension, Align2::LEFT_CENTER),
@@ -164,6 +184,59 @@ fn header(ui: &mut Ui, id: Id, tab: &TabState, pal: &Palette, out: &mut PaneOutp
             pal.text_fg,
         );
     }
+    column_edges(ui, id, rect, widths, pal, out);
+}
+
+/// Draggable edges left of the extension, size and modified columns;
+/// double-click restores the default width. Registered after the sort
+/// areas, so they win the hit test on their strip.
+fn column_edges(
+    ui: &mut Ui,
+    id: Id,
+    rect: Rect,
+    widths: ColumnWidths,
+    pal: &Palette,
+    out: &mut PaneOutput,
+) {
+    let edges = layout::column_edges(rect.left(), rect.right(), widths);
+    let mut defaults = ColumnWidths::default();
+    let mut changed = widths;
+    for k in 0..3 {
+        let x = edges[k + 1];
+        let strip = Rect::from_x_y_ranges(x - EDGE_GRAB..=x + EDGE_GRAB, rect.y_range());
+        let edge_id = id.with(("column-edge", k));
+        let resp = ui.interact(strip, edge_id, Sense::CLICK | Sense::DRAG);
+        // The column's right edge at drag start, fixed for the drag.
+        let anchor_id = edge_id.with("anchor");
+        if resp.drag_started() {
+            ui.data_mut(|d| d.insert_temp(anchor_id, edges[k + 2]));
+        }
+        if resp.double_clicked() {
+            *width_mut(&mut changed, k) = *width_mut(&mut defaults, k);
+        } else if resp.dragged() {
+            let right = ui.data(|d| d.get_temp(anchor_id)).unwrap_or(edges[k + 2]);
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let w = width_mut(&mut changed, k);
+                *w = layout::dragged_width(right, pos.x, rect.left(), *w);
+            }
+        }
+        if resp.drag_started() || resp.clicked() {
+            out.interacted = true;
+        }
+        let hot = resp.hovered() || resp.dragged();
+        if hot {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        let stroke = if hot {
+            Stroke::new(2.0_f32, pal.active_border)
+        } else {
+            ui.visuals().widgets.noninteractive.bg_stroke
+        };
+        ui.painter().vline(x, rect.y_range().shrink(3.0), stroke);
+    }
+    if changed != widths {
+        out.columns = Some(changed);
+    }
 }
 
 /// Scroll state kept between frames: offset and viewport height.
@@ -177,6 +250,7 @@ fn list(
     ui: &mut Ui,
     id: Id,
     tab: &mut TabState,
+    widths: ColumnWidths,
     active: bool,
     pal: &Palette,
     out: &mut PaneOutput,
@@ -228,7 +302,13 @@ fn list(
             if let Some(row) = tab.row(index) {
                 let is_cursor = index == tab.cursor();
                 let selected = matches!(row, Row::Entry(e) if tab.is_selected(e));
-                paint_row(ui, rect, row, is_cursor, selected, active, pal, &font, base);
+                let cut = paint_row(
+                    ui, rect, row, widths, is_cursor, selected, active, pal, &font, base,
+                );
+                // Full name (with extension) only when the row shortened it.
+                if let (true, Row::Entry(e)) = (cut, row) {
+                    resp.on_hover_text(name::display(&e.name));
+                }
             }
         }
     });
@@ -279,18 +359,20 @@ fn empty_message(tab: &TabState) -> Option<(String, bool)> {
     }
 }
 
+/// Paints one row; `true` when the name or extension was shortened.
 #[allow(clippy::too_many_arguments)]
 fn paint_row(
     ui: &Ui,
     rect: Rect,
     row: Row<'_>,
+    widths: ColumnWidths,
     is_cursor: bool,
     selected: bool,
     active: bool,
     pal: &Palette,
     font: &FontId,
     size_base: u64,
-) {
+) -> bool {
     let painter = ui.painter();
     if is_cursor && active {
         painter.rect_filled(rect, CornerRadius::same(2), pal.cursor_bg);
@@ -317,7 +399,7 @@ fn paint_row(
         pal.text_fg
     };
 
-    let [name_col, ext_col, size_col, date_col] = columns(rect);
+    let [name_col, ext_col, size_col, date_col] = columns(rect, widths);
     if selected {
         painter.text(
             name_col.left_center() + Vec2::new(3.0, 0.0),
@@ -350,20 +432,23 @@ fn paint_row(
         ),
         Row::Entry(e) => cells(e, size_base),
     };
+    let inner = |c: Rect| c.shrink2(Vec2::new(PAD, 0.0));
+    let name_cut = elide::middle(&name_text, fits_in(ui, font, name_rect.width()));
+    let ext_cut = elide::end(&ext_text, fits_in(ui, font, inner(ext_col).width()));
+    let shown = |cut: &Option<String>, full: &str| cut.as_deref().unwrap_or(full).to_owned();
     cell(
         ui,
         name_rect,
-        &name_text,
+        &shown(&name_cut, &name_text),
         font,
         fg,
         hidden,
         Align2::LEFT_CENTER,
     );
-    let inner = |c: Rect| c.shrink2(Vec2::new(PAD, 0.0));
     cell(
         ui,
         inner(ext_col),
-        &ext_text,
+        &shown(&ext_cut, &ext_text),
         font,
         fg,
         hidden,
@@ -387,6 +472,19 @@ fn paint_row(
         false,
         Align2::LEFT_CENTER,
     );
+    name_cut.is_some() || ext_cut.is_some()
+}
+
+/// Whether a text fits `width` in `font` (one line), for [`elide`].
+fn fits_in<'a>(ui: &'a Ui, font: &'a FontId, width: f32) -> impl Fn(&str) -> bool + 'a {
+    move |s: &str| {
+        let w = ui.fonts(|f| {
+            f.layout_no_wrap(s.to_owned(), font.clone(), Color32::PLACEHOLDER)
+                .size()
+                .x
+        });
+        w <= width
+    }
 }
 
 fn cells(e: &Entry, size_base: u64) -> (String, String, String, String) {
