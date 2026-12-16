@@ -1,4 +1,4 @@
-//! Background job queue: one worker thread runs copy and move jobs one
+//! Background job queue: one worker thread runs copy, move and delete jobs one
 //! after another, so browsing never waits for them.
 //!
 //! The app submits [`JobSpec`]s and polls [`Queue::try_recv`] each frame.
@@ -17,6 +17,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::OpError;
+use super::delete::{Mode, delete};
 use super::transfer::{
     Answer, Choice, Conflict, Failure, Kind, Observer, Policy, Progress, Report, transfer,
 };
@@ -24,11 +25,31 @@ use super::transfer::{
 pub type JobId = u64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JobSpec {
-    pub kind: Kind,
-    pub sources: Vec<PathBuf>,
-    pub dest: PathBuf,
-    pub policy: Policy,
+pub enum JobSpec {
+    Transfer {
+        kind: Kind,
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        policy: Policy,
+    },
+    Delete {
+        mode: Mode,
+        sources: Vec<PathBuf>,
+    },
+}
+
+impl JobSpec {
+    fn run(&self, obs: &mut impl Observer) -> Report {
+        match self {
+            JobSpec::Transfer {
+                kind,
+                sources,
+                dest,
+                policy,
+            } => transfer(*kind, sources, dest, *policy, obs),
+            JobSpec::Delete { mode, sources } => delete(*mode, sources, obs),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,12 +237,9 @@ fn worker(
             next_ask: &mut next_ask,
             last_progress: None,
         };
-        let spec = &work.spec;
         // A bug in one job must not end the queue for every later job.
-        let report = panic::catch_unwind(AssertUnwindSafe(|| {
-            transfer(spec.kind, &spec.sources, &spec.dest, spec.policy, &mut obs)
-        }))
-        .unwrap_or_else(|_| lost_report());
+        let report = panic::catch_unwind(AssertUnwindSafe(|| work.spec.run(&mut obs)))
+            .unwrap_or_else(|_| lost_report());
         send(Event::Finished(work.id, report));
     }
 }
@@ -308,7 +326,7 @@ mod tests {
     }
 
     fn copy_spec(dir: &TempDir, names: &[&str], policy: Policy) -> JobSpec {
-        JobSpec {
+        JobSpec::Transfer {
             kind: Kind::Copy,
             sources: names
                 .iter()
@@ -349,6 +367,28 @@ mod tests {
         assert!(matches!(next_main(&mut q), Event::Finished(id, _) if id == second));
         assert!(q.is_idle());
         assert_eq!(fs::read_to_string(dir.path().join("dst/b")).unwrap(), "b");
+    }
+
+    /// A delete waits behind a copy like any job.
+    #[test]
+    fn delete_job_runs_in_queue() {
+        let dir = setup();
+        fs::write(dir.path().join("src/a"), "a").unwrap();
+        let mut q = queue();
+        let copy = q.submit(copy_spec(&dir, &["a"], Policy::Ask));
+        let del = q.submit(JobSpec::Delete {
+            mode: Mode::Permanent,
+            sources: vec![dir.path().join("src/a")],
+        });
+        assert_eq!(next_main(&mut q), Event::Started(copy));
+        assert!(matches!(next_main(&mut q), Event::Finished(id, _) if id == copy));
+        assert_eq!(next_main(&mut q), Event::Started(del));
+        let Event::Finished(id, report) = next_main(&mut q) else {
+            panic!()
+        };
+        assert_eq!((id, report.done.len()), (del, 1));
+        assert!(!dir.path().join("src/a").exists());
+        assert!(dir.path().join("dst/a").exists());
     }
 
     #[test]

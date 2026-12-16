@@ -65,6 +65,7 @@ pub struct ViewPrefs {
     pub show_hidden: bool,
     pub show_sidebar: bool,
     pub show_drive_tabs: bool,
+    pub confirm_trash: bool,
 }
 
 /// Draws the bar; `prefs` is changed by the ⚙ menu. `jobs`: summary text
@@ -141,6 +142,8 @@ fn prefs_menu(ui: &mut egui::Ui, prefs: &mut ViewPrefs) {
     ui.checkbox(&mut prefs.show_sidebar, "사이드바");
     ui.checkbox(&mut prefs.show_drive_tabs, "드라이브 탭");
     ui.checkbox(&mut prefs.show_hidden, "숨김 파일 표시");
+    ui.separator();
+    ui.checkbox(&mut prefs.confirm_trash, "휴지통으로 보내기 전에 묻기");
 }
 
 #[cfg(test)]

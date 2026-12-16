@@ -1,13 +1,56 @@
-//! Copy and move jobs as the window shows them: progress, waiting
+//! Copy, move and delete jobs as the window shows them: progress, waiting
 //! conflicts, results. Fed by [`queue::Event`]s; no egui here.
 
 use std::path::PathBuf;
 
 use crate::filesystem::name;
 use crate::filesystem::ops::OpError;
+use crate::filesystem::ops::delete::{Mode, may_delete_for_good};
 use crate::filesystem::ops::queue::{Event, JobId};
 use crate::filesystem::ops::transfer::{Conflict, Kind, Progress, Report};
 use crate::platform::names::NameProblem;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskKind {
+    Copy,
+    Move,
+    Trash,
+    Delete,
+}
+
+impl From<Kind> for TaskKind {
+    fn from(kind: Kind) -> Self {
+        match kind {
+            Kind::Copy => TaskKind::Copy,
+            Kind::Move => TaskKind::Move,
+        }
+    }
+}
+
+impl From<Mode> for TaskKind {
+    fn from(mode: Mode) -> Self {
+        match mode {
+            Mode::Trash => TaskKind::Trash,
+            Mode::Permanent => TaskKind::Delete,
+        }
+    }
+}
+
+impl TaskKind {
+    pub fn verb(self) -> &'static str {
+        match self {
+            TaskKind::Copy => "복사",
+            TaskKind::Move => "이동",
+            TaskKind::Trash => "휴지통 이동",
+            TaskKind::Delete => "영구 삭제",
+        }
+    }
+
+    /// The source rows leave their folder (cursor goes to the next one).
+    pub fn removes_sources(self) -> bool {
+        self != TaskKind::Copy
+    }
+}
 
 /// The source pane as it was when the job was submitted. Results change
 /// its cursor and selection only if the user has not moved since.
@@ -22,10 +65,11 @@ pub struct PaneStamp {
 #[derive(Debug, Clone)]
 pub struct Task {
     pub id: JobId,
-    pub kind: Kind,
+    pub kind: TaskKind,
     /// Top-level items.
     pub count: usize,
-    pub dest: PathBuf,
+    /// `None` for a delete.
+    pub dest: Option<PathBuf>,
     /// `None` for files dropped from the OS.
     pub stamp: Option<PaneStamp>,
     pub started: bool,
@@ -39,9 +83,28 @@ pub struct Task {
 
 impl Task {
     pub fn title(&self) -> String {
-        let verb = verb(self.kind);
-        let dest = name::display(self.dest.as_os_str());
-        format!("{verb} {}개 항목 → {dest}", self.count)
+        let verb = self.kind.verb();
+        match &self.dest {
+            Some(dest) => {
+                let dest = name::display(dest.as_os_str());
+                format!("{verb} {}개 항목 → {dest}", self.count)
+            }
+            None => format!("{verb} {}개 항목", self.count),
+        }
+    }
+
+    /// Items a finished trash job could not put in the trash, to offer
+    /// for permanent delete.
+    pub fn trash_failures(&self) -> Vec<PathBuf> {
+        match (&self.report, self.kind) {
+            (Some(r), TaskKind::Trash) => r
+                .failed
+                .iter()
+                .filter(|f| may_delete_for_good(f))
+                .map(|f| f.path.clone())
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// 0.0..=1.0 by bytes, else by items.
@@ -61,10 +124,7 @@ impl Task {
 }
 
 pub fn verb(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Copy => "복사",
-        Kind::Move => "이동",
-    }
+    TaskKind::from(kind).verb()
 }
 
 #[derive(Debug, Default)]
@@ -137,7 +197,7 @@ impl Tasks {
         }
         let running: Vec<&Task> = self.list.iter().filter(|t| t.report.is_none()).collect();
         if let Some(first) = running.iter().find(|t| t.started).or(running.first()) {
-            let mut text = format!("{} {:.0}%", verb(first.kind), first.fraction() * 100.0);
+            let mut text = format!("{} {:.0}%", first.kind.verb(), first.fraction() * 100.0);
             if running.len() > 1 {
                 text.push_str(&format!(" (+{} 대기)", running.len() - 1));
             }
@@ -155,7 +215,7 @@ impl Tasks {
 
 /// One-line result for the status bar.
 pub fn result_text(task: &Task) -> (String, bool) {
-    let verb = verb(task.kind);
+    let verb = task.kind.verb();
     let Some(r) = &task.report else {
         return (String::new(), false);
     };
@@ -214,9 +274,9 @@ mod tests {
     fn task(id: JobId) -> Task {
         Task {
             id,
-            kind: Kind::Copy,
+            kind: TaskKind::Copy,
             count: 2,
-            dest: "/d".into(),
+            dest: Some("/d".into()),
             stamp: None,
             started: false,
             progress: Progress::default(),
@@ -322,6 +382,54 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(result_text(&x).0, "복사 작업을 취소했습니다");
+    }
+
+    #[test]
+    fn delete_titles_and_texts() {
+        let mut x = task(1);
+        x.kind = TaskKind::Trash;
+        x.dest = None;
+        assert_eq!(x.title(), "휴지통 이동 2개 항목");
+        x.report = Some(Report {
+            done: vec!["/s/a".into(), "/s/b".into()],
+            ..Default::default()
+        });
+        assert_eq!(result_text(&x).0, "휴지통 이동 완료: 2개 항목");
+        x.kind = TaskKind::Delete;
+        x.report = Some(Report {
+            cancelled: true,
+            ..Default::default()
+        });
+        assert_eq!(result_text(&x).0, "영구 삭제 작업을 취소했습니다");
+    }
+
+    /// Only trash jobs offer their failures, and not missing items.
+    #[test]
+    fn trash_failures_skip_missing() {
+        let failed = vec![
+            Failure {
+                path: "/s/net".into(),
+                error: OpError::Io {
+                    kind: std::io::ErrorKind::Other,
+                    message: "no trash".into(),
+                },
+            },
+            Failure {
+                path: "/s/gone".into(),
+                error: OpError::Io {
+                    kind: std::io::ErrorKind::NotFound,
+                    message: String::new(),
+                },
+            },
+        ];
+        let mut x = task(1);
+        x.report = Some(Report {
+            failed,
+            ..Default::default()
+        });
+        assert!(x.trash_failures().is_empty());
+        x.kind = TaskKind::Trash;
+        assert_eq!(x.trash_failures(), vec![PathBuf::from("/s/net")]);
     }
 
     #[test]

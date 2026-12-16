@@ -50,6 +50,31 @@ pub fn sections(is_mac: bool) -> Vec<Section> {
                 (k("F5 / F6"), "다른 pane으로 복사 / 이동 (확인창)"),
                 (k("F2 / Shift+F6"), "이름 변경 (F2 다시: 선택 범위 바꾸기)"),
                 (k("F7 / {C}+Shift+N"), "새 폴더"),
+                (
+                    if is_mac {
+                        k("F8 / Delete / {C}+Backspace")
+                    } else {
+                        k("F8 / Delete")
+                    },
+                    "휴지통으로 이동",
+                ),
+                (
+                    if is_mac {
+                        k("Shift+F8 / {C}+{A}+Backspace")
+                    } else {
+                        k("Shift+F8 / Shift+Delete")
+                    },
+                    "영구 삭제",
+                ),
+                (
+                    k("{C}+C / X → {C}+V"),
+                    "복사 / 잘라내기 → 이 폴더에 붙여넣기",
+                ),
+                (
+                    k("{C}+Shift+C / {C}+{A}+C"),
+                    "이름 / 전체 경로를 텍스트로 복사",
+                ),
+                (k("{A}+Shift+Enter"), "폴더 크기 계산"),
                 (k("{C}+J"), "충돌 확인 · 작업 패널"),
                 (k("끌어다 놓기"), "다른 pane으로 복사 (Shift: 이동)"),
             ],

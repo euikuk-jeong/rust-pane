@@ -4,7 +4,9 @@
 //! extras (mac `Cmd+↑`, hidden toggle) take `is_mac` so both OS tables can
 //! be tested on any machine.
 
-use eframe::egui::{Key, Modifiers};
+use std::collections::HashSet;
+
+use eframe::egui::{Event, Key, Modifiers};
 
 use crate::filesystem::sort::SortKey;
 
@@ -58,6 +60,143 @@ pub enum Action {
     NewFolder,
     /// `Cmd/Ctrl+J`: answer a waiting conflict, else show the job panel.
     Jobs,
+    /// `F8` / `Delete` (mac also `Cmd+Backspace`): to the trash.
+    Trash,
+    /// `Shift+F8` / `Shift+Delete` (mac also `Cmd+Option+Backspace`).
+    DeleteForever,
+    /// `Alt+Shift+Enter`: size of the selected (or cursor) folders.
+    FolderSize,
+    /// `Cmd/Ctrl+C`: put the files on the app's own clipboard.
+    ClipCopy,
+    /// `Cmd/Ctrl+X`.
+    ClipCut,
+    /// `Cmd/Ctrl+V`: copy or move them into this pane's folder.
+    ClipPaste,
+    /// `Cmd/Ctrl+Shift+C`: names as text.
+    CopyNames,
+    /// `Cmd/Ctrl+Alt+C`: full paths as text.
+    CopyPaths,
+}
+
+/// egui-winit turns the clipboard shortcuts into these events instead of
+/// key presses (also Windows `Ctrl+Insert`, `Shift+Insert`,
+/// `Shift+Delete`), with or without extra modifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Clip {
+    Copy,
+    Cut,
+    Paste,
+}
+
+/// What a clipboard event means for the list, given the modifiers held.
+pub fn clip_action(clip: Clip, m: Modifiers, is_windows: bool) -> Option<Action> {
+    let cmd = only(m, true, false, false);
+    let shift = only(m, false, true, false);
+    match clip {
+        Clip::Copy if cmd => Some(Action::ClipCopy),
+        Clip::Copy if only(m, true, true, false) => Some(Action::CopyNames),
+        Clip::Copy if only(m, true, false, true) => Some(Action::CopyPaths),
+        Clip::Cut if cmd => Some(Action::ClipCut),
+        // Windows `Shift+Delete` arrives as cut.
+        Clip::Cut if is_windows && shift => Some(Action::DeleteForever),
+        Clip::Paste if cmd || (is_windows && shift) => Some(Action::ClipPaste),
+        _ => None,
+    }
+}
+
+impl Action {
+    /// Acts once per key press: a held key's auto-repeat must not queue
+    /// the same delete or paste again before the list refreshes.
+    pub fn once_per_press(self) -> bool {
+        matches!(
+            self,
+            Action::Trash | Action::DeleteForever | Action::ClipPaste | Action::FolderSize
+        )
+    }
+}
+
+/// Pairs clipboard shortcuts with their key releases.
+///
+/// egui-winit swallows the press of a clipboard shortcut: it sends a
+/// [`Clip`] event instead, and for paste only while the OS clipboard holds
+/// text. The release still arrives as a key. So a release of `V` or
+/// `Insert` whose press never arrived, with no clipboard event since, was
+/// a paste with no text on the OS clipboard. Held modifiers do not matter
+/// (Cmd/Ctrl may be let go before `V`). A clipboard event repeated while
+/// the key is held is ignored.
+#[derive(Debug, Default)]
+pub struct ClipKeys {
+    /// Keys whose press reached the app and are still down.
+    pressed: HashSet<Key>,
+    /// A clipboard event came and its key is not released yet.
+    pending: bool,
+}
+
+/// What one frame's events mean for the file clipboard.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ClipFrame {
+    /// A new clipboard shortcut (not a repeat).
+    pub clip: Option<Clip>,
+    /// A paste that sent no event (no text on the OS clipboard).
+    pub silent_paste: bool,
+}
+
+impl ClipKeys {
+    /// Reads every frame's events, whoever owns the keyboard, so a key
+    /// typed in a text field is not taken for a paste when its release
+    /// arrives after the field closed.
+    pub fn observe(&mut self, events: &[Event]) -> ClipFrame {
+        let mut frame = ClipFrame::default();
+        for ev in events {
+            match ev {
+                Event::Key {
+                    key, pressed: true, ..
+                } => self.press(*key),
+                Event::Key {
+                    key,
+                    pressed: false,
+                    ..
+                } => frame.silent_paste |= self.release(*key),
+                Event::Copy | Event::Cut | Event::Paste(_) => {
+                    let clip = match ev {
+                        Event::Copy => Clip::Copy,
+                        Event::Cut => Clip::Cut,
+                        _ => Clip::Paste,
+                    };
+                    if self.clip_event() {
+                        frame.clip = Some(clip);
+                    }
+                }
+                _ => {}
+            }
+        }
+        frame
+    }
+
+    fn press(&mut self, key: Key) {
+        self.pressed.insert(key);
+    }
+
+    /// A clipboard event: `false` for a repeat of the held shortcut.
+    fn clip_event(&mut self) -> bool {
+        !std::mem::replace(&mut self.pending, true)
+    }
+
+    /// A key release: `true` when it ends a paste no event reported.
+    fn release(&mut self, key: Key) -> bool {
+        if self.pressed.remove(&key) {
+            return false;
+        }
+        if std::mem::take(&mut self.pending) {
+            return false;
+        }
+        matches!(key, Key::V | Key::Insert)
+    }
+
+    /// The window lost the keyboard: releases may never come.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// Plain modifier sets. `command` replaces Ctrl/Cmd in comparisons.
@@ -132,6 +271,11 @@ pub fn action_for(key: Key, physical: Option<Key>, m: Modifiers, is_mac: bool) -
         Key::F7 if none => Some(NewFolder),
         Key::N if cmd_shift => Some(NewFolder),
         Key::J if cmd => Some(Jobs),
+        Key::F8 | Key::Delete if none => Some(Trash),
+        Key::F8 | Key::Delete if shift => Some(DeleteForever),
+        Key::Backspace if is_mac && cmd => Some(Trash),
+        Key::Backspace if is_mac && only(m, true, false, true) => Some(DeleteForever),
+        Key::Enter if only(m, false, true, true) => Some(FolderSize),
         Key::H if !is_mac && cmd => Some(ToggleHidden),
         _ if is_mac && cmd_shift && physical == Some(Key::Period) => Some(ToggleHidden),
         _ => None,
@@ -354,6 +498,119 @@ mod tests {
                 Some(Action::Sort(SortKey::Size))
             );
         }
+    }
+
+    #[test]
+    fn delete_and_size_keys() {
+        for mac in [false, true] {
+            assert_eq!(act(Key::F8, NONE, mac), Some(Action::Trash));
+            assert_eq!(act(Key::Delete, NONE, mac), Some(Action::Trash));
+            assert_eq!(act(Key::F8, SHIFT, mac), Some(Action::DeleteForever));
+            assert_eq!(act(Key::Delete, SHIFT, mac), Some(Action::DeleteForever));
+            assert_eq!(act(Key::Enter, ALT | SHIFT, mac), Some(Action::FolderSize));
+        }
+        assert_eq!(act(Key::Backspace, cmd(true), true), Some(Action::Trash));
+        assert_eq!(
+            act(Key::Backspace, cmd(true) | ALT, true),
+            Some(Action::DeleteForever)
+        );
+        // Windows Ctrl+Backspace deletes nothing.
+        assert_eq!(act(Key::Backspace, cmd(false), false), None);
+    }
+
+    #[test]
+    fn clipboard_events() {
+        for mac in [false, true] {
+            let c = cmd(mac);
+            assert_eq!(clip_action(Clip::Copy, c, !mac), Some(Action::ClipCopy));
+            assert_eq!(
+                clip_action(Clip::Copy, c | SHIFT, !mac),
+                Some(Action::CopyNames)
+            );
+            assert_eq!(
+                clip_action(Clip::Copy, c | ALT, !mac),
+                Some(Action::CopyPaths)
+            );
+            assert_eq!(clip_action(Clip::Cut, c, !mac), Some(Action::ClipCut));
+            assert_eq!(clip_action(Clip::Paste, c, !mac), Some(Action::ClipPaste));
+        }
+        // Windows: Shift+Delete, Shift+Insert.
+        assert_eq!(
+            clip_action(Clip::Cut, SHIFT, true),
+            Some(Action::DeleteForever)
+        );
+        assert_eq!(
+            clip_action(Clip::Paste, SHIFT, true),
+            Some(Action::ClipPaste)
+        );
+        assert_eq!(clip_action(Clip::Cut, SHIFT, false), None);
+    }
+
+    #[test]
+    fn clip_keys_pair_events_and_releases() {
+        let mut k = ClipKeys::default();
+        // Paste with text: the event acts, repeats and the release do not.
+        assert!(k.clip_event());
+        assert!(!k.clip_event());
+        assert!(!k.release(Key::V));
+        // Paste without text (Cmd/Ctrl+V or Shift+Insert): only the
+        // release comes, and it is the paste.
+        assert!(k.release(Key::V));
+        assert!(k.release(Key::Insert));
+        // Typed `v` / plain `Insert`: their presses arrived.
+        k.press(Key::V);
+        assert!(!k.release(Key::V));
+        k.press(Key::Insert);
+        assert!(!k.release(Key::Insert));
+        // Ctrl+C / Ctrl+Insert (copy): event, then its release.
+        assert!(k.clip_event());
+        assert!(!k.release(Key::Insert));
+        // Other swallowed releases are never a paste.
+        assert!(!k.release(Key::C));
+        k.clip_event();
+        k.reset();
+        assert!(k.clip_event());
+    }
+
+    fn key(key: Key, pressed: bool, modifiers: Modifiers) -> Event {
+        Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn clip_frames() {
+        let mut k = ClipKeys::default();
+        let paste = Event::Paste("x".into());
+        let first = k.observe(std::slice::from_ref(&paste));
+        assert_eq!(first.clip, Some(Clip::Paste));
+        // Held: repeated event, then the release.
+        let held = k.observe(&[paste, key(Key::V, false, cmd(false))]);
+        assert_eq!(held, ClipFrame::default());
+        // No text: release only, Ctrl already let go.
+        let silent = k.observe(&[key(Key::V, false, NONE)]);
+        assert!(silent.silent_paste);
+        // `v` typed (press seen in an earlier frame, maybe in a text
+        // field), released later: not a paste.
+        k.observe(&[key(Key::V, true, NONE)]);
+        assert!(!k.observe(&[key(Key::V, false, NONE)]).silent_paste);
+    }
+
+    #[test]
+    fn repeats_ignored_for_delete_and_paste() {
+        assert!(Action::Trash.once_per_press());
+        assert!(Action::ClipPaste.once_per_press());
+        assert!(
+            !Action::Move {
+                to: Move::Down,
+                extend: false
+            }
+            .once_per_press()
+        );
     }
 
     #[test]

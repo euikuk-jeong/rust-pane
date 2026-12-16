@@ -53,6 +53,8 @@ pub struct Settings {
     pub show_sidebar: bool,
     /// Default: on for Windows, off for macOS (the sidebar lists volumes).
     pub show_drive_tabs: bool,
+    /// Ask before moving to the trash (permanent delete always asks).
+    pub confirm_trash: bool,
     pub zoom: f32,
     pub sidebar_width: f32,
     /// Left pane share of the pane area; double-click on the divider = 0.5.
@@ -76,6 +78,7 @@ impl Default for Settings {
             show_hidden: false,
             show_sidebar: true,
             show_drive_tabs: cfg!(windows),
+            confirm_trash: true,
             zoom: 1.0,
             sidebar_width: 200.0,
             split: 0.5,

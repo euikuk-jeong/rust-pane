@@ -7,6 +7,8 @@ use eframe::egui::{
     TextFormat, TextStyle, Ui, Vec2, text::LayoutJob,
 };
 
+use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use super::pane::{LoadState, Row, TabState};
@@ -120,6 +122,7 @@ pub fn pane_ui(
     tab: &mut TabState,
     edit: Option<&mut PathEdit>,
     rename: Option<&mut RenameEdit>,
+    cut_names: Option<&HashSet<OsString>>,
     drives: Option<&[(PathBuf, String)]>,
     widths: ColumnWidths,
     active: bool,
@@ -146,7 +149,9 @@ pub fn pane_ui(
             out.path_events = events;
             out.path_bar_rect = rect;
             header(ui, id, tab, widths, pal, &mut out);
-            list(ui, id, tab, rename, widths, active, pal, &mut out);
+            list(
+                ui, id, tab, rename, cut_names, widths, active, pal, &mut out,
+            );
         });
     out
 }
@@ -281,6 +286,7 @@ fn list(
     id: Id,
     tab: &mut TabState,
     mut rename: Option<&mut RenameEdit>,
+    cut_names: Option<&HashSet<OsString>>,
     widths: ColumnWidths,
     active: bool,
     pal: &Palette,
@@ -349,9 +355,15 @@ fn list(
             }
             let is_cursor = index == tab.cursor();
             let selected = matches!(row, Row::Entry(e) if tab.is_selected(e));
-            let cut = paint_row(
-                ui, rect, row, widths, is_cursor, selected, active, pal, &font, base,
-            );
+            let dimmed =
+                matches!((row, cut_names), (Row::Entry(e), Some(c)) if c.contains(&e.name));
+            let look = RowLook {
+                is_cursor,
+                selected,
+                active,
+                dimmed,
+            };
+            let cut = paint_row(ui, rect, row, widths, look, pal, &font, base);
             let editing = match (&mut rename, row) {
                 (Some(edit), Row::Entry(e)) if e.name == edit.original => Some(edit),
                 _ => None,
@@ -445,6 +457,16 @@ fn empty_message(tab: &TabState) -> Option<(String, bool)> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RowLook {
+    is_cursor: bool,
+    selected: bool,
+    /// The pane is the active one.
+    active: bool,
+    /// On the clipboard to be moved (`Cmd/Ctrl+X`).
+    dimmed: bool,
+}
+
 /// Paints one row; `true` when the name or extension was shortened.
 #[allow(clippy::too_many_arguments)]
 fn paint_row(
@@ -452,13 +474,17 @@ fn paint_row(
     rect: Rect,
     row: Row<'_>,
     widths: ColumnWidths,
-    is_cursor: bool,
-    selected: bool,
-    active: bool,
+    look: RowLook,
     pal: &Palette,
     font: &FontId,
     size_base: u64,
 ) -> bool {
+    let RowLook {
+        is_cursor,
+        selected,
+        active,
+        dimmed,
+    } = look;
     let painter = ui.painter();
     if is_cursor && active {
         painter.rect_filled(rect, CornerRadius::same(2), pal.cursor_bg);
@@ -479,7 +505,7 @@ fn paint_row(
         pal.cursor_fg
     } else if selected {
         pal.selected_fg
-    } else if hidden {
+    } else if hidden || dimmed {
         pal.hidden_fg
     } else {
         pal.text_fg
@@ -639,12 +665,11 @@ fn fits_in<'a>(ui: &'a Ui, font: &'a FontId, width: f32) -> impl Fn(&str) -> boo
 
 fn cells(e: &Entry, size_base: u64) -> (String, String, String, String) {
     let ext = e.extension().map(name::display).unwrap_or_default();
-    let size = if e.is_dir() {
-        "<DIR>".to_string()
-    } else {
-        e.size
-            .map(|s| format::size(s, size_base))
-            .unwrap_or_default()
+    // A folder has a size only once counted (`Alt+Shift+Enter`).
+    let size = match e.size {
+        Some(s) => format::size(s, size_base),
+        None if e.is_dir() => "<DIR>".to_string(),
+        None => String::new(),
     };
     let date = e.modified.map(format::modified).unwrap_or_default();
     (name::display(e.stem()), ext, size, date)
