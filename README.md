@@ -3,22 +3,76 @@
 A dual-pane desktop file manager for Windows and macOS, written in Rust with
 [egui](https://github.com/emilk/egui) / eframe.
 
-Inspired by the dual-pane workflow of Total Commander, with a modern UI.
+Inspired by the dual-pane, keyboard-first workflow of Total Commander, with a
+modern UI. The interface is in Korean.
 
-**Status:** early skeleton. The app opens an empty window. No file features yet.
+**Status:** 0.1.0 — basic file management: browse, select, copy, move,
+rename, delete, new folder. See [CHANGELOG.md](CHANGELOG.md).
 
-## Requirements
+## Download
+
+Get the files from [Releases](https://github.com/euikuk-jeong/rust-pane/releases).
+
+| OS | File | Install |
+|----|------|---------|
+| Windows 10/11 (64-bit) | `rust-pane-<version>-windows-x86_64.zip` | Unzip, run `rust-pane.exe` |
+| macOS 11+ (Apple Silicon and Intel) | `rust-pane-<version>-macos-universal.dmg` | Open, drag `rust-pane` to `Applications` |
+
+The `.zip` for macOS holds the same app.
+
+### Opening an unsigned app
+
+Releases are not code-signed or notarized yet. The OS warns on the first
+start; after that the app opens normally.
+
+- **Windows** — SmartScreen shows "Windows protected your PC": click
+  **More info**, then **Run anyway**.
+- **macOS** — the first open is blocked. Open **System Settings → Privacy &
+  Security**, click **Open Anyway** next to rust-pane, and open it again.
+  Or, in Terminal:
+
+  ```sh
+  xattr -dr com.apple.quarantine /Applications/rust-pane.app
+  ```
+
+## Keys
+
+Keyboard first, mouse fully supported. `Cmd` on macOS, `Ctrl` on Windows.
+Press `F1` in the app for the full list.
+
+| Key | Action |
+|-----|--------|
+| `Tab` | Switch pane |
+| `Enter` / `Backspace` | Open / parent folder |
+| `Space`, `Insert`, `Shift+↑/↓` | Select |
+| Typing letters | Quick search (Korean initial consonants too) |
+| `F5` / `F6` | Copy / move to the other pane |
+| `F2` | Rename in place |
+| `F7` | New folder |
+| `F8`, `Delete` / `Shift+Delete` | To trash / delete permanently |
+| `Cmd/Ctrl+C`, `X`, `V` | Copy, cut, paste files (inside the app) |
+| `Alt+Shift+Enter` | Folder size |
+| `Alt+D` | Edit the path |
+
+## Build from source
 
 - Rust stable toolchain (installed via [rustup](https://rustup.rs)).
   `rust-toolchain.toml` selects stable plus `rustfmt` and `clippy`.
 - Windows: MSVC build tools (Visual Studio Build Tools, "Desktop development with C++").
 - macOS: Xcode Command Line Tools (`xcode-select --install`).
 
-## Run
-
 ```sh
 cargo run            # debug build
 cargo run --release  # release build
+```
+
+macOS app bundle (universal), as the release workflow makes it:
+
+```sh
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+cargo build --release --target aarch64-apple-darwin
+cargo build --release --target x86_64-apple-darwin
+packaging/macos/package.sh 0.1.0   # → dist/*.dmg, dist/*.zip
 ```
 
 ## Check and test
@@ -27,6 +81,7 @@ cargo run --release  # release build
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo test --lib trash -- --ignored   # uses the real Recycle Bin / Trash
 ```
 
 ## Layout
@@ -39,16 +94,26 @@ src/
 ├── config.rs      # settings file (TOML, OS config dir)
 ├── filesystem/    # file listing and operations (GUI-independent)
 └── platform/      # OS-specific differences
+tests/             # integration tests (Unicode names, long paths)
+packaging/         # macOS bundle files, release notes footer
 ```
 
-Integration tests go in `tests/` when the first one is added.
+## Releases and versions
+
+[Semantic Versioning](https://semver.org), 0.x for now: a minor version per
+milestone (0.2.0, 0.3.0, …), a patch version for fixes. To release:
+
+1. Set `version` in `Cargo.toml` and add its section to `CHANGELOG.md`.
+2. Push tag `vX.Y.Z` on `main`. The release workflow builds Windows and macOS
+   files and creates a **draft** release with them.
+3. Check the files on real machines, then publish the draft on GitHub.
 
 ## Platform support
 
-| OS      | Build | Run | Notes |
-|---------|-------|-----|-------|
-| Windows | not verified yet | not verified yet | |
-| macOS   | not verified yet | not verified yet | |
+| OS      | Build | Run |
+|---------|-------|-----|
+| Windows | CI (x86_64) | manual check before each release |
+| macOS   | CI (universal) | manual check before each release |
 
 CI runs `fmt`, `clippy` and `test` on Linux, Windows and macOS for every pull
 request. Linux is a development build target only, not a supported platform.
