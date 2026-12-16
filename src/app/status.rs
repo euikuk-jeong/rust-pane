@@ -67,18 +67,21 @@ pub struct ViewPrefs {
     pub show_drive_tabs: bool,
 }
 
-/// Draws the bar; `prefs` is changed by the ⚙ menu.
+/// Draws the bar; `prefs` is changed by the ⚙ menu. `jobs`: summary text
+/// and whether it needs the user. Returns whether the jobs area was clicked.
 pub fn status_bar(
     ui: &mut egui::Ui,
     info: &str,
     msg: Option<(String, Tone)>,
+    jobs: Option<(String, bool)>,
     prefs: &mut ViewPrefs,
     pal: &Palette,
-) {
+) -> bool {
+    let mut jobs_clicked = false;
     let h = ui.spacing().interact_size.y;
     let total = ui.available_width();
-    // The jobs area (M2) shares the right zone with ⚙.
-    let right_w = 160.0_f32.min(total * 0.25);
+    // The jobs area shares the right zone with ⚙.
+    let right_w = 240.0_f32.min(total * 0.3);
     let left_w = (total * 0.3).min(360.0);
     ui.horizontal(|ui| {
         zone(ui, left_w, h, |ui| {
@@ -106,8 +109,16 @@ pub fn status_bar(
             if prefs.show_hidden {
                 ui.label(egui::RichText::new("숨김 표시").color(pal.weak_fg));
             }
+            if let Some((text, attention)) = jobs {
+                let color = if attention { pal.warn_fg } else { pal.text_fg };
+                let resp = ui
+                    .add(egui::Button::new(egui::RichText::new(text).color(color)).small())
+                    .on_hover_text("작업 패널 (Cmd/Ctrl+J)");
+                jobs_clicked = resp.clicked();
+            }
         });
     });
+    jobs_clicked
 }
 
 fn zone(ui: &mut egui::Ui, w: f32, h: f32, add: impl FnOnce(&mut egui::Ui)) {

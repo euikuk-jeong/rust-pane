@@ -51,6 +51,9 @@ pub struct TabState {
     focus_after_load: Option<OsString>,
     /// Set when the cursor moved and the view should scroll to it.
     pub scroll_to_cursor: bool,
+    /// Counts cursor moves and folder changes by the user (not those of a
+    /// refresh), so a finished job can tell whether the user moved since.
+    moves: u64,
 }
 
 impl TabState {
@@ -67,7 +70,12 @@ impl TabState {
             selection: HashSet::new(),
             focus_after_load: None,
             scroll_to_cursor: true,
+            moves: 0,
         }
+    }
+
+    pub fn moves(&self) -> u64 {
+        self.moves
     }
 
     /// Starts showing `path`: clears the list and selection. After the
@@ -83,6 +91,7 @@ impl TabState {
         self.focus_after_load = focus;
         self.load = LoadState::Loading;
         self.generation = generation;
+        self.moves += 1;
     }
 
     /// Re-reads the same path, keeping list, cursor and selection until the
@@ -231,10 +240,12 @@ impl TabState {
         }
     }
 
+    /// A cursor move by the user (keys, click, quick search).
     pub fn set_cursor(&mut self, row: usize) {
         let last = self.row_count().saturating_sub(1);
         self.cursor = row.min(last);
         self.scroll_to_cursor = true;
+        self.moves += 1;
     }
 
     pub fn move_cursor(&mut self, delta: isize) {
@@ -366,6 +377,55 @@ impl TabState {
     pub fn parent_target(&self) -> Option<(PathBuf, Option<OsString>)> {
         let parent = self.path.parent()?;
         Some((parent.to_path_buf(), self.path.file_name().map(Into::into)))
+    }
+
+    /// What a file operation acts on: the selection in list order, else the
+    /// cursor entry. Empty on `..` or an empty list.
+    pub fn operation_names(&self) -> Vec<OsString> {
+        if self.selection.is_empty() {
+            return self
+                .cursor_entry()
+                .map(|e| e.name.clone())
+                .into_iter()
+                .collect();
+        }
+        self.visible
+            .iter()
+            .map(|&i| &self.entries[i].name)
+            .filter(|n| self.selection.contains(*n))
+            .cloned()
+            .collect()
+    }
+
+    pub fn deselect(&mut self, names: &[OsString]) {
+        for n in names {
+            self.selection.remove(n);
+        }
+    }
+
+    pub fn cursor_name(&self) -> Option<OsString> {
+        self.cursor_entry().map(|e| e.name.clone())
+    }
+
+    /// Where the cursor goes after the next listing (used with [`Self::refresh`]).
+    pub fn set_focus_after_load(&mut self, name: Option<OsString>) {
+        self.focus_after_load = name;
+    }
+
+    /// The entry to put the cursor on when the `gone` entries disappear
+    /// (deleted or moved away): the cursor entry if it stays, else the
+    /// next remaining one below, else the nearest one above.
+    pub fn focus_after_removal(&self, gone: &HashSet<OsString>) -> Option<OsString> {
+        let names: Vec<&OsString> = self
+            .visible
+            .iter()
+            .map(|&i| &self.entries[i].name)
+            .collect();
+        let at = self.cursor.checked_sub(self.row_offset())?.min(names.len());
+        let stays = |n: &&&OsString| !gone.contains(**n);
+        let below = names[at..].iter().find(stays);
+        let above = || names[..at].iter().rev().find(stays);
+        below.or_else(above).map(|n| (*n).clone())
     }
 
     /// Full path of the file under the cursor (`None` for folders and `..`).
@@ -780,5 +840,83 @@ mod tests {
         assert_eq!(tab.cursor_file(), None, "folder");
         tab.set_cursor(2);
         assert_eq!(tab.cursor_file(), Some(PathBuf::from("/home/u/a.txt")));
+    }
+
+    fn names(v: &[&str]) -> Vec<OsString> {
+        v.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn operation_names_are_selection_in_list_order_else_cursor() {
+        let mut tab = loaded(false);
+        // Rows: .., docs, a.txt, b.txt
+        assert!(tab.operation_names().is_empty(), "cursor on ..");
+        tab.set_cursor(2);
+        assert_eq!(tab.operation_names(), names(&["a.txt"]));
+        tab.set_cursor(3);
+        tab.toggle_cursor();
+        tab.set_cursor(1);
+        tab.toggle_cursor();
+        assert_eq!(tab.operation_names(), names(&["docs", "b.txt"]));
+        tab.deselect(&names(&["docs"]));
+        assert_eq!(tab.operation_names(), names(&["b.txt"]));
+    }
+
+    #[test]
+    fn focus_after_removal_prefers_next_then_previous() {
+        let mut tab = loaded(false);
+        let gone = |v: &[&str]| names(v).into_iter().collect::<HashSet<_>>();
+        tab.set_cursor(2); // a.txt
+        assert_eq!(
+            tab.focus_after_removal(&gone(&["b.txt"])),
+            Some("a.txt".into())
+        );
+        assert_eq!(
+            tab.focus_after_removal(&gone(&["a.txt"])),
+            Some("b.txt".into())
+        );
+        tab.set_cursor(3); // b.txt, last
+        assert_eq!(
+            tab.focus_after_removal(&gone(&["a.txt", "b.txt"])),
+            Some("docs".into())
+        );
+        assert_eq!(
+            tab.focus_after_removal(&gone(&["docs", "a.txt", "b.txt"])),
+            None
+        );
+        tab.set_cursor(0);
+        assert_eq!(tab.focus_after_removal(&gone(&["a.txt"])), None, "on ..");
+    }
+
+    #[test]
+    fn focus_after_load_moves_cursor_on_refresh() {
+        let mut tab = loaded(false);
+        tab.set_focus_after_load(Some("b.txt".into()));
+        tab.refresh(2);
+        let entries = vec![
+            entry("a.txt", EntryKind::File, false, 1),
+            entry("b.txt", EntryKind::File, false, 1),
+        ];
+        assert!(tab.apply(2, listing("/home/u", entries), false));
+        assert_eq!(cursor_name(&tab), "b.txt");
+        assert_eq!(tab.cursor_name(), Some("b.txt".into()));
+    }
+
+    /// A refresh that shifts the cursor (its row vanished) is not a user
+    /// move; keys and folder changes are.
+    #[test]
+    fn moves_count_user_moves_only() {
+        let mut tab = loaded(false);
+        tab.set_cursor(2); // a.txt
+        let before = tab.moves();
+        tab.refresh(2);
+        let entries = vec![entry("b.txt", EntryKind::File, false, 1)];
+        assert!(tab.apply(2, listing("/home/u", entries), false));
+        assert_eq!(cursor_name(&tab), "b.txt");
+        assert_eq!(tab.moves(), before);
+        tab.move_cursor(-1);
+        assert_eq!(tab.moves(), before + 1);
+        tab.navigate("/x".into(), None, 3);
+        assert_eq!(tab.moves(), before + 2);
     }
 }

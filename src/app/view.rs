@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use super::pane::{LoadState, Row, TabState};
 use super::path_bar::{self, PathBarEvent, PathEdit};
+use super::rename::RenameEdit;
 use super::theme::Palette;
 use super::{elide, layout};
 use crate::config::ColumnWidths;
@@ -37,6 +38,24 @@ pub struct PaneOutput {
     pub path_bar_rect: Rect,
     /// Where the list is (IME candidate window placement).
     pub list_rect: Rect,
+    pub rename: Option<RenameEvent>,
+    /// Rows dragged from the other pane and released on this one.
+    pub dropped: Option<DragFiles>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameEvent {
+    /// `Enter` in the field.
+    Commit,
+    /// `Esc`, a click elsewhere, or the row went away.
+    Cancel,
+}
+
+/// Drag and drop payload: rows dragged out of pane `from`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DragFiles {
+    pub from: Id,
+    pub paths: Vec<PathBuf>,
 }
 
 impl Default for PaneOutput {
@@ -53,8 +72,15 @@ impl Default for PaneOutput {
             path_events: Vec::new(),
             path_bar_rect: Rect::NOTHING,
             list_rect: Rect::NOTHING,
+            rename: None,
+            dropped: None,
         }
     }
+}
+
+/// Text field id for the inline rename in pane `id`.
+pub fn rename_field_id(id: Id) -> Id {
+    id.with("rename")
 }
 
 const MARK_W: f32 = 14.0;
@@ -62,6 +88,8 @@ const ICON_W: f32 = 18.0;
 const PAD: f32 = 6.0;
 /// Half width of the draggable strip on a header column edge.
 const EDGE_GRAB: f32 = 3.0;
+/// Frames the renamed row may stay undrawn before editing ends.
+const RENAME_HIDDEN_FRAMES: u8 = 3;
 
 /// Column rects inside a row: name, extension, size, date.
 fn columns(row: Rect, widths: ColumnWidths) -> [Rect; 4] {
@@ -91,6 +119,7 @@ pub fn pane_ui(
     id: Id,
     tab: &mut TabState,
     edit: Option<&mut PathEdit>,
+    rename: Option<&mut RenameEdit>,
     drives: Option<&[(PathBuf, String)]>,
     widths: ColumnWidths,
     active: bool,
@@ -117,7 +146,7 @@ pub fn pane_ui(
             out.path_events = events;
             out.path_bar_rect = rect;
             header(ui, id, tab, widths, pal, &mut out);
-            list(ui, id, tab, widths, active, pal, &mut out);
+            list(ui, id, tab, rename, widths, active, pal, &mut out);
         });
     out
 }
@@ -246,10 +275,12 @@ struct ScrollMemo {
     height: f32,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn list(
     ui: &mut Ui,
     id: Id,
     tab: &mut TabState,
+    mut rename: Option<&mut RenameEdit>,
     widths: ColumnWidths,
     active: bool,
     pal: &Palette,
@@ -287,10 +318,13 @@ fn list(
 
     let font = TextStyle::Body.resolve(ui.style());
     let base = platform::SIZE_UNIT_BASE;
+    let mut rename_drawn = false;
     let output = scroll.show_rows(ui, row_h, tab.row_count(), |ui, range| {
         for index in range {
-            let (rect, resp) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::CLICK);
+            let (rect, resp) = ui.allocate_exact_size(
+                Vec2::new(ui.available_width(), row_h),
+                Sense::CLICK | Sense::DRAG,
+            );
             if resp.double_clicked() {
                 out.double_clicked_row = Some(index);
                 out.interacted = true;
@@ -299,19 +333,71 @@ fn list(
                 out.clicked_row = Some((index, mods));
                 out.interacted = true;
             }
-            if let Some(row) = tab.row(index) {
-                let is_cursor = index == tab.cursor();
-                let selected = matches!(row, Row::Entry(e) if tab.is_selected(e));
-                let cut = paint_row(
-                    ui, rect, row, widths, is_cursor, selected, active, pal, &font, base,
-                );
-                // Full name (with extension) only when the row shortened it.
-                if let (true, Row::Entry(e)) = (cut, row) {
-                    resp.on_hover_text(name::display(&e.name));
+            let Some(row) = tab.row(index) else {
+                continue;
+            };
+            if let (true, Row::Entry(e)) = (resp.drag_started(), row) {
+                // A selected row drags the whole selection; another row
+                // drags itself only.
+                let names = if tab.is_selected(e) {
+                    tab.operation_names()
+                } else {
+                    vec![e.name.clone()]
+                };
+                let paths = names.iter().map(|n| tab.path.join(n)).collect();
+                resp.dnd_set_drag_payload(DragFiles { from: id, paths });
+            }
+            let is_cursor = index == tab.cursor();
+            let selected = matches!(row, Row::Entry(e) if tab.is_selected(e));
+            let cut = paint_row(
+                ui, rect, row, widths, is_cursor, selected, active, pal, &font, base,
+            );
+            let editing = match (&mut rename, row) {
+                (Some(edit), Row::Entry(e)) if e.name == edit.original => Some(edit),
+                _ => None,
+            };
+            if let Some(edit) = editing {
+                rename_drawn = true;
+                if let Some(event) = rename_field(ui, id, edit_rect(rect, widths), edit, pal) {
+                    out.rename = Some(event);
                 }
+            } else if let (true, Row::Entry(e)) = (cut, row) {
+                // Full name (with extension) only when the row shortened it.
+                resp.on_hover_text(name::display(&e.name));
             }
         }
     });
+    // The row scrolled away or vanished (refresh): editing ends. A few
+    // frames of grace, as the first scroll to the row may take a frame.
+    if let Some(edit) = rename {
+        if rename_drawn {
+            edit.hidden_frames = 0;
+        } else {
+            edit.hidden_frames += 1;
+            if edit.hidden_frames > RENAME_HIDDEN_FRAMES {
+                out.rename = Some(RenameEvent::Cancel);
+            } else {
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+    if let Some(files) = bg.dnd_release_payload::<DragFiles>() {
+        if files.from != id {
+            out.dropped = Some((*files).clone());
+            out.interacted = true;
+        }
+    }
+    if bg
+        .dnd_hover_payload::<DragFiles>()
+        .is_some_and(|f| f.from != id)
+    {
+        ui.painter().rect_stroke(
+            area.shrink(1.0),
+            CornerRadius::same(2),
+            Stroke::new(2.0_f32, pal.active_border),
+            StrokeKind::Inside,
+        );
+    }
     ui.data_mut(|d| {
         d.insert_temp(
             memo_id,
@@ -473,6 +559,70 @@ fn paint_row(
         Align2::LEFT_CENTER,
     );
     name_cut.is_some() || ext_cut.is_some()
+}
+
+/// Where the rename field goes: name and extension columns, after the icon.
+fn edit_rect(row: Rect, widths: ColumnWidths) -> Rect {
+    let [name_col, ext_col, ..] = columns(row, widths);
+    let left = name_col.left() + MARK_W + ICON_W;
+    Rect::from_x_y_ranges(left..=ext_col.right().max(left + 40.0), row.y_range())
+}
+
+/// Inline rename field. `Enter` commits (the app checks the name), `F2`
+/// cycles the selection, losing focus (Esc, click elsewhere) cancels.
+fn rename_field(
+    ui: &mut Ui,
+    id: Id,
+    rect: Rect,
+    edit: &mut RenameEdit,
+    pal: &Palette,
+) -> Option<RenameEvent> {
+    let field_id = rename_field_id(id);
+    let mut event = None;
+    if ui.memory(|m| m.has_focus(field_id)) {
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, egui::Key::Enter)) {
+            event = Some(RenameEvent::Commit);
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, egui::Key::F2)) {
+            edit.cycle();
+        }
+    }
+    let problem = edit.problem();
+    let before = edit.text.clone();
+    let output = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            let mut field = egui::TextEdit::singleline(&mut edit.text)
+                .id(field_id)
+                .desired_width(rect.width())
+                .margin(Vec2::new(2.0, 1.0));
+            if problem.is_some() {
+                field = field.text_color(pal.error_fg);
+            }
+            field.show(ui)
+        })
+        .inner;
+    if edit.text != before {
+        edit.error = None;
+    }
+    if std::mem::take(&mut edit.select_pending) {
+        output.response.request_focus();
+        let (start, end) = edit.selection();
+        let mut state = output.state.clone();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(start),
+                egui::text::CCursor::new(end),
+            )));
+        state.store(ui.ctx(), field_id);
+    } else if output.response.lost_focus() && event.is_none() {
+        event = Some(RenameEvent::Cancel);
+    }
+    // Live reason while the name is not allowed; stronger after Enter.
+    if let Some(text) = edit.error.as_ref().or(problem.as_ref()) {
+        output.response.show_tooltip_text(text.clone());
+    }
+    event
 }
 
 /// Whether a text fits `width` in `font` (one line), for [`elide`].

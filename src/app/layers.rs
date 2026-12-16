@@ -17,6 +17,8 @@ pub enum Layer {
     PathCompletions,
     /// Path field (`Esc` cancels editing).
     PathEdit,
+    /// `F2` rename field in a row (`Esc` cancels).
+    Rename,
     QuickSearch,
     /// The list itself: `Esc` clears the selection.
     List,
@@ -28,7 +30,7 @@ impl Layer {
     pub fn widget_owned(self) -> bool {
         matches!(
             self,
-            Layer::Dialog | Layer::Menu | Layer::PathCompletions | Layer::PathEdit
+            Layer::Dialog | Layer::Menu | Layer::PathCompletions | Layer::PathEdit | Layer::Rename
         )
     }
 }
@@ -42,6 +44,7 @@ pub struct Open {
     pub recent_popup: bool,
     pub path_completions: bool,
     pub path_edit: bool,
+    pub rename: bool,
     pub quick_search: bool,
 }
 
@@ -54,6 +57,7 @@ pub fn top(o: &Open) -> Layer {
         (o.recent_popup, Layer::RecentPopup),
         (o.path_completions, Layer::PathCompletions),
         (o.path_edit, Layer::PathEdit),
+        (o.rename, Layer::Rename),
         (o.quick_search, Layer::QuickSearch),
     ]
     .into_iter()
@@ -81,6 +85,7 @@ mod tests {
             recent_popup: true,
             path_completions: true,
             path_edit: true,
+            rename: true,
             quick_search: true,
         };
         let mut seen = Vec::new();
@@ -94,6 +99,7 @@ mod tests {
                 Layer::RecentPopup => o.recent_popup = false,
                 Layer::PathCompletions => o.path_completions = false,
                 Layer::PathEdit => o.path_edit = false,
+                Layer::Rename => o.rename = false,
                 Layer::QuickSearch => o.quick_search = false,
                 Layer::List => break,
             }
@@ -107,6 +113,7 @@ mod tests {
                 Layer::RecentPopup,
                 Layer::PathCompletions,
                 Layer::PathEdit,
+                Layer::Rename,
                 Layer::QuickSearch,
                 Layer::List,
             ]

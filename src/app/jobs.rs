@@ -11,6 +11,7 @@ use std::thread;
 
 use eframe::egui;
 
+use crate::filesystem::ops::OpError;
 use crate::filesystem::path_input::Resolved;
 
 pub enum JobResult {
@@ -34,6 +35,16 @@ pub enum JobResult {
     },
     /// Volumes for the sidebar and drive tabs.
     Volumes { generation: u64, list: Vec<PathBuf> },
+    /// `F7` done in `pane`: the new folder's path.
+    Created {
+        pane: usize,
+        result: Result<PathBuf, OpError>,
+    },
+    /// `F2` done in `pane`: the renamed entry's new path.
+    Renamed {
+        pane: usize,
+        result: Result<PathBuf, OpError>,
+    },
 }
 
 pub struct Jobs {
