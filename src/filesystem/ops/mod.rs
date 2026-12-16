@@ -1,0 +1,242 @@
+//! File operations that change the disk: copy, move, new folder, rename.
+//!
+//! Everything here blocks. Copy and move run on the job queue
+//! ([`queue`]); new folder and rename are single calls the app runs on a
+//! short background thread. Nothing here deletes a file the user did not
+//! ask to replace: an overwrite writes a temporary file first and only
+//! swaps it in when complete (see [`transfer`]).
+
+pub mod queue;
+pub mod transfer;
+
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::platform;
+use crate::platform::names::{NameProblem, check_name};
+
+/// Why an operation on one path failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpError {
+    Io {
+        kind: io::ErrorKind,
+        message: String,
+    },
+    InvalidName(NameProblem),
+    /// The target name is taken (rename and new folder never overwrite).
+    AlreadyExists,
+    /// Source and target are the same file.
+    SameFile,
+    /// A folder cannot go into itself or its own subfolder.
+    IntoItself,
+    /// Overwrite needs a file on both sides; a folder and a file (or the
+    /// reverse) can only be skipped or renamed.
+    KindMismatch,
+    /// The path has no name to copy (a drive or file system root).
+    NoName,
+    /// A named pipe, socket or device: opening it can block or never end.
+    Unsupported,
+    /// The job thread crashed; the job stopped.
+    Internal,
+}
+
+impl From<io::Error> for OpError {
+    fn from(e: io::Error) -> Self {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            return OpError::AlreadyExists;
+        }
+        OpError::Io {
+            kind: e.kind(),
+            message: e.to_string(),
+        }
+    }
+}
+
+/// A free name in `dir` for `name`: `report (2).pdf`, `report (3).pdf`,
+/// ... (Windows Explorer style). The number goes before the extension of
+/// a file; a folder or a dotfile such as `.bashrc` gets it at the end.
+pub fn unique_name(dir: &Path, name: &OsStr, is_dir: bool) -> io::Result<OsString> {
+    let path = Path::new(name);
+    let (stem, ext) = match (is_dir, path.file_stem(), path.extension()) {
+        (false, Some(stem), Some(ext)) => (stem, Some(ext)),
+        _ => (name, None),
+    };
+    for n in 2..10_000u32 {
+        let mut candidate = stem.to_os_string();
+        candidate.push(format!(" ({n})"));
+        if let Some(ext) = ext {
+            candidate.push(".");
+            candidate.push(ext);
+        }
+        if fs::symlink_metadata(dir.join(&candidate)).is_err() {
+            return Ok(candidate);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no free numbered name",
+    ))
+}
+
+/// Creates folder `name` in `parent` (`F7`). Fails if the name is taken.
+pub fn create_dir(parent: &Path, name: &OsStr) -> Result<PathBuf, OpError> {
+    check_name(name).map_err(OpError::InvalidName)?;
+    let path = parent.join(name);
+    fs::create_dir(&path)?;
+    Ok(path)
+}
+
+/// Renames `path` to `new_name` in the same folder (`F2`). Never
+/// overwrites. A change of letter case only (`a.txt` to `A.txt`) is
+/// allowed, also on case-insensitive file systems where the new name
+/// already "exists" as the file itself.
+pub fn rename(path: &Path, new_name: &OsStr) -> Result<PathBuf, OpError> {
+    let old_name = path.file_name().ok_or(OpError::NoName)?;
+    if old_name == new_name {
+        return Ok(path.to_path_buf());
+    }
+    check_name(new_name).map_err(OpError::InvalidName)?;
+    let target = path.with_file_name(new_name);
+    // A case-only change "exists" on a case-insensitive file system as the
+    // file itself. On a case-sensitive one it can be a second real file.
+    if fs::symlink_metadata(&target).is_ok() && !platform::same_entry(path, &target) {
+        return Err(OpError::AlreadyExists);
+    }
+    fs::rename(path, &target)?;
+    Ok(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn unique_name_numbers_before_extension() {
+        let dir = TempDir::new().unwrap();
+        let d = dir.path();
+        fs::write(d.join("report.pdf"), b"").unwrap();
+        let n = unique_name(d, OsStr::new("report.pdf"), false).unwrap();
+        assert_eq!(n, "report (2).pdf");
+        fs::write(d.join(&n), b"").unwrap();
+        let n = unique_name(d, OsStr::new("report.pdf"), false).unwrap();
+        assert_eq!(n, "report (3).pdf");
+    }
+
+    #[test]
+    fn unique_name_for_folder_dotfile_and_double_extension() {
+        let d = TempDir::new().unwrap();
+        let d = d.path();
+        let u = |n: &str, dir| unique_name(d, OsStr::new(n), dir).unwrap();
+        assert_eq!(u("photos.2024", true), "photos.2024 (2)");
+        assert_eq!(u(".bashrc", false), ".bashrc (2)");
+        assert_eq!(u("archive.tar.gz", false), "archive.tar (2).gz");
+        assert_eq!(u("바나나.txt", false), "바나나 (2).txt");
+    }
+
+    #[test]
+    fn create_dir_makes_folder_and_refuses_taken_or_bad_name() {
+        let dir = TempDir::new().unwrap();
+        let p = create_dir(dir.path(), OsStr::new("새 폴더")).unwrap();
+        assert!(p.is_dir());
+        assert_eq!(
+            create_dir(dir.path(), OsStr::new("새 폴더")),
+            Err(OpError::AlreadyExists)
+        );
+        assert_eq!(
+            create_dir(dir.path(), OsStr::new("a/b")),
+            Err(OpError::InvalidName(NameProblem::ForbiddenChar('/')))
+        );
+        assert!(matches!(
+            create_dir(&dir.path().join("missing"), OsStr::new("x")),
+            Err(OpError::Io {
+                kind: io::ErrorKind::NotFound,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn rename_changes_name_and_never_overwrites() {
+        let dir = TempDir::new().unwrap();
+        let d = dir.path();
+        fs::write(d.join("a.txt"), b"a").unwrap();
+        fs::write(d.join("b.txt"), b"b").unwrap();
+        assert_eq!(
+            rename(&d.join("a.txt"), OsStr::new("b.txt")),
+            Err(OpError::AlreadyExists)
+        );
+        assert_eq!(fs::read(d.join("b.txt")).unwrap(), b"b");
+        let p = rename(&d.join("a.txt"), OsStr::new("c.txt")).unwrap();
+        assert_eq!(p, d.join("c.txt"));
+        assert_eq!(names_in(d), ["b.txt", "c.txt"]);
+    }
+
+    #[test]
+    fn rename_same_name_is_noop_and_case_only_works() {
+        let dir = TempDir::new().unwrap();
+        let d = dir.path();
+        fs::write(d.join("note.txt"), b"x").unwrap();
+        assert_eq!(
+            rename(&d.join("note.txt"), OsStr::new("note.txt")).unwrap(),
+            d.join("note.txt")
+        );
+        rename(&d.join("note.txt"), OsStr::new("Note.txt")).unwrap();
+        assert_eq!(names_in(d), ["Note.txt"]);
+    }
+
+    /// Linux file systems are case-sensitive: `a.txt` and `A.txt` are two
+    /// files, and a case-only rename must not replace the other one. Same
+    /// for NFC and NFD spellings of one Hangul name.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn case_or_normalization_twin_is_not_overwritten() {
+        let dir = TempDir::new().unwrap();
+        let d = dir.path();
+        fs::write(d.join("a.txt"), b"lower").unwrap();
+        fs::write(d.join("A.txt"), b"upper").unwrap();
+        assert_eq!(
+            rename(&d.join("a.txt"), OsStr::new("A.txt")),
+            Err(OpError::AlreadyExists)
+        );
+        assert_eq!(fs::read(d.join("A.txt")).unwrap(), b"upper");
+        let nfc = "가.txt";
+        let nfd = "\u{1100}\u{1161}.txt";
+        fs::write(d.join(nfc), b"nfc").unwrap();
+        fs::write(d.join(nfd), b"nfd").unwrap();
+        assert_eq!(
+            rename(&d.join(nfc), OsStr::new(nfd)),
+            Err(OpError::AlreadyExists)
+        );
+        assert_eq!(fs::read(d.join(nfd)).unwrap(), b"nfd");
+    }
+
+    #[test]
+    fn rename_rejects_bad_name_and_missing_source() {
+        let dir = TempDir::new().unwrap();
+        let d = dir.path();
+        fs::write(d.join("a"), b"").unwrap();
+        assert_eq!(
+            rename(&d.join("a"), OsStr::new("")),
+            Err(OpError::InvalidName(NameProblem::Empty))
+        );
+        assert!(matches!(
+            rename(&d.join("missing"), OsStr::new("b")),
+            Err(OpError::Io {
+                kind: io::ErrorKind::NotFound,
+                ..
+            })
+        ));
+    }
+}

@@ -5,10 +5,13 @@
 //! development target only and follows the macOS (Unix) rules.
 
 pub mod fonts;
+pub mod names;
 pub mod volumes;
 
 use std::ffi::OsStr;
-use std::fs::Metadata;
+use std::fs::{self, Metadata};
+use std::io;
+use std::path::Path;
 
 /// Opens `path` with the OS default app (Windows `ShellExecuteW`, macOS
 /// `open`, Linux `xdg-open`). May block briefly (macOS waits for `open`),
@@ -36,11 +39,52 @@ pub fn is_hidden(name: &OsStr, meta: Option<&Metadata>) -> bool {
     imp::is_hidden(name, meta)
 }
 
+/// Creates a symbolic link at `link` that points where the link at
+/// `original` points (the link is copied, not what it points to).
+///
+/// Windows needs Developer Mode or admin rights to create links; without
+/// them this fails with permission denied.
+pub fn copy_symlink(original: &Path, link: &Path) -> io::Result<()> {
+    let target = fs::read_link(original)?;
+    imp::symlink(original, &target, link)
+}
+
+/// Whether two existing paths are one directory entry (links not
+/// followed). True for `a.txt` and `A.txt` only where the file system
+/// folds case and both name one file; false for two real files.
+pub fn same_entry(a: &Path, b: &Path) -> bool {
+    imp::same_entry(a, b)
+}
+
+/// Removes a file or a link. Windows refuses to delete a read-only file,
+/// so the attribute is cleared and the delete retried once.
+pub fn remove_file(path: &Path) -> io::Result<()> {
+    imp::remove_file(path)
+}
+
 #[cfg(unix)]
 mod imp {
     use std::ffi::OsStr;
-    use std::fs::Metadata;
+    use std::fs::{self, Metadata};
+    use std::io;
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    pub fn symlink(_original: &Path, target: &Path, link: &Path) -> io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    pub fn same_entry(a: &Path, b: &Path) -> bool {
+        match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+
+    pub fn remove_file(path: &Path) -> io::Result<()> {
+        fs::remove_file(path)
+    }
 
     pub fn is_hidden(name: &OsStr, meta: Option<&Metadata>) -> bool {
         name.as_bytes().first() == Some(&b'.') || has_hidden_flag(meta)
@@ -64,10 +108,51 @@ mod imp {
 mod imp {
     use std::ffi::OsStr;
     use std::fs::Metadata;
-    use std::os::windows::fs::MetadataExt;
+    use std::io;
+    use std::os::windows::fs::{FileTypeExt, MetadataExt};
+    use std::path::Path;
 
     // winnt.h
     const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+
+    /// No stable file id in std on Windows; the final path from the OS
+    /// carries the stored letter case, so one file gives one path.
+    pub fn same_entry(a: &Path, b: &Path) -> bool {
+        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    pub fn remove_file(path: &Path) -> io::Result<()> {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                let meta = std::fs::symlink_metadata(path)?;
+                let mut perms = meta.permissions();
+                if !perms.readonly() {
+                    return Err(e);
+                }
+                // Only the Windows READONLY attribute changes here.
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                std::fs::set_permissions(path, perms)?;
+                std::fs::remove_file(path)
+            }
+            result => result,
+        }
+    }
+
+    /// Windows links are typed: a directory link must be made as one.
+    pub fn symlink(original: &Path, target: &Path, link: &Path) -> io::Result<()> {
+        if std::fs::symlink_metadata(original)?
+            .file_type()
+            .is_symlink_dir()
+        {
+            std::os::windows::fs::symlink_dir(target, link)
+        } else {
+            std::os::windows::fs::symlink_file(target, link)
+        }
+    }
 
     pub fn is_hidden(_name: &OsStr, meta: Option<&Metadata>) -> bool {
         meta.is_some_and(|m| m.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0)
