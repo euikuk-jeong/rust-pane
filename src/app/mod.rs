@@ -5,6 +5,7 @@
 //! every other disk access ([`jobs`]) run on background threads so slow
 //! drives never freeze the window.
 
+mod dialogs;
 mod elide;
 mod fonts;
 mod help;
@@ -17,12 +18,15 @@ mod loader;
 pub mod pane;
 mod path_bar;
 mod quick_search;
+mod rename;
 mod saver;
 mod sidebar;
 mod status;
+mod tasks;
 mod theme;
 mod view;
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -32,9 +36,13 @@ use eframe::egui;
 
 use crate::config::{self, ColumnWidths, PaneSettings, Settings, Theme, WindowGeometry};
 use crate::filesystem::matcher::PatternSet;
+use crate::filesystem::ops::queue::{JobSpec, Queue};
+use crate::filesystem::ops::transfer::{Answer, Choice, Kind};
+use crate::filesystem::ops::{self, OpError};
 use crate::filesystem::path_input::{self, Resolved};
 use crate::filesystem::{format, listing, name};
 use crate::platform;
+use dialogs::{Confirm, ConflictOutcome, NewFolder, Outcome, PanelAction};
 use history::History;
 use jobs::{JobResult, Jobs};
 use keys::{Action, Move};
@@ -43,11 +51,13 @@ use loader::{Loader, Target};
 use pane::Pane;
 use path_bar::{PathBarEvent, PathEdit};
 use quick_search::QuickSearch;
+use rename::RenameEdit;
 use saver::Saver;
 use sidebar::{Places, SidebarOutput};
 use status::{Notice, ViewPrefs};
+use tasks::{PaneStamp, Task, Tasks};
 use theme::Palette;
-use view::PaneOutput;
+use view::{DragFiles, PaneOutput, RenameEvent};
 
 const IS_MAC: bool = cfg!(target_os = "macos");
 const IS_WINDOWS: bool = cfg!(windows);
@@ -104,6 +114,20 @@ pub struct RustPaneApp {
     notice_tx: Sender<String>,
     notice_rx: Receiver<String>,
     help_open: bool,
+
+    // File operations.
+    /// `None` if the worker thread could not start (shown at startup).
+    queue: Option<Queue>,
+    tasks: Tasks,
+    /// Job panel shown (when there are jobs). Opens on each new job.
+    panel_open: bool,
+    confirm: Option<Confirm>,
+    new_folder: Option<NewFolder>,
+    rename: Option<RenameEdit>,
+    /// The user asked to see the waiting conflict (badge, `Cmd/Ctrl+J`).
+    /// It never opens by itself: no focus stealing.
+    conflict_open: bool,
+    conflict_apply_rest: bool,
 
     // Settings (written to the file; see `snapshot`).
     theme: Theme,
@@ -164,6 +188,14 @@ impl RustPaneApp {
         let saver = settings_path
             .filter(|_| !(unreadable || foreign))
             .map(|path| Saver::new(ctx, path));
+        let wake = ctx.clone();
+        let queue = match Queue::new(move || wake.request_repaint()) {
+            Ok(q) => Some(q),
+            Err(e) => {
+                warnings.push(format!("파일 작업을 시작하지 못했습니다: {e}"));
+                None
+            }
+        };
 
         let s = startup.settings;
         ctx.set_theme(theme_preference(s.theme));
@@ -192,6 +224,14 @@ impl RustPaneApp {
             notice_tx,
             notice_rx,
             help_open: false,
+            queue,
+            tasks: Tasks::default(),
+            panel_open: false,
+            confirm: None,
+            new_folder: None,
+            rename: None,
+            conflict_open: false,
+            conflict_apply_rest: false,
             theme: s.theme,
             show_sidebar: s.show_sidebar,
             show_drive_tabs: s.show_drive_tabs,
@@ -440,6 +480,86 @@ impl RustPaneApp {
         while let Some(result) = self.jobs.try_recv() {
             self.apply_job(ctx, result);
         }
+        while let Some(event) = self.queue.as_mut().and_then(Queue::try_recv) {
+            if let Some(task) = self.tasks.apply(event) {
+                self.finish_task(ctx, task);
+            }
+        }
+    }
+
+    /// A copy or move ended: message, then the cursor rules on the source
+    /// pane (only if the user stayed put), then fresh listings.
+    fn finish_task(&mut self, ctx: &egui::Context, task: Task) {
+        let (text, error) = tasks::result_text(&task);
+        self.notice = Some(Notice { text, error });
+        if let (Some(stamp), Some(report)) = (&task.stamp, &task.report) {
+            let tab = self.panes[stamp.pane].tab_mut();
+            if tab.path == stamp.path && tab.moves() == stamp.moves {
+                let done: Vec<OsString> = report
+                    .done
+                    .iter()
+                    .filter_map(|p| p.file_name().map(Into::into))
+                    .collect();
+                tab.deselect(&done);
+                if task.kind == Kind::Move {
+                    // Moved-out rows vanish like deleted ones.
+                    let gone: HashSet<OsString> = done.into_iter().collect();
+                    let focus = tab.focus_after_removal(&gone);
+                    tab.set_focus_after_load(focus);
+                }
+            }
+        }
+        if self.tasks.waiting().is_none() {
+            self.conflict_open = false;
+            self.conflict_apply_rest = false;
+        }
+        for p in 0..2 {
+            self.refresh(ctx, p);
+        }
+    }
+
+    /// After `F7`/`F2`: re-read the panes showing `dir`; the cursor in
+    /// `pane` goes to `name`.
+    fn refresh_after_change(
+        &mut self,
+        ctx: &egui::Context,
+        pane: usize,
+        dir: &Path,
+        name: OsString,
+    ) {
+        for p in 0..2 {
+            if self.panes[p].tab().path == dir {
+                if p == pane {
+                    self.panes[p]
+                        .tab_mut()
+                        .set_focus_after_load(Some(name.clone()));
+                }
+                self.refresh(ctx, p);
+            }
+        }
+    }
+
+    fn apply_change(
+        &mut self,
+        ctx: &egui::Context,
+        pane: usize,
+        result: Result<PathBuf, OpError>,
+        failed: &str,
+    ) {
+        match result {
+            Ok(path) => {
+                let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+                    return;
+                };
+                self.refresh_after_change(ctx, pane, dir, name.to_os_string());
+            }
+            Err(e) => {
+                self.notice = Some(Notice {
+                    text: format!("{failed}: {}", tasks::describe(&e)),
+                    error: true,
+                });
+            }
+        }
     }
 
     /// A background check finished; dropped if what asked for it is gone
@@ -487,7 +607,252 @@ impl RustPaneApp {
                     self.volumes = list;
                 }
             }
+            JobResult::Created { pane, result } => {
+                self.apply_change(ctx, pane, result, "폴더를 만들지 못했습니다");
+            }
+            JobResult::Renamed { pane, result } => {
+                self.apply_change(ctx, pane, result, "이름을 바꾸지 못했습니다");
+            }
         }
+    }
+
+    /// `F5`/`F6`: confirm dialog for the selection (or cursor entry) of
+    /// the active pane into the other pane's folder.
+    fn begin_transfer(&mut self, kind: Kind) {
+        let p = self.active;
+        let tab = self.panes[p].tab();
+        let names = tab.operation_names();
+        if names.is_empty() {
+            return;
+        }
+        let sources = names.iter().map(|n| tab.path.join(n)).collect();
+        let dest = self.panes[1 - p].tab().path.clone();
+        self.confirm = Some(Confirm::new(kind, sources, Some(self.stamp(p)), dest));
+    }
+
+    fn stamp(&self, pane: usize) -> PaneStamp {
+        let tab = self.panes[pane].tab();
+        PaneStamp {
+            pane,
+            path: tab.path.clone(),
+            moves: tab.moves(),
+        }
+    }
+
+    /// Rows dragged from the other pane onto `pane`. Shift at release = move.
+    fn drop_files(&mut self, ctx: &egui::Context, pane: usize, files: DragFiles) {
+        let from = (0..2).find(|&q| egui::Id::new(("pane", q)) == files.from);
+        let kind = if ctx.input(|i| i.modifiers.shift) {
+            Kind::Move
+        } else {
+            Kind::Copy
+        };
+        let stamp = from.map(|q| self.stamp(q));
+        let dest = self.panes[pane].tab().path.clone();
+        self.confirm = Some(Confirm::new(kind, files.paths, stamp, dest));
+    }
+
+    /// Files dropped from Explorer/Finder: copy into the pane under the
+    /// pointer (the OS does not tell the modifiers, so always the default).
+    fn drop_os_files(&mut self, ctx: &egui::Context) {
+        let (paths, pos) = ctx.input(|i| {
+            let paths: Vec<PathBuf> = i
+                .raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect();
+            (paths, i.pointer.latest_pos())
+        });
+        if paths.is_empty() {
+            return;
+        }
+        // Another dialog or an edit field is open: a second modal there
+        // could take the Enter meant for the visible one.
+        let layer = layers::top(&self.open_layers(ctx));
+        if !matches!(layer, Layer::List | Layer::QuickSearch) {
+            self.notice = Some(Notice {
+                text: "열린 창을 닫은 뒤 다시 끌어다 놓으세요".into(),
+                error: true,
+            });
+            return;
+        }
+        let pane = pos
+            .and_then(|pos| (0..2).find(|&q| self.list_rect[q].contains(pos)))
+            .unwrap_or(self.active);
+        let dest = self.panes[pane].tab().path.clone();
+        self.confirm = Some(Confirm::new(Kind::Copy, paths, None, dest));
+    }
+
+    fn confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(confirm) = self.confirm.as_mut() else {
+            return;
+        };
+        match dialogs::confirm_ui(ctx, confirm) {
+            Outcome::Open => {}
+            Outcome::Cancel => self.close_dialog_field(ctx, dialogs::CONFIRM_FIELD),
+            Outcome::Run => {
+                let Some(c) = self.confirm.take() else {
+                    return;
+                };
+                self.close_dialog_field(ctx, dialogs::CONFIRM_FIELD);
+                self.submit(c);
+            }
+        }
+    }
+
+    fn submit(&mut self, c: Confirm) {
+        let anchor = Some((c.base_text.as_str(), c.base.as_path()));
+        let home = home_dir();
+        let dest =
+            path_input::expand_anchored(&c.target, anchor, &c.base, home.as_deref(), env_var);
+        let Some(queue) = self.queue.as_mut() else {
+            self.notice = Some(Notice {
+                text: "파일 작업을 시작할 수 없습니다".into(),
+                error: true,
+            });
+            return;
+        };
+        let id = queue.submit(JobSpec {
+            kind: c.kind,
+            sources: c.sources.clone(),
+            dest: dest.clone(),
+            policy: c.policy,
+        });
+        self.tasks.add(Task {
+            id,
+            kind: c.kind,
+            count: c.sources.len(),
+            dest,
+            stamp: c.stamp,
+            started: false,
+            progress: Default::default(),
+            ask: None,
+            cancelling: false,
+            report: None,
+        });
+        self.panel_open = true;
+    }
+
+    /// Closes a dialog and gives the keyboard back to the list.
+    fn close_dialog_field(&mut self, ctx: &egui::Context, field: &str) {
+        if field == dialogs::CONFIRM_FIELD {
+            self.confirm = None;
+        } else {
+            self.new_folder = None;
+        }
+        let id = egui::Id::new(field);
+        ctx.memory_mut(|m| m.surrender_focus(id));
+    }
+
+    fn new_folder_dialog(&mut self, ctx: &egui::Context, pal: &Palette) {
+        let Some(d) = self.new_folder.as_mut() else {
+            return;
+        };
+        match dialogs::new_folder_ui(ctx, d, pal) {
+            Outcome::Open => {}
+            Outcome::Cancel => self.close_dialog_field(ctx, dialogs::NEW_FOLDER_FIELD),
+            Outcome::Run => {
+                let pane = d.pane;
+                let name = OsString::from(&d.text);
+                let parent = self.panes[pane].tab().path.clone();
+                self.close_dialog_field(ctx, dialogs::NEW_FOLDER_FIELD);
+                self.jobs.spawn(ctx, move || JobResult::Created {
+                    pane,
+                    result: ops::create_dir(&parent, &name),
+                });
+            }
+        }
+    }
+
+    fn conflict_dialog(&mut self, ctx: &egui::Context, pal: &Palette) {
+        if !self.conflict_open {
+            return;
+        }
+        let Some((id, ask, conflict)) = self
+            .tasks
+            .waiting()
+            .and_then(|t| t.ask.clone().map(|(ask, c)| (t.id, ask, c)))
+        else {
+            return;
+        };
+        match dialogs::conflict_ui(ctx, &conflict, &mut self.conflict_apply_rest, pal) {
+            None => {}
+            Some(ConflictOutcome::Hide) => self.conflict_open = false,
+            Some(ConflictOutcome::Answer(choice)) => {
+                let answer = Answer {
+                    choice,
+                    apply_to_rest: self.conflict_apply_rest,
+                };
+                if let Some(queue) = &self.queue {
+                    queue.answer(ask, answer);
+                }
+                self.tasks.answered(id);
+                if choice == Choice::Cancel {
+                    self.tasks.mark_cancelling(id);
+                }
+                if answer.apply_to_rest {
+                    self.conflict_apply_rest = false;
+                }
+            }
+        }
+    }
+
+    fn apply_panel_actions(&mut self, actions: Vec<PanelAction>) {
+        for action in actions {
+            match action {
+                PanelAction::Cancel(id) => {
+                    if let Some(queue) = self.queue.as_mut() {
+                        queue.cancel(id);
+                    }
+                    self.tasks.mark_cancelling(id);
+                }
+                PanelAction::Dismiss(id) => self.tasks.dismiss(id),
+                PanelAction::OpenConflict => self.conflict_open = true,
+                PanelAction::Hide => self.panel_open = false,
+            }
+        }
+    }
+
+    /// `F2`: edit the cursor entry's name in its row.
+    fn begin_rename(&mut self, p: usize) {
+        let Some(entry) = self.panes[p].tab().cursor_entry() else {
+            return;
+        };
+        self.rename = Some(RenameEdit::new(p, &entry.name, entry.is_dir()));
+        self.quick_search.end();
+        // The row must be on screen for its field to be drawn.
+        self.panes[p].tab_mut().scroll_to_cursor = true;
+    }
+
+    fn end_rename(&mut self, ctx: &egui::Context) {
+        if let Some(edit) = self.rename.take() {
+            let field = view::rename_field_id(egui::Id::new(("pane", edit.pane)));
+            ctx.memory_mut(|m| m.surrender_focus(field));
+        }
+    }
+
+    /// `Enter` in the rename field: a bad name keeps editing with the
+    /// reason shown; an unchanged one just closes.
+    fn commit_rename(&mut self, ctx: &egui::Context) {
+        let Some(edit) = self.rename.as_mut() else {
+            return;
+        };
+        if let Some(problem) = edit.problem() {
+            edit.error = Some(problem);
+            return;
+        }
+        let Some(new_name) = edit.new_name() else {
+            self.end_rename(ctx);
+            return;
+        };
+        let pane = edit.pane;
+        let path = self.panes[pane].tab().path.join(&edit.original);
+        self.end_rename(ctx);
+        self.jobs.spawn(ctx, move || JobResult::Renamed {
+            pane,
+            result: ops::rename(&path, &new_name),
+        });
     }
 
     fn set_show_hidden(&mut self, show: bool) {
@@ -534,7 +899,10 @@ impl RustPaneApp {
     fn open_layers(&self, ctx: &egui::Context) -> layers::Open {
         layers::Open {
             help: self.help_open,
-            dialog: self.pattern_dialog.is_some(),
+            dialog: self.pattern_dialog.is_some()
+                || self.confirm.is_some()
+                || self.new_folder.is_some()
+                || (self.conflict_open && self.tasks.waiting().is_some()),
             menu: egui::Popup::is_any_open(ctx),
             recent_popup: self.recent_popup.is_some(),
             path_completions: self
@@ -543,6 +911,7 @@ impl RustPaneApp {
                 .flatten()
                 .any(|e| !e.completions.is_empty()),
             path_edit: self.path_edit.iter().any(Option::is_some),
+            rename: self.rename.is_some(),
             quick_search: self.quick_search.is_active(),
         }
     }
@@ -806,6 +1175,17 @@ impl RustPaneApp {
                 });
             }
             Action::Help => self.help_open = true,
+            Action::CopyFiles => self.begin_transfer(Kind::Copy),
+            Action::MoveFiles => self.begin_transfer(Kind::Move),
+            Action::Rename => self.begin_rename(p),
+            Action::NewFolder => self.new_folder = Some(NewFolder::new(p)),
+            Action::Jobs => {
+                if self.tasks.waiting().is_some() {
+                    self.conflict_open = true;
+                } else {
+                    self.panel_open = true;
+                }
+            }
         }
     }
 
@@ -847,6 +1227,14 @@ impl RustPaneApp {
         if let Some(row) = out.double_clicked_row {
             tab.set_cursor(row);
             self.enter(ctx, p);
+        }
+        match out.rename {
+            Some(RenameEvent::Commit) => self.commit_rename(ctx),
+            Some(RenameEvent::Cancel) => self.end_rename(ctx),
+            None => {}
+        }
+        if let Some(files) = out.dropped {
+            self.drop_files(ctx, p, files);
         }
     }
 
@@ -1051,8 +1439,30 @@ impl RustPaneApp {
         }
     }
 
-    /// Draws the status bar; returns the ⚙ menu's settings.
-    fn status_bar(&self, ui: &mut egui::Ui, pal: &Palette) -> ViewPrefs {
+    /// While rows are dragged: what and how, next to the pointer.
+    fn drag_tooltip(&self, ctx: &egui::Context) {
+        let Some(files) = egui::DragAndDrop::payload::<DragFiles>(ctx) else {
+            return;
+        };
+        let move_ = ctx.input(|i| i.modifiers.shift);
+        let text = format!(
+            "{}개 항목 {} (Shift: 이동)",
+            files.paths.len(),
+            if move_ { "이동" } else { "복사" }
+        );
+        egui::Tooltip::always_open(
+            ctx.clone(),
+            egui::LayerId::background(),
+            egui::Id::new("drag-tip"),
+            egui::PopupAnchor::Pointer,
+        )
+        .gap(12.0)
+        .show(|ui| ui.label(text));
+    }
+
+    /// Draws the status bar; returns the ⚙ menu's settings and whether the
+    /// jobs area was clicked.
+    fn status_bar(&self, ui: &mut egui::Ui, pal: &Palette) -> (ViewPrefs, bool) {
         let tab = self.panes[self.active].tab();
         let mut info = format!("항목 {}개", tab.entry_count());
         if tab.selection_len() > 0 {
@@ -1067,8 +1477,9 @@ impl RustPaneApp {
         });
         let msg = status::message(search, self.notice.as_ref(), &tab.load, tab.skipped);
         let mut prefs = self.prefs();
-        status::status_bar(ui, &info, msg, &mut prefs, pal);
-        prefs
+        let jobs = self.tasks.summary();
+        let clicked = status::status_bar(ui, &info, msg, jobs, &mut prefs, pal);
+        (prefs, clicked)
     }
 
     /// Sidebar, then the two panes with the divider between them.
@@ -1109,6 +1520,7 @@ impl RustPaneApp {
                 let active = p == self.active;
                 let id = egui::Id::new(("pane", p));
                 let edit = self.path_edit[p].as_mut();
+                let rename = self.rename.as_mut().filter(|r| r.pane == p);
                 let tab = self.panes[p].tab_mut();
                 let columns = self.columns;
                 let out = ui
@@ -1117,7 +1529,8 @@ impl RustPaneApp {
                         // divider or the other pane.
                         // (1pt spare for the 2pt active border.)
                         ui.set_clip_rect(rect.expand(1.0).intersect(ui.clip_rect()));
-                        view::pane_ui(ui, id, tab, edit, drives.as_deref(), columns, active, pal)
+                        let drives = drives.as_deref();
+                        view::pane_ui(ui, id, tab, edit, rename, drives, columns, active, pal)
                     })
                     .inner;
                 outputs.push((p, out));
@@ -1155,11 +1568,17 @@ impl RustPaneApp {
     }
 }
 
-/// Text fields that may own the keyboard: the path fields and the
-/// pattern dialog field.
+/// Text fields that may own the keyboard: path fields, rename fields and
+/// the dialog fields.
 fn is_text_field(id: egui::Id) -> bool {
-    let path_field = |p: usize| egui::Id::new(("pane", p)).with("edit");
-    id == path_field(0) || id == path_field(1) || id == egui::Id::new("pattern-field")
+    let pane = |p: usize| egui::Id::new(("pane", p));
+    let dialog_fields = [
+        "pattern-field",
+        dialogs::CONFIRM_FIELD,
+        dialogs::NEW_FOLDER_FIELD,
+    ];
+    (0..2).any(|p| id == pane(p).with("edit") || id == view::rename_field_id(pane(p)))
+        || dialog_fields.iter().any(|f| id == egui::Id::new(*f))
 }
 
 /// `Tab` makes egui give focus to the next focusable widget (a sidebar or
@@ -1254,13 +1673,31 @@ impl eframe::App for RustPaneApp {
         }
 
         let pal = Palette::for_visuals(&ctx.style().visuals);
-        let prefs = egui::TopBottomPanel::bottom("status")
+        let (prefs, jobs_clicked) = egui::TopBottomPanel::bottom("status")
             .show(ctx, |ui| self.status_bar(ui, &pal))
             .inner;
         self.apply_prefs(ctx, prefs);
+        if jobs_clicked {
+            if self.tasks.waiting().is_some() {
+                self.conflict_open = true;
+            } else {
+                self.panel_open = !self.panel_open;
+            }
+        }
+        if self.panel_open && !self.tasks.is_empty() {
+            let actions = egui::TopBottomPanel::bottom("jobs")
+                .show(ctx, |ui| dialogs::job_panel(ui, &self.tasks, &pal))
+                .inner;
+            self.apply_panel_actions(actions);
+        }
         self.main_area(ctx, &pal);
+        self.drop_os_files(ctx);
+        self.drag_tooltip(ctx);
         self.recent_popup_ui(ctx, &pal);
         self.pattern_dialog_ui(ctx);
+        self.confirm_dialog(ctx);
+        self.new_folder_dialog(ctx, &pal);
+        self.conflict_dialog(ctx, &pal);
         if self.help_open && help::show(ctx, IS_MAC, &pal) {
             self.help_open = false;
         }
@@ -1270,7 +1707,9 @@ impl eframe::App for RustPaneApp {
 
         // Let the IME compose for quick search while the list has the
         // keyboard (no text field focused). Candidate window by the list.
-        if ctx.memory(|m| m.focused().is_none()) && self.pattern_dialog.is_none() && !self.help_open
+        let layer = layers::top(&self.open_layers(ctx));
+        if ctx.memory(|m| m.focused().is_none())
+            && matches!(layer, Layer::List | Layer::QuickSearch)
         {
             let list = self.list_rect[self.active];
             ctx.output_mut(|o| {
@@ -1293,5 +1732,7 @@ impl eframe::App for RustPaneApp {
         if let Some(saver) = self.saver.as_mut() {
             saver.finish(last);
         }
+        // Cancels running jobs and waits briefly for `.part` cleanup.
+        self.queue = None;
     }
 }

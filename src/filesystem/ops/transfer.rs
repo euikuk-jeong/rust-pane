@@ -22,6 +22,7 @@ use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use super::{OpError, unique_name};
 use crate::platform;
@@ -48,6 +49,25 @@ pub struct Conflict {
     pub target: PathBuf,
     pub source_is_dir: bool,
     pub target_is_dir: bool,
+    /// Size and modified time of each side, for the user to compare.
+    pub source_info: FileInfo,
+    pub target_info: FileInfo,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileInfo {
+    /// `None` for folders.
+    pub size: Option<u64>,
+    pub modified: Option<SystemTime>,
+}
+
+impl FileInfo {
+    fn of(meta: &Metadata) -> Self {
+        Self {
+            size: meta.is_file().then_some(meta.len()),
+            modified: meta.modified().ok(),
+        }
+    }
 }
 
 impl Conflict {
@@ -283,6 +303,8 @@ impl<'a, O: Observer> Run<'a, O> {
                 target: dst.clone(),
                 source_is_dir: meta.is_dir(),
                 target_is_dir: dst_meta.is_dir(),
+                source_info: FileInfo::of(&meta),
+                target_info: FileInfo::of(&dst_meta),
             };
             match self.resolve(&conflict) {
                 Choice::Cancel => return Err(Stop),

@@ -1,0 +1,354 @@
+//! File operation dialogs (copy/move confirm, new folder, conflict) and
+//! the job panel. Each draws and reports what the user chose; the app
+//! changes state.
+
+use std::path::PathBuf;
+
+use eframe::egui::{self, Id, Key, Modifiers, RichText};
+
+use super::path_bar;
+use super::tasks::{self, PaneStamp, Tasks};
+use super::theme::Palette;
+use crate::filesystem::ops::queue::JobId;
+use crate::filesystem::ops::transfer::{Choice, Conflict, FileInfo, Kind, Policy};
+use crate::filesystem::{format, name};
+use crate::platform;
+use crate::platform::names::check_name;
+
+pub const CONFIRM_FIELD: &str = "confirm-target";
+pub const NEW_FOLDER_FIELD: &str = "new-folder-name";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Open,
+    Cancel,
+    Run,
+}
+
+/// `F5`/`F6`/drop: what goes where, before it starts.
+#[derive(Debug, Clone)]
+pub struct Confirm {
+    pub kind: Kind,
+    pub sources: Vec<PathBuf>,
+    pub stamp: Option<PaneStamp>,
+    /// Target folder as typed; relative text is taken from `base`.
+    pub target: String,
+    /// The real folder and its display text. While the typed text still
+    /// starts with `base_text`, that part means `base` itself, so a name
+    /// that does not survive display (NFD, not UTF-8) is not rebuilt from
+    /// text.
+    pub base: PathBuf,
+    pub base_text: String,
+    pub policy: Policy,
+    pub just_opened: bool,
+}
+
+impl Confirm {
+    pub fn new(kind: Kind, sources: Vec<PathBuf>, stamp: Option<PaneStamp>, dest: PathBuf) -> Self {
+        let text = name::display(dest.as_os_str());
+        Self {
+            kind,
+            sources,
+            stamp,
+            target: text.clone(),
+            base_text: text,
+            base: dest,
+            policy: Policy::Ask,
+            just_opened: true,
+        }
+    }
+
+    /// "report.pdf" for one item, "3개 항목" for more.
+    fn what(&self) -> String {
+        match self.sources.as_slice() {
+            [one] => one.file_name().map(name::display).unwrap_or_default(),
+            many => format!("{}개 항목", many.len()),
+        }
+    }
+}
+
+fn policy_label(p: Policy) -> &'static str {
+    match p {
+        Policy::Ask => "묻기",
+        Policy::Overwrite => "덮어쓰기",
+        Policy::Skip => "건너뛰기",
+        Policy::Rename => "이름 바꿔 저장",
+    }
+}
+
+/// Enter runs (also from the path field), Esc or a click outside cancels.
+pub fn confirm_ui(ctx: &egui::Context, c: &mut Confirm) -> Outcome {
+    let field_id = Id::new(CONFIRM_FIELD);
+    let mut outcome = Outcome::Open;
+    let modal = egui::Modal::new(Id::new("confirm-dialog")).show(ctx, |ui| {
+        ui.set_width(420.0);
+        ui.heading(tasks::verb(c.kind));
+        ui.label(c.what());
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut c.kind, Kind::Copy, "복사");
+            ui.selectable_value(&mut c.kind, Kind::Move, "이동");
+        });
+        ui.label("대상 폴더");
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            outcome = Outcome::Run;
+        }
+        let output = egui::TextEdit::singleline(&mut c.target)
+            .id(field_id)
+            .desired_width(f32::INFINITY)
+            .show(ui);
+        if std::mem::take(&mut c.just_opened) {
+            path_bar::focus_select_all(ui.ctx(), &output, field_id, &c.target);
+        }
+        ui.horizontal(|ui| {
+            ui.label("같은 이름이 있으면");
+            egui::ComboBox::from_id_salt("confirm-policy")
+                .selected_text(policy_label(c.policy))
+                .show_ui(ui, |ui| {
+                    for p in [Policy::Ask, Policy::Overwrite, Policy::Skip, Policy::Rename] {
+                        ui.selectable_value(&mut c.policy, p, policy_label(p));
+                    }
+                });
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.button(tasks::verb(c.kind)).clicked() {
+                outcome = Outcome::Run;
+            }
+            if ui.button("취소").clicked() {
+                outcome = Outcome::Cancel;
+            }
+        });
+    });
+    if outcome == Outcome::Open && modal.should_close() {
+        outcome = Outcome::Cancel;
+    }
+    outcome
+}
+
+/// `F7`: name of the new folder.
+#[derive(Debug, Clone)]
+pub struct NewFolder {
+    pub pane: usize,
+    pub text: String,
+    pub just_opened: bool,
+}
+
+impl NewFolder {
+    pub fn new(pane: usize) -> Self {
+        Self {
+            pane,
+            text: "새 폴더".into(),
+            just_opened: true,
+        }
+    }
+
+    pub fn problem(&self) -> Option<String> {
+        check_name(std::ffi::OsStr::new(&self.text))
+            .err()
+            .map(tasks::name_problem)
+    }
+}
+
+pub fn new_folder_ui(ctx: &egui::Context, d: &mut NewFolder, pal: &Palette) -> Outcome {
+    let field_id = Id::new(NEW_FOLDER_FIELD);
+    let mut outcome = Outcome::Open;
+    let problem = d.problem();
+    let modal = egui::Modal::new(Id::new("new-folder-dialog")).show(ctx, |ui| {
+        ui.set_width(320.0);
+        ui.heading("새 폴더");
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) && problem.is_none() {
+            outcome = Outcome::Run;
+        }
+        let output = egui::TextEdit::singleline(&mut d.text)
+            .id(field_id)
+            .desired_width(f32::INFINITY)
+            .show(ui);
+        if std::mem::take(&mut d.just_opened) {
+            path_bar::focus_select_all(ui.ctx(), &output, field_id, &d.text);
+        }
+        match &problem {
+            Some(p) => ui.label(RichText::new(p).color(pal.error_fg)),
+            None => ui.label(" "),
+        };
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(problem.is_none(), egui::Button::new("만들기"))
+                .clicked()
+            {
+                outcome = Outcome::Run;
+            }
+            if ui.button("취소").clicked() {
+                outcome = Outcome::Cancel;
+            }
+        });
+    });
+    if outcome == Outcome::Open && modal.should_close() {
+        outcome = Outcome::Cancel;
+    }
+    outcome
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictOutcome {
+    Answer(Choice),
+    /// Esc or a click outside: hide; the job keeps waiting.
+    Hide,
+}
+
+/// A name clash in a running job. Default (Enter) = skip.
+pub fn conflict_ui(
+    ctx: &egui::Context,
+    c: &Conflict,
+    apply_to_rest: &mut bool,
+    pal: &Palette,
+) -> Option<ConflictOutcome> {
+    let mut outcome = None;
+    let modal = egui::Modal::new(Id::new("conflict-dialog")).show(ctx, |ui| {
+        ui.set_width(460.0);
+        ui.heading("같은 이름이 이미 있습니다");
+        ui.label(name::display(c.target.as_os_str()));
+        ui.add_space(4.0);
+        egui::Grid::new("conflict-grid")
+            .num_columns(3)
+            .spacing([16.0, 4.0])
+            .show(ui, |ui| {
+                ui.label("");
+                ui.label(RichText::new("크기").color(pal.weak_fg));
+                ui.label(RichText::new("수정일").color(pal.weak_fg));
+                ui.end_row();
+                info_row(ui, "새 항목(원본)", c.source_info, c.source_is_dir);
+                info_row(ui, "기존 항목(대상)", c.target_info, c.target_is_dir);
+            });
+        if !c.can_overwrite() {
+            ui.label(RichText::new("폴더와 파일은 서로 덮어쓸 수 없습니다").color(pal.weak_fg));
+        }
+        ui.checkbox(apply_to_rest, "남은 충돌에도 모두 적용");
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            outcome = Some(ConflictOutcome::Answer(Choice::Skip));
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(c.can_overwrite(), egui::Button::new("덮어쓰기"))
+                .clicked()
+            {
+                outcome = Some(ConflictOutcome::Answer(Choice::Overwrite));
+            }
+            if ui.button("건너뛰기 (Enter)").clicked() {
+                outcome = Some(ConflictOutcome::Answer(Choice::Skip));
+            }
+            if ui.button("이름 바꿔 저장").clicked() {
+                outcome = Some(ConflictOutcome::Answer(Choice::Rename));
+            }
+            if ui.button("작업 취소").clicked() {
+                outcome = Some(ConflictOutcome::Answer(Choice::Cancel));
+            }
+        });
+    });
+    if outcome.is_none() && modal.should_close() {
+        outcome = Some(ConflictOutcome::Hide);
+    }
+    outcome
+}
+
+fn info_row(ui: &mut egui::Ui, label: &str, info: FileInfo, is_dir: bool) {
+    ui.label(label);
+    let size = match (is_dir, info.size) {
+        (true, _) => "<DIR>".to_string(),
+        (false, Some(s)) => format::size(s, platform::SIZE_UNIT_BASE),
+        (false, None) => String::new(),
+    };
+    ui.label(size);
+    ui.label(info.modified.map(format::modified).unwrap_or_default());
+    ui.end_row();
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelAction {
+    Cancel(JobId),
+    Dismiss(JobId),
+    OpenConflict,
+    Hide,
+}
+
+/// Failures listed per finished task at most; the rest are counted.
+const MAX_FAILURES_SHOWN: usize = 50;
+
+/// Bottom dock: one block per job.
+pub fn job_panel(ui: &mut egui::Ui, tasks: &Tasks, pal: &Palette) -> Vec<PanelAction> {
+    let mut actions = Vec::new();
+    ui.horizontal(|ui| {
+        ui.strong("작업");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("접기").clicked() {
+                actions.push(PanelAction::Hide);
+            }
+        });
+    });
+    egui::ScrollArea::vertical()
+        .max_height(200.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for task in &tasks.list {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(task.title());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if task.report.is_some() {
+                            if ui.small_button("닫기").clicked() {
+                                actions.push(PanelAction::Dismiss(task.id));
+                            }
+                        } else if !task.cancelling && ui.small_button("취소").clicked() {
+                            actions.push(PanelAction::Cancel(task.id));
+                        }
+                        if task.ask.is_some()
+                            && ui
+                                .button(RichText::new("⚠ 확인 필요").color(pal.warn_fg))
+                                .clicked()
+                        {
+                            actions.push(PanelAction::OpenConflict);
+                        }
+                    });
+                });
+                match &task.report {
+                    None => {
+                        let p = &task.progress;
+                        let text = if task.cancelling {
+                            "취소하는 중…".to_string()
+                        } else if !task.started {
+                            "대기 중".to_string()
+                        } else if p.scanning {
+                            format!("항목 세는 중… {}개", p.total_items)
+                        } else {
+                            p.current.file_name().map(name::display).unwrap_or_default()
+                        };
+                        let pct = task.fraction() * 100.0;
+                        ui.add(
+                            egui::ProgressBar::new(task.fraction())
+                                .text(format!("{pct:.0}%  {text}")),
+                        );
+                    }
+                    Some(report) => {
+                        ui.label(
+                            RichText::new(format!("실패 {}개", report.failed.len()))
+                                .color(pal.error_fg),
+                        );
+                        for f in report.failed.iter().take(MAX_FAILURES_SHOWN) {
+                            let what = f
+                                .path
+                                .file_name()
+                                .map(name::display)
+                                .unwrap_or_else(|| name::display(f.path.as_os_str()));
+                            ui.label(format!("{what} — {}", tasks::describe(&f.error)))
+                                .on_hover_text(name::display(f.path.as_os_str()));
+                        }
+                        let rest = report.failed.len().saturating_sub(MAX_FAILURES_SHOWN);
+                        if rest > 0 {
+                            ui.label(RichText::new(format!("외 {rest}개")).color(pal.weak_fg));
+                        }
+                    }
+                }
+            }
+        });
+    actions
+}

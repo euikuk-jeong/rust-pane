@@ -45,6 +45,16 @@ pub fn sections(is_mac: bool) -> Vec<Section> {
             ],
         },
         Section {
+            title: "파일 작업",
+            rows: vec![
+                (k("F5 / F6"), "다른 pane으로 복사 / 이동 (확인창)"),
+                (k("F2 / Shift+F6"), "이름 변경 (F2 다시: 선택 범위 바꾸기)"),
+                (k("F7 / {C}+Shift+N"), "새 폴더"),
+                (k("{C}+J"), "충돌 확인 · 작업 패널"),
+                (k("끌어다 놓기"), "다른 pane으로 복사 (Shift: 이동)"),
+            ],
+        },
+        Section {
             title: "보기",
             rows: vec![
                 (k("문자 입력"), "빠른 검색(초성 가능), ↑/↓ 다음 일치"),

@@ -1,0 +1,340 @@
+//! Copy and move jobs as the window shows them: progress, waiting
+//! conflicts, results. Fed by [`queue::Event`]s; no egui here.
+
+use std::path::PathBuf;
+
+use crate::filesystem::name;
+use crate::filesystem::ops::OpError;
+use crate::filesystem::ops::queue::{Event, JobId};
+use crate::filesystem::ops::transfer::{Conflict, Kind, Progress, Report};
+use crate::platform::names::NameProblem;
+
+/// The source pane as it was when the job was submitted. Results change
+/// its cursor and selection only if the user has not moved since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneStamp {
+    pub pane: usize,
+    pub path: PathBuf,
+    /// [`TabState::moves`](super::pane::TabState::moves) at submit time.
+    pub moves: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Task {
+    pub id: JobId,
+    pub kind: Kind,
+    /// Top-level items.
+    pub count: usize,
+    pub dest: PathBuf,
+    /// `None` for files dropped from the OS.
+    pub stamp: Option<PaneStamp>,
+    pub started: bool,
+    pub progress: Progress,
+    /// Waiting conflict and the queue's `ask` number for the answer.
+    pub ask: Option<(u64, Conflict)>,
+    pub cancelling: bool,
+    /// Set when finished; the task stays listed only if something failed.
+    pub report: Option<Report>,
+}
+
+impl Task {
+    pub fn title(&self) -> String {
+        let verb = verb(self.kind);
+        let dest = name::display(self.dest.as_os_str());
+        format!("{verb} {}개 항목 → {dest}", self.count)
+    }
+
+    /// 0.0..=1.0 by bytes, else by items.
+    pub fn fraction(&self) -> f32 {
+        let p = &self.progress;
+        let (done, total) = if p.total_bytes > 0 {
+            (p.done_bytes, p.total_bytes)
+        } else {
+            (p.done_items, p.total_items)
+        };
+        if total == 0 {
+            0.0
+        } else {
+            (done as f64 / total as f64).clamp(0.0, 1.0) as f32
+        }
+    }
+}
+
+pub fn verb(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Copy => "복사",
+        Kind::Move => "이동",
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Tasks {
+    pub list: Vec<Task>,
+}
+
+impl Tasks {
+    pub fn add(&mut self, task: Task) {
+        self.list.push(task);
+    }
+
+    /// Applies a queue event. Returns the task when it just finished.
+    pub fn apply(&mut self, event: Event) -> Option<Task> {
+        let id = match &event {
+            Event::Started(id) | Event::Progress(id, _) | Event::Finished(id, _) => *id,
+            Event::Conflict { job, .. } => *job,
+        };
+        let i = self.list.iter().position(|t| t.id == id)?;
+        let task = &mut self.list[i];
+        match event {
+            Event::Started(_) => task.started = true,
+            Event::Progress(_, p) => task.progress = p,
+            Event::Conflict { ask, conflict, .. } => task.ask = Some((ask, conflict)),
+            Event::Finished(_, report) => {
+                task.ask = None;
+                task.report = Some(report);
+                let done = task.clone();
+                let keep = !done.report.as_ref().is_some_and(|r| r.failed.is_empty());
+                if !keep {
+                    self.list.remove(i);
+                }
+                return Some(done);
+            }
+        }
+        None
+    }
+
+    /// The first conflict waiting for an answer (the queue is sequential,
+    /// so there is at most one).
+    pub fn waiting(&self) -> Option<&Task> {
+        self.list.iter().find(|t| t.ask.is_some())
+    }
+
+    pub fn answered(&mut self, id: JobId) {
+        if let Some(t) = self.list.iter_mut().find(|t| t.id == id) {
+            t.ask = None;
+        }
+    }
+
+    /// Cancel requested; the task shows it until the queue reports back.
+    pub fn mark_cancelling(&mut self, id: JobId) {
+        if let Some(t) = self.list.iter_mut().find(|t| t.id == id) {
+            t.cancelling = true;
+        }
+    }
+
+    pub fn dismiss(&mut self, id: JobId) {
+        self.list.retain(|t| t.id != id || t.report.is_none());
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    /// Status bar text and whether it needs the user (a waiting conflict).
+    pub fn summary(&self) -> Option<(String, bool)> {
+        if self.waiting().is_some() {
+            return Some(("⚠ 확인 필요".into(), true));
+        }
+        let running: Vec<&Task> = self.list.iter().filter(|t| t.report.is_none()).collect();
+        if let Some(first) = running.iter().find(|t| t.started).or(running.first()) {
+            let mut text = format!("{} {:.0}%", verb(first.kind), first.fraction() * 100.0);
+            if running.len() > 1 {
+                text.push_str(&format!(" (+{} 대기)", running.len() - 1));
+            }
+            return Some((text, false));
+        }
+        let failed: usize = self
+            .list
+            .iter()
+            .filter_map(|t| t.report.as_ref())
+            .map(|r| r.failed.len())
+            .sum();
+        (failed > 0).then(|| (format!("실패 {failed}건"), true))
+    }
+}
+
+/// One-line result for the status bar.
+pub fn result_text(task: &Task) -> (String, bool) {
+    let verb = verb(task.kind);
+    let Some(r) = &task.report else {
+        return (String::new(), false);
+    };
+    if r.cancelled {
+        // "작업을" avoids the 를/을 choice after 복사/이동.
+        return (format!("{verb} 작업을 취소했습니다"), false);
+    }
+    let mut text = format!("{verb} 완료: {}개 항목", r.done.len());
+    if !r.skipped.is_empty() {
+        text.push_str(&format!(", 건너뜀 {}개", r.skipped.len()));
+    }
+    if !r.failed.is_empty() {
+        text.push_str(&format!(", 실패 {}개 (작업 패널)", r.failed.len()));
+    }
+    (text, !r.failed.is_empty())
+}
+
+/// Why something failed, for people.
+pub fn describe(error: &OpError) -> String {
+    match error {
+        OpError::Io { kind, message } => match kind {
+            std::io::ErrorKind::NotFound => "없는 항목입니다".into(),
+            std::io::ErrorKind::PermissionDenied => "권한이 없습니다".into(),
+            std::io::ErrorKind::StorageFull => "디스크 공간이 부족합니다".into(),
+            std::io::ErrorKind::ReadOnlyFilesystem => "읽기 전용 디스크입니다".into(),
+            _ => message.clone(),
+        },
+        OpError::InvalidName(p) => name_problem(*p),
+        OpError::AlreadyExists => "같은 이름이 이미 있습니다".into(),
+        OpError::SameFile => "원본과 대상이 같습니다".into(),
+        OpError::IntoItself => "폴더를 자기 자신이나 하위 폴더로 옮길 수 없습니다".into(),
+        OpError::KindMismatch => "폴더와 파일은 서로 덮어쓸 수 없습니다".into(),
+        OpError::NoName => "드라이브 자체는 대상이 될 수 없습니다".into(),
+        OpError::Unsupported => "지원하지 않는 형식입니다(파이프·장치 파일)".into(),
+        OpError::Internal => "내부 오류로 작업이 중단되었습니다".into(),
+    }
+}
+
+pub fn name_problem(p: NameProblem) -> String {
+    match p {
+        NameProblem::Empty => "이름이 비어 있습니다".into(),
+        NameProblem::DotName => "`.`과 `..`은 이름으로 쓸 수 없습니다".into(),
+        NameProblem::ForbiddenChar(c) if c.is_control() => "제어 문자는 쓸 수 없습니다".into(),
+        NameProblem::ForbiddenChar(c) => format!("`{c}` 문자는 쓸 수 없습니다"),
+        NameProblem::Reserved => "Windows 예약어라 쓸 수 없습니다".into(),
+        NameProblem::TrailingSpaceOrDot => "끝에 공백이나 마침표를 둘 수 없습니다".into(),
+        NameProblem::TooLong => "이름이 너무 깁니다".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::filesystem::ops::transfer::Failure;
+
+    fn task(id: JobId) -> Task {
+        Task {
+            id,
+            kind: Kind::Copy,
+            count: 2,
+            dest: "/d".into(),
+            stamp: None,
+            started: false,
+            progress: Progress::default(),
+            ask: None,
+            cancelling: false,
+            report: None,
+        }
+    }
+
+    fn conflict() -> Conflict {
+        Conflict {
+            source: "/s/a".into(),
+            target: "/d/a".into(),
+            source_is_dir: false,
+            target_is_dir: false,
+            source_info: Default::default(),
+            target_info: Default::default(),
+        }
+    }
+
+    #[test]
+    fn progress_and_summary() {
+        let mut t = Tasks::default();
+        t.add(task(1));
+        t.add(task(2));
+        t.apply(Event::Started(1));
+        let p = Progress {
+            done_bytes: 25,
+            total_bytes: 100,
+            ..Default::default()
+        };
+        t.apply(Event::Progress(1, p));
+        assert_eq!(t.summary(), Some(("복사 25% (+1 대기)".into(), false)));
+    }
+
+    #[test]
+    fn fraction_falls_back_to_items() {
+        let mut x = task(1);
+        x.progress.done_items = 1;
+        x.progress.total_items = 4;
+        assert_eq!(x.fraction(), 0.25);
+        assert_eq!(task(1).fraction(), 0.0);
+    }
+
+    #[test]
+    fn conflict_needs_attention_until_answered() {
+        let mut t = Tasks::default();
+        t.add(task(1));
+        t.apply(Event::Conflict {
+            job: 1,
+            ask: 7,
+            conflict: conflict(),
+        });
+        assert_eq!(t.waiting().unwrap().ask.as_ref().unwrap().0, 7);
+        assert_eq!(t.summary(), Some(("⚠ 확인 필요".into(), true)));
+        t.answered(1);
+        assert!(t.waiting().is_none());
+    }
+
+    #[test]
+    fn finished_ok_leaves_list_failed_stays_until_dismissed() {
+        let mut t = Tasks::default();
+        t.add(task(1));
+        t.add(task(2));
+        let ok = t.apply(Event::Finished(1, Report::default())).unwrap();
+        assert_eq!(ok.id, 1);
+        assert_eq!(t.list.len(), 1);
+        let bad = Report {
+            failed: vec![Failure {
+                path: "/s/x".into(),
+                error: OpError::SameFile,
+            }],
+            ..Default::default()
+        };
+        t.apply(Event::Finished(2, bad));
+        assert_eq!(t.list.len(), 1);
+        assert_eq!(t.summary(), Some(("실패 1건".into(), true)));
+        t.dismiss(2);
+        assert!(t.is_empty());
+        assert_eq!(t.summary(), None);
+    }
+
+    #[test]
+    fn unknown_job_event_is_ignored() {
+        let mut t = Tasks::default();
+        assert!(t.apply(Event::Finished(9, Report::default())).is_none());
+    }
+
+    #[test]
+    fn result_texts() {
+        let mut x = task(1);
+        x.report = Some(Report {
+            done: vec!["/s/a".into()],
+            skipped: vec!["/s/b".into()],
+            ..Default::default()
+        });
+        assert_eq!(
+            result_text(&x),
+            ("복사 완료: 1개 항목, 건너뜀 1개".into(), false)
+        );
+        x.report = Some(Report {
+            cancelled: true,
+            ..Default::default()
+        });
+        assert_eq!(result_text(&x).0, "복사 작업을 취소했습니다");
+    }
+
+    #[test]
+    fn descriptions_are_korean() {
+        assert_eq!(describe(&OpError::SameFile), "원본과 대상이 같습니다");
+        assert_eq!(
+            describe(&OpError::InvalidName(NameProblem::ForbiddenChar('/'))),
+            "`/` 문자는 쓸 수 없습니다"
+        );
+        let io = OpError::Io {
+            kind: std::io::ErrorKind::Other,
+            message: "boom".into(),
+        };
+        assert_eq!(describe(&io), "boom");
+    }
+}
