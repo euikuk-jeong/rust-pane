@@ -5,6 +5,7 @@
 //! Like [`super::loader`]: one short-lived thread per request, results
 //! tagged with a generation so the receiver drops stale ones.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
@@ -12,6 +13,7 @@ use std::thread;
 use eframe::egui;
 
 use crate::filesystem::ops::OpError;
+use crate::filesystem::ops::size::FolderSize;
 use crate::filesystem::path_input::Resolved;
 
 pub enum JobResult {
@@ -44,6 +46,13 @@ pub enum JobResult {
     Renamed {
         pane: usize,
         result: Result<PathBuf, OpError>,
+    },
+    /// `Alt+Shift+Enter` in `pane` (folder `dir`). Empty if cancelled.
+    FolderSizes {
+        pane: usize,
+        generation: u64,
+        dir: PathBuf,
+        sizes: Vec<(OsString, FolderSize)>,
     },
 }
 

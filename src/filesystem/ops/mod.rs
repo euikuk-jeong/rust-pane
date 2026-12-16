@@ -1,12 +1,15 @@
-//! File operations that change the disk: copy, move, new folder, rename.
+//! File operations that change the disk: copy, move, delete, new folder,
+//! rename; and the folder size count.
 //!
-//! Everything here blocks. Copy and move run on the job queue
-//! ([`queue`]); new folder and rename are single calls the app runs on a
-//! short background thread. Nothing here deletes a file the user did not
-//! ask to replace: an overwrite writes a temporary file first and only
-//! swaps it in when complete (see [`transfer`]).
+//! Everything here blocks. Copy, move and delete run on the job queue
+//! ([`queue`]); new folder, rename and folder size are single calls the
+//! app runs on a short background thread. Nothing here deletes a file the
+//! user did not ask to delete or replace: an overwrite writes a temporary
+//! file first and only swaps it in when complete (see [`transfer`]).
 
+pub mod delete;
 pub mod queue;
+pub mod size;
 pub mod transfer;
 
 use std::ffi::{OsStr, OsString};
@@ -106,6 +109,12 @@ pub fn rename(path: &Path, new_name: &OsStr) -> Result<PathBuf, OpError> {
     }
     fs::rename(path, &target)?;
     Ok(target)
+}
+
+/// Removes a file or a link (never what it points to). A Windows link to
+/// a folder (or junction) is removed like a folder.
+pub(crate) fn remove_file_or_link(path: &Path) -> io::Result<()> {
+    platform::remove_file(path).or_else(|e| fs::remove_dir(path).map_err(|_| e))
 }
 
 #[cfg(test)]

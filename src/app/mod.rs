@@ -5,6 +5,7 @@
 //! every other disk access ([`jobs`]) run on background threads so slow
 //! drives never freeze the window.
 
+mod clipboard;
 mod dialogs;
 mod elide;
 mod fonts;
@@ -26,9 +27,11 @@ mod tasks;
 mod theme;
 mod view;
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -36,13 +39,18 @@ use eframe::egui;
 
 use crate::config::{self, ColumnWidths, PaneSettings, Settings, Theme, WindowGeometry};
 use crate::filesystem::matcher::PatternSet;
+use crate::filesystem::ops::delete::Mode;
 use crate::filesystem::ops::queue::{JobSpec, Queue};
-use crate::filesystem::ops::transfer::{Answer, Choice, Kind};
+use crate::filesystem::ops::size::{FolderSize, folder_size};
+use crate::filesystem::ops::transfer::{Answer, Choice, Kind, Policy};
 use crate::filesystem::ops::{self, OpError};
 use crate::filesystem::path_input::{self, Resolved};
 use crate::filesystem::{format, listing, name};
 use crate::platform;
-use dialogs::{Confirm, ConflictOutcome, NewFolder, Outcome, PanelAction};
+use clipboard::FileClip;
+use dialogs::{
+    Confirm, ConflictOutcome, DeleteConfirm, NewFolder, Outcome, PanelAction, TrashFailed,
+};
 use history::History;
 use jobs::{JobResult, Jobs};
 use keys::{Action, Move};
@@ -55,7 +63,7 @@ use rename::RenameEdit;
 use saver::Saver;
 use sidebar::{Places, SidebarOutput};
 use status::{Notice, ViewPrefs};
-use tasks::{PaneStamp, Task, Tasks};
+use tasks::{PaneStamp, Task, TaskKind, Tasks};
 use theme::Palette;
 use view::{DragFiles, PaneOutput, RenameEvent};
 
@@ -128,11 +136,23 @@ pub struct RustPaneApp {
     /// It never opens by itself: no focus stealing.
     conflict_open: bool,
     conflict_apply_rest: bool,
+    delete: Option<DeleteConfirm>,
+    /// Asked after a trash job, when no other dialog or edit is open.
+    trash_failed: Option<TrashFailed>,
+    /// Later failures while one question is on screen, asked after it.
+    trash_failed_next: VecDeque<TrashFailed>,
+    /// Items on the app's own clipboard (`Cmd/Ctrl+C`/`X`).
+    clipboard: Option<FileClip>,
+    /// Clipboard shortcut presses and releases (see [`keys::ClipKeys`]).
+    clip_keys: keys::ClipKeys,
+    /// Folder size count running: generation, pane, cancel flag.
+    size_job: Option<(u64, usize, Arc<AtomicBool>)>,
 
     // Settings (written to the file; see `snapshot`).
     theme: Theme,
     show_sidebar: bool,
     show_drive_tabs: bool,
+    confirm_trash: bool,
     sidebar_width: f32,
     split: f32,
     columns: ColumnWidths,
@@ -232,9 +252,16 @@ impl RustPaneApp {
             rename: None,
             conflict_open: false,
             conflict_apply_rest: false,
+            delete: None,
+            trash_failed: None,
+            trash_failed_next: VecDeque::new(),
+            clipboard: None,
+            clip_keys: keys::ClipKeys::default(),
+            size_job: None,
             theme: s.theme,
             show_sidebar: s.show_sidebar,
             show_drive_tabs: s.show_drive_tabs,
+            confirm_trash: s.confirm_trash,
             sidebar_width: s.sidebar_width,
             split: s.split,
             columns: s.columns,
@@ -266,6 +293,7 @@ impl RustPaneApp {
             show_hidden: self.show_hidden,
             show_sidebar: self.show_sidebar,
             show_drive_tabs: self.show_drive_tabs,
+            confirm_trash: self.confirm_trash,
             zoom: self.zoom,
             sidebar_width: self.sidebar_width,
             split: self.split,
@@ -387,6 +415,7 @@ impl RustPaneApp {
             show_hidden: self.show_hidden,
             show_sidebar: self.show_sidebar,
             show_drive_tabs: self.show_drive_tabs,
+            confirm_trash: self.confirm_trash,
         }
     }
 
@@ -400,6 +429,7 @@ impl RustPaneApp {
         }
         self.show_sidebar = prefs.show_sidebar;
         self.show_drive_tabs = prefs.show_drive_tabs;
+        self.confirm_trash = prefs.confirm_trash;
     }
 
     fn apply_sidebar_output(&mut self, ctx: &egui::Context, out: SidebarOutput) {
@@ -442,6 +472,11 @@ impl RustPaneApp {
         focus: Option<OsString>,
         fallback_up: bool,
     ) {
+        // A count for the folder being left is of no use any more.
+        if self.size_job.as_ref().is_some_and(|(_, p, _)| *p == pane) {
+            self.cancel_size_job();
+            self.notice = None;
+        }
         let generation = self.loader.next_generation();
         let target = self.target(pane);
         self.panes[pane]
@@ -501,12 +536,32 @@ impl RustPaneApp {
                     .filter_map(|p| p.file_name().map(Into::into))
                     .collect();
                 tab.deselect(&done);
-                if task.kind == Kind::Move {
-                    // Moved-out rows vanish like deleted ones.
+                if task.kind.removes_sources() {
+                    // Moved-out and deleted rows vanish: the cursor goes
+                    // to the next row that stays.
                     let gone: HashSet<OsString> = done.into_iter().collect();
                     let focus = tab.focus_after_removal(&gone);
                     tab.set_focus_after_load(focus);
                 }
+            }
+        }
+        let offer = task.trash_failures();
+        if !offer.is_empty() {
+            let ask = TrashFailed {
+                paths: offer,
+                jobs: vec![task.id],
+                stamp: task.stamp.clone(),
+                just_opened: true,
+            };
+            match self.trash_failed.as_mut() {
+                // Not shown yet: one question for both.
+                Some(t) if t.just_opened => {
+                    t.paths.extend(ask.paths);
+                    t.jobs.extend(ask.jobs);
+                }
+                // On screen: its list must not change under the user.
+                Some(_) => self.trash_failed_next.push_back(ask),
+                None => self.trash_failed = Some(ask),
             }
         }
         if self.tasks.waiting().is_none() {
@@ -613,6 +668,12 @@ impl RustPaneApp {
             JobResult::Renamed { pane, result } => {
                 self.apply_change(ctx, pane, result, "이름을 바꾸지 못했습니다");
             }
+            JobResult::FolderSizes {
+                pane,
+                generation,
+                dir,
+                sizes,
+            } => self.apply_folder_sizes(pane, generation, dir, sizes),
         }
     }
 
@@ -706,6 +767,25 @@ impl RustPaneApp {
         let home = home_dir();
         let dest =
             path_input::expand_anchored(&c.target, anchor, &c.base, home.as_deref(), env_var);
+        let count = c.sources.len();
+        let spec = JobSpec::Transfer {
+            kind: c.kind,
+            sources: c.sources,
+            dest: dest.clone(),
+            policy: c.policy,
+        };
+        self.submit_job(spec, c.kind.into(), count, Some(dest), c.stamp);
+    }
+
+    /// Queues a job and lists it in the job panel (which opens).
+    fn submit_job(
+        &mut self,
+        spec: JobSpec,
+        kind: TaskKind,
+        count: usize,
+        dest: Option<PathBuf>,
+        stamp: Option<PaneStamp>,
+    ) {
         let Some(queue) = self.queue.as_mut() else {
             self.notice = Some(Notice {
                 text: "파일 작업을 시작할 수 없습니다".into(),
@@ -713,18 +793,13 @@ impl RustPaneApp {
             });
             return;
         };
-        let id = queue.submit(JobSpec {
-            kind: c.kind,
-            sources: c.sources.clone(),
-            dest: dest.clone(),
-            policy: c.policy,
-        });
+        let id = queue.submit(spec);
         self.tasks.add(Task {
             id,
-            kind: c.kind,
-            count: c.sources.len(),
+            kind,
+            count,
             dest,
-            stamp: c.stamp,
+            stamp,
             started: false,
             progress: Default::default(),
             ask: None,
@@ -794,6 +869,60 @@ impl RustPaneApp {
                 if answer.apply_to_rest {
                     self.conflict_apply_rest = false;
                 }
+            }
+        }
+    }
+
+    fn delete_dialog(&mut self, ctx: &egui::Context, pal: &Palette) {
+        let Some(d) = self.delete.as_mut() else {
+            return;
+        };
+        match dialogs::delete_ui(ctx, d, pal) {
+            Outcome::Open => {}
+            Outcome::Cancel => {
+                self.delete = None;
+                release_focus(ctx);
+            }
+            Outcome::Run => {
+                let Some(d) = self.delete.take() else {
+                    return;
+                };
+                release_focus(ctx);
+                self.submit_delete(d.mode, d.sources, d.stamp);
+            }
+        }
+    }
+
+    /// Opens only over the plain list (no focus taken from an open dialog
+    /// or edit field); waits otherwise.
+    fn trash_failed_dialog(&mut self, ctx: &egui::Context, pal: &Palette) {
+        if self.trash_failed.is_none() {
+            return;
+        }
+        let shown = self.trash_failed.as_ref().is_some_and(|t| !t.just_opened);
+        if !shown && !matches!(layers::top(&self.open_layers(ctx)), Layer::List) {
+            return;
+        }
+        let Some(t) = self.trash_failed.as_mut() else {
+            return;
+        };
+        match dialogs::trash_failed_ui(ctx, t, pal) {
+            Outcome::Open => {}
+            Outcome::Cancel => {
+                self.trash_failed = self.trash_failed_next.pop_front();
+                release_focus(ctx);
+            }
+            Outcome::Run => {
+                let Some(t) = self.trash_failed.take() else {
+                    return;
+                };
+                self.trash_failed = self.trash_failed_next.pop_front();
+                release_focus(ctx);
+                // Their failure lists are answered by this job.
+                for id in t.jobs {
+                    self.tasks.dismiss(id);
+                }
+                self.submit_delete(Mode::Permanent, t.paths, t.stamp);
             }
         }
     }
@@ -902,6 +1031,8 @@ impl RustPaneApp {
             dialog: self.pattern_dialog.is_some()
                 || self.confirm.is_some()
                 || self.new_folder.is_some()
+                || self.delete.is_some()
+                || self.trash_failed.as_ref().is_some_and(|t| !t.just_opened)
                 || (self.conflict_open && self.tasks.waiting().is_some()),
             menu: egui::Popup::is_any_open(ctx),
             recent_popup: self.recent_popup.is_some(),
@@ -917,10 +1048,21 @@ impl RustPaneApp {
     }
 
     /// Keys for the list (and quick search on it).
-    fn handle_input(&mut self, ctx: &egui::Context) {
+    fn handle_input(&mut self, ctx: &egui::Context, clip: keys::ClipFrame) {
         // A focused text field owns the keyboard.
         if ctx.memory(|m| m.focused().is_some()) {
             return;
+        }
+        // Clipboard shortcuts come as their own events (see `ClipKeys`).
+        let m = ctx.input(|i| i.modifiers);
+        let clip_action = match clip.clip {
+            Some(c) => keys::clip_action(c, m, IS_WINDOWS),
+            None => clip.silent_paste.then_some(Action::ClipPaste),
+        };
+        if let Some(action) = clip_action {
+            self.quick_search.end();
+            self.notice = None;
+            self.apply_action(ctx, action);
         }
         let events = ctx.input(|i| i.events.clone());
         let now = Instant::now();
@@ -935,7 +1077,7 @@ impl RustPaneApp {
                     physical_key,
                     pressed: true,
                     modifiers,
-                    ..
+                    repeat,
                 } => {
                     skip_text = false;
                     text_mods = *modifiers;
@@ -949,10 +1091,13 @@ impl RustPaneApp {
                     }
                     if let Some(action) = keys::action_for(*key, *physical_key, *modifiers, IS_MAC)
                     {
+                        skip_text = true;
+                        if *repeat && action.once_per_press() {
+                            continue;
+                        }
                         self.quick_search.end();
                         self.notice = None;
                         self.apply_action(ctx, action);
-                        skip_text = true;
                     }
                 }
                 egui::Event::Text(text) => {
@@ -1186,7 +1331,197 @@ impl RustPaneApp {
                     self.panel_open = true;
                 }
             }
+            Action::Trash => self.begin_delete(Mode::Trash),
+            Action::DeleteForever => self.begin_delete(Mode::Permanent),
+            Action::FolderSize => self.count_folder_sizes(ctx, p),
+            Action::ClipCopy | Action::ClipCut => {
+                let names = tab.operation_names();
+                if names.is_empty() {
+                    return;
+                }
+                let kind = if action == Action::ClipCut {
+                    Kind::Move
+                } else {
+                    Kind::Copy
+                };
+                let clip = FileClip::new(kind, tab.path.clone(), names);
+                self.notice = Some(Notice {
+                    text: clip.hint(IS_MAC),
+                    error: false,
+                });
+                self.clipboard = Some(clip);
+            }
+            Action::ClipPaste => self.paste(),
+            Action::CopyNames | Action::CopyPaths => {
+                let names = tab.operation_names();
+                if names.is_empty() {
+                    return;
+                }
+                let (text, what) = if action == Action::CopyNames {
+                    (clipboard::names_text(&names), "이름")
+                } else {
+                    (clipboard::paths_text(&tab.path, &names), "경로")
+                };
+                ctx.copy_text(text);
+                self.notice = Some(Notice {
+                    text: format!("{what} {}개를 복사했습니다", names.len()),
+                    error: false,
+                });
+            }
         }
+    }
+
+    /// `F8`/`Delete`/`Shift+Delete`: the confirm dialog, or straight to
+    /// the trash when its confirmation is turned off.
+    fn begin_delete(&mut self, mode: Mode) {
+        let p = self.active;
+        let tab = self.panes[p].tab();
+        let names = tab.operation_names();
+        if names.is_empty() {
+            return;
+        }
+        let sources: Vec<PathBuf> = names.iter().map(|n| tab.path.join(n)).collect();
+        let stamp = Some(self.stamp(p));
+        if mode == Mode::Trash && !self.confirm_trash {
+            self.submit_delete(mode, sources, stamp);
+            return;
+        }
+        self.delete = Some(DeleteConfirm {
+            mode,
+            sources,
+            stamp,
+            just_opened: true,
+        });
+    }
+
+    fn submit_delete(&mut self, mode: Mode, sources: Vec<PathBuf>, stamp: Option<PaneStamp>) {
+        let spec = JobSpec::Delete {
+            mode,
+            sources: sources.clone(),
+        };
+        self.submit_job(spec, mode.into(), sources.len(), None, stamp);
+    }
+
+    /// `Cmd/Ctrl+V`: copy or move the clipboard items into the active
+    /// pane's folder, no confirm dialog, conflicts asked.
+    fn paste(&mut self) {
+        let Some(clip) = self.clipboard.clone() else {
+            return;
+        };
+        let dest = self.panes[self.active].tab().path.clone();
+        if let Some(problem) = clip.paste_problem(&dest) {
+            self.notice = Some(Notice {
+                text: problem.into(),
+                error: true,
+            });
+            return;
+        }
+        // The source pane, if one still shows the folder (the active pane
+        // first): its cursor follows like after `F6`.
+        let stamp = [self.active, 1 - self.active]
+            .into_iter()
+            .find(|&q| self.panes[q].tab().path == clip.parent)
+            .map(|q| self.stamp(q));
+        let sources = clip.sources();
+        let spec = JobSpec::Transfer {
+            kind: clip.kind,
+            sources: sources.clone(),
+            dest: dest.clone(),
+            policy: Policy::Ask,
+        };
+        self.submit_job(spec, clip.kind.into(), sources.len(), Some(dest), stamp);
+        // Cut items move once; copied ones can be pasted again.
+        if clip.kind == Kind::Move {
+            self.clipboard = None;
+        }
+    }
+
+    /// `Alt+Shift+Enter`: count the selected (or cursor) folders in the
+    /// background. A new count or a folder change drops the running one.
+    fn count_folder_sizes(&mut self, ctx: &egui::Context, p: usize) {
+        let tab = self.panes[p].tab();
+        let names = tab.folder_targets();
+        if names.is_empty() {
+            self.notice = Some(Notice {
+                text: "크기를 계산할 폴더가 없습니다".into(),
+                error: false,
+            });
+            return;
+        }
+        let dir = tab.path.clone();
+        self.cancel_size_job();
+        let generation = self.jobs.next_generation();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.size_job = Some((generation, p, cancel.clone()));
+        self.notice = Some(Notice {
+            text: format!("폴더 크기 계산 중… ({}개)", names.len()),
+            error: false,
+        });
+        let job_dir = dir.clone();
+        self.jobs.spawn(ctx, move || {
+            let mut sizes = Vec::with_capacity(names.len());
+            for n in names {
+                match folder_size(&job_dir.join(&n), &cancel) {
+                    Some(size) => sizes.push((n, size)),
+                    None => {
+                        sizes.clear();
+                        break;
+                    }
+                }
+            }
+            JobResult::FolderSizes {
+                pane: p,
+                generation,
+                dir: job_dir,
+                sizes,
+            }
+        });
+    }
+
+    fn cancel_size_job(&mut self) {
+        if let Some((_, _, cancel)) = self.size_job.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn apply_folder_sizes(
+        &mut self,
+        pane: usize,
+        generation: u64,
+        dir: PathBuf,
+        sizes: Vec<(OsString, FolderSize)>,
+    ) {
+        if self.size_job.as_ref().map(|(g, _, _)| *g) != Some(generation) {
+            return;
+        }
+        self.size_job = None;
+        let total = sizes
+            .iter()
+            .fold(FolderSize::default(), |a, (_, s)| FolderSize {
+                bytes: a.bytes + s.bytes,
+                files: a.files + s.files,
+                folders: a.folders + s.folders,
+                unreadable: a.unreadable + s.unreadable,
+            });
+        let count = sizes.len();
+        let show_hidden = self.show_hidden;
+        let tab = self.panes[pane].tab_mut();
+        if tab.path == dir {
+            let list = sizes.into_iter().map(|(n, s)| (n, s.bytes)).collect();
+            tab.set_folder_sizes(list, show_hidden);
+        }
+        let size = format::size(total.bytes, platform::SIZE_UNIT_BASE);
+        let mut text = format!(
+            "폴더 {count}개: {size} (파일 {}개, 하위 폴더 {}개)",
+            total.files, total.folders
+        );
+        if total.unreadable > 0 {
+            text.push_str(&format!(", 읽지 못한 항목 {}개", total.unreadable));
+        }
+        self.notice = Some(Notice {
+            text,
+            error: total.unreadable > 0,
+        });
     }
 
     fn apply_pane_output(&mut self, ctx: &egui::Context, p: usize, out: PaneOutput) {
@@ -1476,6 +1811,14 @@ impl RustPaneApp {
             failed: qs.failed,
         });
         let msg = status::message(search, self.notice.as_ref(), &tab.load, tab.skipped);
+        // Cut items waiting to move, while nothing else is said (copied
+        // ones say so once, when copied).
+        let msg = msg.or_else(|| {
+            self.clipboard
+                .as_ref()
+                .filter(|c| c.kind == Kind::Move)
+                .map(|c| (c.hint(IS_MAC), status::Tone::Weak))
+        });
         let mut prefs = self.prefs();
         let jobs = self.tasks.summary();
         let clicked = status::status_bar(ui, &info, msg, jobs, &mut prefs, pal);
@@ -1522,6 +1865,10 @@ impl RustPaneApp {
                 let edit = self.path_edit[p].as_mut();
                 let rename = self.rename.as_mut().filter(|r| r.pane == p);
                 let tab = self.panes[p].tab_mut();
+                let cut = self
+                    .clipboard
+                    .as_ref()
+                    .and_then(|c| c.cut_names_in(&tab.path));
                 let columns = self.columns;
                 let out = ui
                     .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
@@ -1530,7 +1877,7 @@ impl RustPaneApp {
                         // (1pt spare for the 2pt active border.)
                         ui.set_clip_rect(rect.expand(1.0).intersect(ui.clip_rect()));
                         let drives = drives.as_deref();
-                        view::pane_ui(ui, id, tab, edit, rename, drives, columns, active, pal)
+                        view::pane_ui(ui, id, tab, edit, rename, cut, drives, columns, active, pal)
                     })
                     .inner;
                 outputs.push((p, out));
@@ -1620,6 +1967,16 @@ fn env_var(name: &str) -> Option<OsString> {
     std::env::var_os(name)
 }
 
+/// A closed dialog's focused button must not keep the keyboard from the
+/// list for a frame.
+fn release_focus(ctx: &egui::Context) {
+    ctx.memory_mut(|m| {
+        if let Some(id) = m.focused() {
+            m.surrender_focus(id);
+        }
+    });
+}
+
 fn home_dir() -> Option<PathBuf> {
     directories::UserDirs::new().map(|d| d.home_dir().to_path_buf())
 }
@@ -1643,11 +2000,17 @@ impl eframe::App for RustPaneApp {
                 .any(|e| matches!(e, egui::Event::WindowFocused(true)))
         });
         if regained_focus {
+            // Keys released while away never reported their release.
+            self.clip_keys.reset();
             for p in 0..2 {
                 self.refresh(ctx, p);
             }
             self.refresh_volumes(ctx);
         }
+
+        // Every frame, whoever owns the keys: pairs clipboard shortcuts
+        // with their key releases.
+        let clip = ctx.input(|i| self.clip_keys.observe(&i.events));
 
         // Keys go to the topmost open layer only, so one `Esc` closes one
         // thing (a menu's Esc must not also clear the selection).
@@ -1666,7 +2029,7 @@ impl eframe::App for RustPaneApp {
             }
             Layer::RecentPopup => {}
             layer if layer.widget_owned() => {}
-            _ => self.handle_input(ctx),
+            _ => self.handle_input(ctx, clip),
         }
         if let Some(wait) = self.quick_search.tick(Instant::now()) {
             ctx.request_repaint_after(wait);
@@ -1697,7 +2060,9 @@ impl eframe::App for RustPaneApp {
         self.pattern_dialog_ui(ctx);
         self.confirm_dialog(ctx);
         self.new_folder_dialog(ctx, &pal);
+        self.delete_dialog(ctx, &pal);
         self.conflict_dialog(ctx, &pal);
+        self.trash_failed_dialog(ctx, &pal);
         if self.help_open && help::show(ctx, IS_MAC, &pal) {
             self.help_open = false;
         }

@@ -1,5 +1,5 @@
-//! File operation dialogs (copy/move confirm, new folder, conflict) and
-//! the job panel. Each draws and reports what the user chose; the app
+//! File operation dialogs (copy/move confirm, new folder, delete, trash
+//! failures, conflict) and the job panel. Each draws and reports what the user chose; the app
 //! changes state.
 
 use std::path::PathBuf;
@@ -9,6 +9,7 @@ use eframe::egui::{self, Id, Key, Modifiers, RichText};
 use super::path_bar;
 use super::tasks::{self, PaneStamp, Tasks};
 use super::theme::Palette;
+use crate::filesystem::ops::delete::Mode;
 use crate::filesystem::ops::queue::JobId;
 use crate::filesystem::ops::transfer::{Choice, Conflict, FileInfo, Kind, Policy};
 use crate::filesystem::{format, name};
@@ -58,12 +59,8 @@ impl Confirm {
         }
     }
 
-    /// "report.pdf" for one item, "3개 항목" for more.
     fn what(&self) -> String {
-        match self.sources.as_slice() {
-            [one] => one.file_name().map(name::display).unwrap_or_default(),
-            many => format!("{}개 항목", many.len()),
-        }
+        what(&self.sources)
     }
 }
 
@@ -179,6 +176,130 @@ pub fn new_folder_ui(ctx: &egui::Context, d: &mut NewFolder, pal: &Palette) -> O
                 outcome = Outcome::Run;
             }
             if ui.button("취소").clicked() {
+                outcome = Outcome::Cancel;
+            }
+        });
+    });
+    if outcome == Outcome::Open && modal.should_close() {
+        outcome = Outcome::Cancel;
+    }
+    outcome
+}
+
+/// "report.pdf" for one item, "3개 항목" for more.
+fn what(sources: &[PathBuf]) -> String {
+    match sources {
+        [one] => one.file_name().map(name::display).unwrap_or_default(),
+        many => format!("{}개 항목", many.len()),
+    }
+}
+
+/// `F8`/`Delete` or `Shift+Delete`: what goes, before it starts.
+#[derive(Debug, Clone)]
+pub struct DeleteConfirm {
+    pub mode: Mode,
+    pub sources: Vec<PathBuf>,
+    pub stamp: Option<PaneStamp>,
+    pub just_opened: bool,
+}
+
+/// Trash: the trash button has the focus (Enter). Permanent: a warning,
+/// and the cancel button has the focus, so Enter keeps the files.
+pub fn delete_ui(ctx: &egui::Context, d: &mut DeleteConfirm, pal: &Palette) -> Outcome {
+    let mut outcome = Outcome::Open;
+    let first = std::mem::take(&mut d.just_opened);
+    let modal = egui::Modal::new(Id::new("delete-dialog")).show(ctx, |ui| {
+        ui.set_width(380.0);
+        let forever = d.mode == Mode::Permanent;
+        if forever {
+            ui.heading(RichText::new("영구 삭제").color(pal.error_fg));
+        } else {
+            ui.heading("휴지통으로 이동");
+        }
+        ui.label(what(&d.sources));
+        if forever {
+            ui.label(
+                RichText::new("휴지통을 거치지 않고 바로 지웁니다. 되돌릴 수 없습니다.")
+                    .color(pal.error_fg),
+            );
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let run_label = if forever {
+                RichText::new("영구 삭제").color(pal.error_fg)
+            } else {
+                RichText::new("휴지통으로 이동")
+            };
+            let run = ui.button(run_label);
+            let cancel = ui.button("취소");
+            if first {
+                if forever {
+                    cancel.request_focus();
+                } else {
+                    run.request_focus();
+                }
+            }
+            if run.clicked() {
+                outcome = Outcome::Run;
+            }
+            if cancel.clicked() {
+                outcome = Outcome::Cancel;
+            }
+        });
+    });
+    if outcome == Outcome::Open && modal.should_close() {
+        outcome = Outcome::Cancel;
+    }
+    outcome
+}
+
+/// Items a trash job could not put in the trash (network drive, some
+/// USB disks, too long paths): delete them for good?
+#[derive(Debug, Clone)]
+pub struct TrashFailed {
+    pub paths: Vec<PathBuf>,
+    /// The trash jobs these came from (their failure lists go away when
+    /// the items are deleted for good).
+    pub jobs: Vec<JobId>,
+    pub stamp: Option<PaneStamp>,
+    pub just_opened: bool,
+}
+
+/// Names listed at most in [`trash_failed_ui`]; the rest are counted.
+const MAX_NAMES_SHOWN: usize = 8;
+
+/// The keep button has the focus: Enter keeps the files.
+pub fn trash_failed_ui(ctx: &egui::Context, t: &mut TrashFailed, pal: &Palette) -> Outcome {
+    let mut outcome = Outcome::Open;
+    let first = std::mem::take(&mut t.just_opened);
+    let modal = egui::Modal::new(Id::new("trash-failed-dialog")).show(ctx, |ui| {
+        ui.set_width(420.0);
+        ui.heading("휴지통으로 보낼 수 없는 항목");
+        ui.label(format!(
+            "{}개 항목은 휴지통에 넣을 수 없습니다(네트워크 드라이브, 일부 USB 디스크, 너무 긴 경로 등).",
+            t.paths.len()
+        ));
+        for p in t.paths.iter().take(MAX_NAMES_SHOWN) {
+            let shown = p.file_name().map(name::display).unwrap_or_default();
+            ui.label(format!("• {shown}"))
+                .on_hover_text(name::display(p.as_os_str()));
+        }
+        let rest = t.paths.len().saturating_sub(MAX_NAMES_SHOWN);
+        if rest > 0 {
+            ui.label(RichText::new(format!("외 {rest}개")).color(pal.weak_fg));
+        }
+        ui.label(RichText::new("영구 삭제하면 되돌릴 수 없습니다.").color(pal.error_fg));
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let run = ui.button(RichText::new("영구 삭제").color(pal.error_fg));
+            let keep = ui.button("그대로 두기");
+            if first {
+                keep.request_focus();
+            }
+            if run.clicked() {
+                outcome = Outcome::Run;
+            }
+            if keep.clicked() {
                 outcome = Outcome::Cancel;
             }
         });

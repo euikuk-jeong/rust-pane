@@ -31,6 +31,18 @@ chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 # from an OsStr path. Alternative: own `windows-sys` ShellExecuteW + `open`
 # command (more code; `windows-sys` may still come in M3 for shell menus).
 open = "5.4.5"
+# Move to the Recycle Bin / Trash (Windows IFileOperation, macOS
+# NSFileManager, Linux freedesktop). Called only through
+# `platform::trash`. The crate calls itself unmaintained (5.4); kept
+# because no maintained cross-platform crate exists, and the wrapper
+# keeps a switch to own OS calls cheap. `~5.2`: 5.3+ needs Rust 1.87
+# (our MSRV is 1.85). `chrono` only on Linux, where the freedesktop
+# `.trashinfo` file needs its `DeletionDate`.
+# Alternative: own OS API code (objc2 deps on macOS, more code).
+trash = { version = "~5.2", default-features = false, features = ["coinit_apartmentthreaded"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+trash = { version = "~5.2", default-features = false, features = ["chrono"] }
 
 [target.'cfg(windows)'.dependencies]
 # Drive letters for the sidebar and drive tabs (`GetLogicalDrives`: a bit

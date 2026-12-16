@@ -62,6 +62,31 @@ pub fn remove_file(path: &Path) -> io::Result<()> {
     imp::remove_file(path)
 }
 
+/// Moves a file, folder or link (not what it points to) to the Recycle
+/// Bin / Trash. The only caller of the `trash` crate, so it can be
+/// replaced by own OS calls.
+///
+/// macOS: `NSFileManager`, not the crate's default (an AppleScript to
+/// Finder), which asks to control Finder (refused → every trash fails),
+/// is slow and plays the Finder sound. Cost: Finder's "Put Back" may be
+/// missing for these items (dragging out of the Trash still works).
+pub fn trash(path: &Path) -> io::Result<()> {
+    #[allow(unused_mut)]
+    let mut ctx = trash::TrashContext::default();
+    #[cfg(target_os = "macos")]
+    {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        ctx.set_delete_method(DeleteMethod::NsFileManager);
+    }
+    ctx.delete(path).map_err(|e| match e {
+        // freedesktop: a plain I/O error (permission, read-only disk).
+        #[cfg(all(unix, not(target_os = "macos")))]
+        trash::Error::FileSystem { source, .. } => source,
+        // OS error codes and messages; shown as they are.
+        other => io::Error::other(format!("휴지통으로 보낼 수 없습니다: {other}")),
+    })
+}
+
 #[cfg(unix)]
 mod imp {
     use std::ffi::OsStr;

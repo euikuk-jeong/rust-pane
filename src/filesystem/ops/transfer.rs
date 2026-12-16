@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use super::{OpError, unique_name};
+use super::{OpError, remove_file_or_link, unique_name};
 use crate::platform;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -591,11 +591,6 @@ fn into_itself(src: &Path, dest: &Path) -> bool {
         (Ok(src), Ok(dest)) => dest.starts_with(src),
         _ => false,
     }
-}
-
-/// A Windows link to a folder is removed like a folder.
-fn remove_file_or_link(path: &Path) -> io::Result<()> {
-    platform::remove_file(path).or_else(|e| fs::remove_dir(path).map_err(|_| e))
 }
 
 #[cfg(test)]

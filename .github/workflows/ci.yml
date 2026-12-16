@@ -31,3 +31,6 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: test
         run: cargo test
+      # Real Recycle Bin / Trash: ignored locally, run on the CI runners.
+      - name: trash tests
+        run: cargo test --lib trash -- --ignored

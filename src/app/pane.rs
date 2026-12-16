@@ -5,7 +5,7 @@
 //! visible entries. The cursor is a row index; the selection is a set of
 //! names so it survives refresh and re-sorting.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -54,6 +54,10 @@ pub struct TabState {
     /// Counts cursor moves and folder changes by the user (not those of a
     /// refresh), so a finished job can tell whether the user moved since.
     moves: u64,
+    /// Folder sizes counted with `Alt+Shift+Enter` in this folder. Kept
+    /// over refreshes (shown and sorted as the folder's size), dropped
+    /// when the pane goes to another folder.
+    folder_sizes: HashMap<OsString, u64>,
 }
 
 impl TabState {
@@ -71,6 +75,7 @@ impl TabState {
             focus_after_load: None,
             scroll_to_cursor: true,
             moves: 0,
+            folder_sizes: HashMap::new(),
         }
     }
 
@@ -92,6 +97,7 @@ impl TabState {
         self.load = LoadState::Loading;
         self.generation = generation;
         self.moves += 1;
+        self.folder_sizes.clear();
     }
 
     /// Re-reads the same path, keeping list, cursor and selection until the
@@ -126,10 +132,12 @@ impl TabState {
                     self.selection.clear();
                     self.cursor = 0;
                     focus = None;
+                    self.folder_sizes.clear();
                 }
                 self.path = listing.path;
                 self.entries = listing.entries;
                 self.skipped = listing.skipped;
+                self.attach_folder_sizes();
                 sort::sort_entries(&mut self.entries, self.sort);
                 self.load = LoadState::Ready;
                 self.rebuild(show_hidden, focus);
@@ -154,6 +162,38 @@ impl TabState {
         self.sort = order;
         sort::sort_entries(&mut self.entries, order);
         self.rebuild(show_hidden, focus);
+    }
+
+    /// Counted folder sizes arrived: shown in the size column and used by
+    /// size sorting. The cursor stays on its entry.
+    pub fn set_folder_sizes(&mut self, sizes: Vec<(OsString, u64)>, show_hidden: bool) {
+        self.folder_sizes.extend(sizes);
+        self.attach_folder_sizes();
+        self.set_sort(self.sort, show_hidden);
+    }
+
+    fn attach_folder_sizes(&mut self) {
+        for e in &mut self.entries {
+            if e.is_dir() {
+                if let Some(&size) = self.folder_sizes.get(&e.name) {
+                    e.size = Some(size);
+                }
+            }
+        }
+    }
+
+    /// Folders among the operation targets (selection, else cursor).
+    pub fn folder_targets(&self) -> Vec<OsString> {
+        let dirs: HashSet<&OsString> = self
+            .entries
+            .iter()
+            .filter(|e| e.is_dir())
+            .map(|e| &e.name)
+            .collect();
+        self.operation_names()
+            .into_iter()
+            .filter(|n| dirs.contains(n))
+            .collect()
     }
 
     pub fn select_sort_key(&mut self, key: SortKey, show_hidden: bool) {
@@ -900,6 +940,28 @@ mod tests {
         assert!(tab.apply(2, listing("/home/u", entries), false));
         assert_eq!(cursor_name(&tab), "b.txt");
         assert_eq!(tab.cursor_name(), Some("b.txt".into()));
+    }
+
+    /// Counted sizes show on folders, survive a refresh, and go with a
+    /// folder change.
+    #[test]
+    fn folder_sizes_kept_over_refresh() {
+        let mut tab = loaded(false);
+        tab.set_cursor(1); // docs
+        assert_eq!(tab.folder_targets(), vec![OsString::from("docs")]);
+        tab.set_cursor(2); // a.txt
+        assert!(tab.folder_targets().is_empty());
+        tab.set_folder_sizes(vec![("docs".into(), 999)], false);
+        let docs = |t: &TabState| t.entries.iter().find(|e| e.name == "docs").unwrap().size;
+        assert_eq!(docs(&tab), Some(999));
+        assert_eq!(cursor_name(&tab), "a.txt");
+        tab.refresh(2);
+        let entries = vec![entry("docs", EntryKind::Dir, false, 0)];
+        assert!(tab.apply(2, listing("/home/u", entries.clone()), false));
+        assert_eq!(docs(&tab), Some(999));
+        tab.navigate("/home/u".into(), None, 3);
+        assert!(tab.apply(3, listing("/home/u", entries), false));
+        assert_eq!(docs(&tab), None);
     }
 
     /// A refresh that shifts the cursor (its row vanished) is not a user
