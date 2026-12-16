@@ -62,6 +62,13 @@ pub fn remove_file(path: &Path) -> io::Result<()> {
     imp::remove_file(path)
 }
 
+/// Removes an empty folder. Windows refuses a folder with the read-only
+/// attribute (which Explorer ignores), so it is cleared and the delete
+/// retried once.
+pub fn remove_dir(path: &Path) -> io::Result<()> {
+    imp::remove_dir(path)
+}
+
 /// Moves a file, folder or link (not what it points to) to the Recycle
 /// Bin / Trash. The only caller of the `trash` crate, so it can be
 /// replaced by own OS calls.
@@ -111,6 +118,10 @@ mod imp {
         fs::remove_file(path)
     }
 
+    pub fn remove_dir(path: &Path) -> io::Result<()> {
+        fs::remove_dir(path)
+    }
+
     pub fn is_hidden(name: &OsStr, meta: Option<&Metadata>) -> bool {
         name.as_bytes().first() == Some(&b'.') || has_hidden_flag(meta)
     }
@@ -150,7 +161,17 @@ mod imp {
     }
 
     pub fn remove_file(path: &Path) -> io::Result<()> {
-        match std::fs::remove_file(path) {
+        without_read_only(path, |p| std::fs::remove_file(p))
+    }
+
+    pub fn remove_dir(path: &Path) -> io::Result<()> {
+        without_read_only(path, |p| std::fs::remove_dir(p))
+    }
+
+    /// Runs `remove`; refused with the READONLY attribute set, clears it
+    /// and runs `remove` once more.
+    fn without_read_only(path: &Path, remove: fn(&Path) -> io::Result<()>) -> io::Result<()> {
+        match remove(path) {
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                 let meta = std::fs::symlink_metadata(path)?;
                 let mut perms = meta.permissions();
@@ -161,7 +182,7 @@ mod imp {
                 #[allow(clippy::permissions_set_readonly_false)]
                 perms.set_readonly(false);
                 std::fs::set_permissions(path, perms)?;
-                std::fs::remove_file(path)
+                remove(path)
             }
             result => result,
         }

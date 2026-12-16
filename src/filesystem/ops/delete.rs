@@ -139,7 +139,7 @@ impl<O: Observer> Run<'_, O> {
             }
             // A failure inside already says why the folder stays.
             if self.report.failed.len() == failed_before {
-                if let Err(e) = fs::remove_dir(path) {
+                if let Err(e) = platform::remove_dir(path) {
                     self.fail(path, e.into());
                 }
             }
@@ -350,6 +350,28 @@ mod tests {
         );
         assert!(report.failed.is_empty(), "{:?}", report.failed);
         assert!(!file.exists());
+    }
+
+    /// A folder with the Windows READONLY attribute (and a file in it) is
+    /// removed. Unix only: a read-only folder there keeps its entries, so
+    /// the case does not apply.
+    #[cfg(windows)]
+    #[test]
+    fn permanent_removes_read_only_folder() {
+        let dir = TempDir::new().unwrap();
+        let folder = dir.path().join("ro-dir");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("in.txt"), "x").unwrap();
+        let mut perms = fs::metadata(&folder).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&folder, perms).unwrap();
+        let report = delete(
+            Mode::Permanent,
+            std::slice::from_ref(&folder),
+            &mut Obs::default(),
+        );
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert!(!folder.exists());
     }
 
     #[test]

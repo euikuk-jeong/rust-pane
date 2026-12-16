@@ -443,7 +443,7 @@ impl<'a, O: Observer> Run<'a, O> {
 
     /// After a move: the source folder goes when nothing was left behind.
     fn remove_empty_dir(&mut self, src: &Path) {
-        if let Err(e) = fs::remove_dir(src) {
+        if let Err(e) = platform::remove_dir(src) {
             // Skipped or failed entries keep it; that is already reported.
             if self.clean {
                 self.fail(src, e.into());
