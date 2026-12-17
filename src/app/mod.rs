@@ -1932,13 +1932,23 @@ fn is_text_field(id: egui::Id) -> bool {
 /// `Tab` makes egui give focus to the next focusable widget (a sidebar or
 /// ⚙ button), which would then take the list's keys (`Space` "clicks" it).
 /// The list is keyboard-driven, so any focus but a text field's is
-/// dropped at the start of the frame.
+/// dropped at the start of the frame. A button in an open dialog keeps it:
+/// the dialog's default button takes `Enter` that way, and egui keeps
+/// `Tab` inside a modal, so it cannot reach the sidebar.
 fn release_stray_focus(ctx: &egui::Context) {
     if let Some(id) = ctx.memory(|m| m.focused()) {
-        if !is_text_field(id) {
+        if !is_text_field(id) && !in_top_modal(ctx, id) {
             ctx.memory_mut(|m| m.surrender_focus(id));
         }
     }
+}
+
+/// Whether widget `id` was drawn last frame on the top-most modal layer.
+fn in_top_modal(ctx: &egui::Context, id: egui::Id) -> bool {
+    let Some(modal) = ctx.memory(|m| m.top_modal_layer()) else {
+        return false;
+    };
+    ctx.read_response(id).is_some_and(|r| r.layer_id == modal)
 }
 
 fn theme_preference(theme: Theme) -> egui::ThemePreference {
@@ -2100,5 +2110,111 @@ impl eframe::App for RustPaneApp {
         }
         // Cancels running jobs and waits briefly for `.part` cleanup.
         self.queue = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 700.0),
+            )),
+            events,
+            ..Default::default()
+        }
+    }
+
+    fn enter() -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// Runs the delete dialog as the app does (stray focus released at the
+    /// start of each frame) for a few idle frames, then presses `Enter`.
+    fn delete_dialog_enter(mode: Mode) -> dialogs::Outcome {
+        let ctx = egui::Context::default();
+        let pal = theme::Palette::for_visuals(&ctx.style().visuals);
+        let mut d = dialogs::DeleteConfirm {
+            mode,
+            sources: vec![PathBuf::from("a.txt")],
+            stamp: None,
+            just_opened: true,
+        };
+        let mut outcome = dialogs::Outcome::Open;
+        for frame in 0..5 {
+            let events = if frame == 4 { vec![enter()] } else { vec![] };
+            let _ = ctx.run(input(events), |ctx| {
+                release_stray_focus(ctx);
+                outcome = dialogs::delete_ui(ctx, &mut d, &pal);
+            });
+            if frame < 4 {
+                assert_eq!(outcome, dialogs::Outcome::Open, "frame {frame}");
+            }
+        }
+        outcome
+    }
+
+    #[test]
+    fn trash_dialog_enter_runs_after_several_frames() {
+        assert_eq!(delete_dialog_enter(Mode::Trash), dialogs::Outcome::Run);
+    }
+
+    #[test]
+    fn permanent_dialog_enter_cancels_after_several_frames() {
+        assert_eq!(
+            delete_dialog_enter(Mode::Permanent),
+            dialogs::Outcome::Cancel
+        );
+    }
+
+    #[test]
+    fn trash_failed_dialog_enter_keeps_after_several_frames() {
+        let ctx = egui::Context::default();
+        let pal = theme::Palette::for_visuals(&ctx.style().visuals);
+        let mut t = dialogs::TrashFailed {
+            paths: vec![PathBuf::from("a.txt")],
+            jobs: vec![],
+            stamp: None,
+            just_opened: true,
+        };
+        let mut outcome = dialogs::Outcome::Open;
+        for frame in 0..5 {
+            let events = if frame == 4 { vec![enter()] } else { vec![] };
+            let _ = ctx.run(input(events), |ctx| {
+                release_stray_focus(ctx);
+                outcome = dialogs::trash_failed_ui(ctx, &mut t, &pal);
+            });
+        }
+        assert_eq!(outcome, dialogs::Outcome::Cancel);
+    }
+
+    /// The original reason for releasing focus: a button outside any
+    /// dialog (sidebar, ⚙) must not keep the keyboard.
+    #[test]
+    fn button_outside_dialog_loses_focus() {
+        let ctx = egui::Context::default();
+        let mut id = None;
+        for frame in 0..3 {
+            let _ = ctx.run(input(vec![]), |ctx| {
+                release_stray_focus(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let b = ui.button("sidebar");
+                    if frame == 0 {
+                        b.request_focus();
+                    }
+                    id = Some(b.id);
+                });
+            });
+        }
+        assert_ne!(ctx.memory(|m| m.focused()), id);
     }
 }
