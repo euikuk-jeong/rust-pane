@@ -86,7 +86,7 @@ pub fn rename_field_id(id: Id) -> Id {
 }
 
 const MARK_W: f32 = 14.0;
-const ICON_W: f32 = 18.0;
+const ICON_W: f32 = 20.0;
 const PAD: f32 = 6.0;
 /// Half width of the draggable strip on a header column edge.
 const EDGE_GRAB: f32 = 3.0;
@@ -129,14 +129,17 @@ pub fn pane_ui(
     pal: &Palette,
 ) -> PaneOutput {
     let mut out = PaneOutput::default();
+    // A card per pane; the accent outline marks the active one.
     let border = if active {
-        Stroke::new(2.0_f32, pal.active_border)
+        Stroke::new(1.5_f32, pal.active_border)
     } else {
-        ui.visuals().widgets.noninteractive.bg_stroke
+        Stroke::new(1.0_f32, pal.pane_border)
     };
     egui::Frame::new()
+        .fill(pal.list_bg)
         .stroke(border)
-        .inner_margin(2.0)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(4.0)
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             if let Some(drives) = drives {
@@ -183,10 +186,14 @@ fn header(
     pal: &Palette,
     out: &mut PaneOutput,
 ) {
-    let h = ui.text_style_height(&TextStyle::Body) + 6.0;
+    let h = ui.text_style_height(&TextStyle::Body) + 8.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
-    ui.painter()
-        .rect_filled(rect, CornerRadius::ZERO, pal.header_bg);
+    // Flat header: smaller muted labels over a hairline.
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0_f32, pal.pane_border),
+    );
     let cols = columns(rect, widths);
     let specs = [
         ("이름", SortKey::Name, Align2::LEFT_CENTER),
@@ -194,7 +201,8 @@ fn header(
         ("크기", SortKey::Size, Align2::RIGHT_CENTER),
         ("수정일", SortKey::Modified, Align2::LEFT_CENTER),
     ];
-    let font = TextStyle::Body.resolve(ui.style());
+    let body = TextStyle::Body.resolve(ui.style());
+    let font = FontId::new(body.size - 1.0, body.family);
     for (col, (label, key, align)) in cols.into_iter().zip(specs) {
         let resp = ui.interact(col, id.with(("sort", label)), Sense::CLICK);
         if resp.clicked() {
@@ -215,7 +223,7 @@ fn header(
             align,
             format!("{label}{arrow}"),
             font.clone(),
-            pal.text_fg,
+            pal.weak_fg,
         );
     }
     column_edges(ui, id, rect, widths, pal, out);
@@ -292,7 +300,7 @@ fn list(
     pal: &Palette,
     out: &mut PaneOutput,
 ) {
-    let row_h = ui.text_style_height(&TextStyle::Body) + 6.0;
+    let row_h = ui.text_style_height(&TextStyle::Body) + 8.0;
     let area = ui.available_rect_before_wrap();
     out.list_rect = area;
     // Registered before the rows, so rows win the hit test and this only
@@ -362,6 +370,7 @@ fn list(
                 selected,
                 active,
                 dimmed,
+                stripe: index % 2 == 1,
             };
             let cut = paint_row(ui, rect, row, widths, look, pal, &font, base);
             let editing = match (&mut rename, row) {
@@ -465,7 +474,12 @@ struct RowLook {
     active: bool,
     /// On the clipboard to be moved (`Cmd/Ctrl+X`).
     dimmed: bool,
+    /// Every other row gets the stripe background.
+    stripe: bool,
 }
+
+/// Corner radius of the cursor pill.
+const PILL_RADIUS: u8 = 5;
 
 /// Paints one row; `true` when the name or extension was shortened.
 #[allow(clippy::too_many_arguments)]
@@ -484,19 +498,28 @@ fn paint_row(
         selected,
         active,
         dimmed,
+        stripe,
     } = look;
     let painter = ui.painter();
-    if is_cursor && active {
-        painter.rect_filled(rect, CornerRadius::same(2), pal.cursor_bg);
-    } else if selected {
+    if stripe {
+        painter.rect_filled(rect, CornerRadius::ZERO, pal.stripe_bg);
+    }
+    // Selection is a flat band (adjacent rows join); the cursor is a pill
+    // on top: accent in the active pane, gray in the other.
+    if selected {
         painter.rect_filled(rect, CornerRadius::ZERO, pal.selected_bg);
     }
-    if is_cursor && !active {
-        painter.rect_stroke(
-            rect.shrink(0.5),
-            CornerRadius::same(2),
-            Stroke::new(1.0_f32, pal.cursor_outline),
-            StrokeKind::Inside,
+    let on_accent = is_cursor && active;
+    if is_cursor {
+        let fill = if active {
+            pal.cursor_bg
+        } else {
+            pal.cursor_inactive_bg
+        };
+        painter.rect_filled(
+            rect.shrink2(Vec2::new(2.0, 1.0)),
+            CornerRadius::same(PILL_RADIUS),
+            fill,
         );
     }
 
@@ -530,10 +553,11 @@ fn paint_row(
         name_col.left_center() + Vec2::new(MARK_W + ICON_W / 2.0, 0.0),
         font.size,
         is_dir,
+        on_accent,
         pal,
     );
 
-    let text_left = name_col.left() + MARK_W + ICON_W + 2.0;
+    let text_left = name_col.left() + MARK_W + ICON_W + 4.0;
     let name_rect = Rect::from_x_y_ranges(text_left..=name_col.right() - PAD, rect.y_range());
     let (name_text, ext_text, size_text, date_text) = match row {
         Row::Parent => (
@@ -675,27 +699,62 @@ fn cells(e: &Entry, size_base: u64) -> (String, String, String, String) {
     (name::display(e.stem()), ext, size, date)
 }
 
-/// Simple vector shapes instead of emoji icons: filled tab-folder for
-/// folders, outlined sheet for files.
-fn paint_icon(ui: &Ui, center: egui::Pos2, text_size: f32, is_dir: bool, pal: &Palette) {
-    let s = text_size * 0.75;
+/// Simple vector shapes instead of emoji icons: tabbed folder (darker
+/// back, lighter front) for folders, dog-eared sheet for files. On the
+/// accent pill they turn light so they stay visible.
+fn paint_icon(
+    ui: &Ui,
+    center: egui::Pos2,
+    text_size: f32,
+    is_dir: bool,
+    on_accent: bool,
+    pal: &Palette,
+) {
+    let s = text_size * 1.05;
     let painter = ui.painter();
     if is_dir {
-        let body = Rect::from_center_size(center + Vec2::new(0.0, s * 0.08), Vec2::new(s, s * 0.7));
+        let front = if on_accent {
+            pal.folder_icon.lerp_to_gamma(Color32::WHITE, 0.6)
+        } else {
+            pal.folder_icon
+        };
+        let back = front.lerp_to_gamma(Color32::BLACK, 0.18);
+        let body =
+            Rect::from_center_size(center + Vec2::new(0.0, s * 0.06), Vec2::new(s, s * 0.72));
         let tab = Rect::from_min_size(
-            body.left_top() - Vec2::new(0.0, s * 0.15),
-            Vec2::new(s * 0.45, s * 0.2),
+            body.left_top() - Vec2::new(0.0, s * 0.12),
+            Vec2::new(s * 0.42, s * 0.3),
         );
-        painter.rect_filled(tab, CornerRadius::same(1), pal.folder_icon);
-        painter.rect_filled(body, CornerRadius::same(1), pal.folder_icon);
+        painter.rect_filled(tab, CornerRadius::same(2), back);
+        painter.rect_filled(body, CornerRadius::same(2), back);
+        let lid = Rect::from_min_max(body.left_top() + Vec2::new(0.0, s * 0.14), body.max);
+        painter.rect_filled(lid, CornerRadius::same(2), front);
     } else {
-        let sheet = Rect::from_center_size(center, Vec2::new(s * 0.7, s * 0.9));
-        painter.rect_stroke(
-            sheet,
-            CornerRadius::same(1),
-            Stroke::new(1.0_f32, pal.file_icon),
-            StrokeKind::Inside,
-        );
+        let color = if on_accent {
+            pal.cursor_fg
+        } else {
+            pal.file_icon
+        };
+        let sheet = Rect::from_center_size(center, Vec2::new(s * 0.7, s * 0.88));
+        let fold = s * 0.22;
+        let stroke = Stroke::new(1.2_f32, color);
+        let corner = sheet.right_top();
+        let outline = vec![
+            sheet.left_top(),
+            corner - Vec2::new(fold, 0.0),
+            corner + Vec2::new(0.0, fold),
+            sheet.right_bottom(),
+            sheet.left_bottom(),
+        ];
+        painter.add(egui::Shape::closed_line(outline, stroke));
+        painter.add(egui::Shape::line(
+            vec![
+                corner - Vec2::new(fold, 0.0),
+                corner + Vec2::new(-fold, fold),
+                corner + Vec2::new(0.0, fold),
+            ],
+            stroke,
+        ));
     }
 }
 

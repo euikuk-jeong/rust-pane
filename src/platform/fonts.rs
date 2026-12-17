@@ -1,7 +1,8 @@
-//! OS fonts for CJK text. egui's built-in fonts have no Hangul or Han, so
-//! the app adds installed OS fonts as fallbacks at startup (no bundled
-//! font). Order: the Korean font first, then Chinese/Japanese ones for
-//! characters it lacks.
+//! OS fonts, read at startup (no bundled font; Apple's and Microsoft's
+//! UI fonts may not be redistributed). The OS UI font replaces egui's
+//! built-in Latin font. egui's fonts have no Hangul or Han, so OS CJK
+//! fonts follow as fallbacks: the Korean font first, then Chinese/Japanese
+//! ones for characters it lacks.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,12 @@ pub struct LoadedFont {
 /// Fallback chain for this OS, most preferred first.
 pub fn cjk_candidates() -> Vec<FontCandidate> {
     imp::candidates()
+}
+
+/// The OS UI font for Latin text, most preferred first. Empty on Linux
+/// (dev only): egui's built-in font stays.
+pub fn ui_candidates() -> Vec<FontCandidate> {
+    imp::ui_candidates()
 }
 
 /// Reads the first existing file of each candidate. Missing or unreadable
@@ -63,6 +70,19 @@ fn one(name: &'static str, path: impl Into<PathBuf>, index: u32) -> FontCandidat
 mod imp {
     use super::{FontCandidate, one};
 
+    /// San Francisco (variable font: its default instance is Regular),
+    /// Helvetica Neue on systems without it.
+    pub fn ui_candidates() -> Vec<FontCandidate> {
+        vec![FontCandidate {
+            name: "System UI",
+            paths: vec![
+                "/System/Library/Fonts/SFNS.ttf".into(),
+                "/System/Library/Fonts/HelveticaNeue.ttc".into(),
+            ],
+            index: 0,
+        }]
+    }
+
     pub fn candidates() -> Vec<FontCandidate> {
         vec![
             one(
@@ -88,11 +108,22 @@ mod imp {
 
     use super::{FontCandidate, one};
 
-    pub fn candidates() -> Vec<FontCandidate> {
-        let dir = std::env::var_os("WINDIR")
+    fn fonts_dir() -> PathBuf {
+        std::env::var_os("WINDIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-            .join("Fonts");
+            .join("Fonts")
+    }
+
+    /// Segoe UI: on every Windows since Vista. (Segoe UI Variable is
+    /// Windows 11 only and a variable font; the static one renders the
+    /// same at list sizes.)
+    pub fn ui_candidates() -> Vec<FontCandidate> {
+        vec![one("System UI", fonts_dir().join("segoeui.ttf"), 0)]
+    }
+
+    pub fn candidates() -> Vec<FontCandidate> {
+        let dir = fonts_dir();
         vec![
             one("Malgun Gothic", dir.join("malgun.ttf"), 0),
             one("Microsoft YaHei", dir.join("msyh.ttc"), 0),
@@ -104,6 +135,10 @@ mod imp {
 #[cfg(not(any(target_os = "macos", windows)))]
 mod imp {
     use super::FontCandidate;
+
+    pub fn ui_candidates() -> Vec<FontCandidate> {
+        Vec::new()
+    }
 
     /// Linux (dev only): Noto Sans CJK where distributions put it. In the
     /// collection face 1 is the Korean (KR) one.
@@ -134,6 +169,13 @@ mod tests {
         let c = cjk_candidates();
         assert!(!c.is_empty());
         assert!(c.iter().all(|c| !c.paths.is_empty()));
+        assert!(ui_candidates().iter().all(|c| !c.paths.is_empty()));
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn ui_font_exists_on_this_os() {
+        assert_eq!(load(&ui_candidates()).len(), 1);
     }
 
     #[test]

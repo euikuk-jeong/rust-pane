@@ -186,6 +186,7 @@ impl RustPaneApp {
         if let Some(w) = fonts::install(ctx) {
             warnings.push(w);
         }
+        theme::install_style(ctx);
         // Never overwrite a file we could not read, or one with keys we do
         // not know (newer version, hand edits): saving would drop them.
         let unreadable = startup.warning.is_some() && startup.moved_broken_to.is_none();
@@ -1901,13 +1902,13 @@ impl RustPaneApp {
             if hot {
                 ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
-            let stroke = if hot {
-                egui::Stroke::new(2.0_f32, pal.active_border)
-            } else {
-                ui.visuals().widgets.noninteractive.bg_stroke
-            };
-            ui.painter()
-                .vline(divider.center().x, divider.y_range(), stroke);
+            // The gap between the two cards is the divider; a line only
+            // while it is hovered or dragged.
+            if hot {
+                let stroke = egui::Stroke::new(2.0_f32, pal.active_border);
+                ui.painter()
+                    .vline(divider.center().x, divider.y_range(), stroke);
+            }
         });
         for (p, out) in outputs {
             self.apply_pane_output(ctx, p, out);
