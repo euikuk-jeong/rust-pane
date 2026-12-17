@@ -87,34 +87,38 @@ pub fn sidebar_ui(
         });
     });
     egui::ScrollArea::vertical().show(ui, |ui| {
-        if let Some(home) = places.home {
-            item(ui, home, "홈".into());
-        }
+        // Full-width, left-aligned items: the selected one is a pill
+        // across the sidebar.
+        ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+            if let Some(home) = places.home {
+                item(ui, home, "홈".into());
+            }
 
-        ui.add_space(8.0);
-        heading(ui, "즐겨찾기", pal);
-        for (i, fav) in places.favorites.iter().enumerate() {
-            let resp = item(ui, fav, place_label(fav));
-            resp.context_menu(|ui| {
-                if ui.button("즐겨찾기에서 제거").clicked() {
-                    out.remove_favorite = Some(i);
-                    ui.close();
-                }
-            });
-        }
-        let already = places.favorites.iter().any(|f| f == current);
-        let add = ui
-            .add_enabled(!already, egui::Button::new("+ 현재 폴더 추가").small())
-            .on_hover_text(name::display(current.as_os_str()));
-        if add.clicked() {
-            out.add_favorite = true;
-        }
+            ui.add_space(8.0);
+            heading(ui, "즐겨찾기", pal);
+            for (i, fav) in places.favorites.iter().enumerate() {
+                let resp = item(ui, fav, place_label(fav));
+                resp.context_menu(|ui| {
+                    if ui.button("즐겨찾기에서 제거").clicked() {
+                        out.remove_favorite = Some(i);
+                        ui.close();
+                    }
+                });
+            }
+            let already = places.favorites.iter().any(|f| f == current);
+            let add = ui
+                .add_enabled(!already, egui::Button::new("+ 현재 폴더 추가").small())
+                .on_hover_text(name::display(current.as_os_str()));
+            if add.clicked() {
+                out.add_favorite = true;
+            }
 
-        ui.add_space(8.0);
-        heading(ui, "볼륨", pal);
-        for vol in places.volumes {
-            item(ui, vol, place_label(vol));
-        }
+            ui.add_space(8.0);
+            heading(ui, "볼륨", pal);
+            for vol in places.volumes {
+                item(ui, vol, place_label(vol));
+            }
+        });
     });
     out
 }

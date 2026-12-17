@@ -1,7 +1,14 @@
-//! Semantic color tokens. Screen code uses these names only, never raw
-//! color values, so light/dark (and later custom themes) stay in one place.
+//! Semantic color tokens and the egui style. Screen code uses these names
+//! only, never raw color values, so light/dark (and later custom themes)
+//! stay in one place.
+//!
+//! Look: neutral modern desktop (gray window, white list cards, rounded
+//! accent pills), the same on every OS; only the font is the OS's.
 
-use eframe::egui::{Color32, Visuals};
+use eframe::egui::{
+    self, Color32, CornerRadius, FontFamily, FontId, Margin, Shadow, Stroke, Style, TextStyle,
+    Theme, Visuals,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
@@ -9,17 +16,27 @@ pub struct Palette {
     pub cursor_bg: Color32,
     /// Cursor row text in the active pane (on `cursor_bg`).
     pub cursor_fg: Color32,
-    /// Cursor row outline in the inactive pane.
-    pub cursor_outline: Color32,
+    /// Cursor row fill in the inactive pane (text stays `text_fg`).
+    pub cursor_inactive_bg: Color32,
     pub selected_bg: Color32,
     pub selected_fg: Color32,
+    /// Accent: active pane outline, drop target, dragged edges.
     pub active_border: Color32,
+    /// Inactive pane outline.
+    pub pane_border: Color32,
+    /// Window background: sidebar, status bar, around the panes.
+    pub window_bg: Color32,
+    /// List background (the pane card).
+    pub list_bg: Color32,
+    /// Every other list row.
+    pub stripe_bg: Color32,
     pub text_fg: Color32,
-    /// Hidden entries; at least 3:1 against the list background.
+    /// Hidden entries; at least 3:1 against `list_bg` and `stripe_bg`.
     pub hidden_fg: Color32,
     pub weak_fg: Color32,
     pub error_fg: Color32,
     pub warn_fg: Color32,
+    /// Chips and hovered path pieces; also the button fill.
     pub header_bg: Color32,
     pub folder_icon: Color32,
     pub file_icon: Color32,
@@ -27,46 +44,126 @@ pub struct Palette {
 
 impl Palette {
     pub fn for_visuals(visuals: &Visuals) -> Self {
-        if visuals.dark_mode {
-            Self::DARK
-        } else {
-            Self::LIGHT
-        }
+        Self::of(visuals.dark_mode)
+    }
+
+    fn of(dark: bool) -> Self {
+        if dark { Self::DARK } else { Self::LIGHT }
     }
 
     const LIGHT: Self = Self {
-        cursor_bg: Color32::from_rgb(0x25, 0x63, 0xEB),
+        // White on #0064E1 ≈ 5.6:1.
+        cursor_bg: Color32::from_rgb(0x00, 0x64, 0xE1),
         cursor_fg: Color32::WHITE,
-        cursor_outline: Color32::from_rgb(0x25, 0x63, 0xEB),
-        selected_bg: Color32::from_rgb(0xDB, 0xE8, 0xFE),
-        selected_fg: Color32::from_rgb(0x1E, 0x3A, 0x8A),
-        active_border: Color32::from_rgb(0x25, 0x63, 0xEB),
-        text_fg: Color32::from_rgb(0x1F, 0x29, 0x37),
-        // #6B7280 on #F8F8F8 ≈ 4.6:1.
-        hidden_fg: Color32::from_rgb(0x6B, 0x72, 0x80),
-        weak_fg: Color32::from_rgb(0x6B, 0x72, 0x80),
+        cursor_inactive_bg: Color32::from_rgb(0xDC, 0xDC, 0xE1),
+        selected_bg: Color32::from_rgb(0xD5, 0xE5, 0xFB),
+        selected_fg: Color32::from_rgb(0x0B, 0x3D, 0x91),
+        active_border: Color32::from_rgb(0x00, 0x64, 0xE1),
+        pane_border: Color32::from_rgb(0xD6, 0xD6, 0xDB),
+        window_bg: Color32::from_rgb(0xEC, 0xEC, 0xEF),
+        list_bg: Color32::WHITE,
+        stripe_bg: Color32::from_rgb(0xF4, 0xF5, 0xF7),
+        text_fg: Color32::from_rgb(0x1D, 0x1D, 0x1F),
+        // #6E6E73 on #F4F5F7 ≈ 4.7:1.
+        hidden_fg: Color32::from_rgb(0x6E, 0x6E, 0x73),
+        weak_fg: Color32::from_rgb(0x6E, 0x6E, 0x73),
         error_fg: Color32::from_rgb(0xB9, 0x1C, 0x1C),
         warn_fg: Color32::from_rgb(0xB4, 0x53, 0x09),
-        header_bg: Color32::from_rgb(0xEE, 0xEF, 0xF2),
-        folder_icon: Color32::from_rgb(0xD9, 0x93, 0x1F),
-        file_icon: Color32::from_rgb(0x9C, 0xA3, 0xAF),
+        header_bg: Color32::from_rgb(0xE3, 0xE3, 0xE8),
+        folder_icon: Color32::from_rgb(0x4A, 0xA3, 0xEF),
+        file_icon: Color32::from_rgb(0x9A, 0x9A, 0xA0),
     };
 
     const DARK: Self = Self {
-        cursor_bg: Color32::from_rgb(0x3B, 0x82, 0xF6),
+        cursor_bg: Color32::from_rgb(0x0A, 0x6C, 0xE0),
         cursor_fg: Color32::WHITE,
-        cursor_outline: Color32::from_rgb(0x60, 0xA5, 0xFA),
-        selected_bg: Color32::from_rgb(0x1E, 0x3A, 0x5F),
-        selected_fg: Color32::from_rgb(0xBF, 0xDB, 0xFE),
-        active_border: Color32::from_rgb(0x3B, 0x82, 0xF6),
-        text_fg: Color32::from_rgb(0xE5, 0xE7, 0xEB),
-        // #9CA3AF on #1B1B1B ≈ 7:1.
-        hidden_fg: Color32::from_rgb(0x9C, 0xA3, 0xAF),
-        weak_fg: Color32::from_rgb(0x9C, 0xA3, 0xAF),
+        cursor_inactive_bg: Color32::from_rgb(0x3A, 0x3A, 0x3E),
+        selected_bg: Color32::from_rgb(0x1F, 0x3A, 0x5F),
+        selected_fg: Color32::from_rgb(0xCF, 0xE1, 0xFF),
+        active_border: Color32::from_rgb(0x2F, 0x84, 0xF0),
+        pane_border: Color32::from_rgb(0x3A, 0x3A, 0x3E),
+        window_bg: Color32::from_rgb(0x28, 0x28, 0x2B),
+        list_bg: Color32::from_rgb(0x1E, 0x1E, 0x20),
+        stripe_bg: Color32::from_rgb(0x24, 0x24, 0x27),
+        text_fg: Color32::from_rgb(0xE8, 0xE8, 0xED),
+        // #98989D on #242427 ≈ 6:1.
+        hidden_fg: Color32::from_rgb(0x98, 0x98, 0x9D),
+        weak_fg: Color32::from_rgb(0x98, 0x98, 0x9D),
         error_fg: Color32::from_rgb(0xF8, 0x71, 0x71),
         warn_fg: Color32::from_rgb(0xFB, 0xBF, 0x24),
-        header_bg: Color32::from_rgb(0x26, 0x28, 0x2D),
-        folder_icon: Color32::from_rgb(0xE8, 0xB3, 0x4B),
-        file_icon: Color32::from_rgb(0x6B, 0x72, 0x80),
+        header_bg: Color32::from_rgb(0x3A, 0x3A, 0x3E),
+        folder_icon: Color32::from_rgb(0x5A, 0xAF, 0xF5),
+        file_icon: Color32::from_rgb(0x7C, 0x7C, 0x82),
     };
+}
+
+/// Sets sizes, spacing and colors for both themes; `ctx.set_theme` picks
+/// one later.
+pub fn install_style(ctx: &egui::Context) {
+    for theme in [Theme::Light, Theme::Dark] {
+        ctx.style_mut_of(theme, |s| style(s, Palette::of(theme == Theme::Dark)));
+    }
+}
+
+fn style(s: &mut Style, pal: Palette) {
+    let prop = |size| FontId::new(size, FontFamily::Proportional);
+    s.text_styles = [
+        (TextStyle::Heading, prop(17.0)),
+        (TextStyle::Body, prop(13.0)),
+        (TextStyle::Button, prop(13.0)),
+        (TextStyle::Small, prop(11.0)),
+        (
+            TextStyle::Monospace,
+            FontId::new(12.5, FontFamily::Monospace),
+        ),
+    ]
+    .into();
+
+    let sp = &mut s.spacing;
+    sp.item_spacing = egui::vec2(6.0, 4.0);
+    sp.button_padding = egui::vec2(8.0, 3.0);
+    sp.interact_size.y = 22.0;
+    sp.menu_margin = Margin::same(6);
+    sp.window_margin = Margin::same(14);
+
+    let v = &mut s.visuals;
+    v.panel_fill = pal.window_bg;
+    v.window_fill = pal.list_bg;
+    v.extreme_bg_color = pal.list_bg;
+    v.faint_bg_color = pal.stripe_bg;
+    v.hyperlink_color = pal.active_border;
+    // Text selection and selected buttons (sidebar, drive tabs).
+    v.selection.bg_fill = pal.selected_bg;
+    v.selection.stroke = Stroke::new(1.0_f32, pal.selected_fg);
+    v.window_corner_radius = CornerRadius::same(10);
+    v.menu_corner_radius = CornerRadius::same(8);
+    v.window_stroke = Stroke::new(1.0_f32, pal.pane_border);
+    let shadow = |y, blur, alpha| Shadow {
+        offset: [0, y],
+        blur,
+        spread: 0,
+        color: Color32::from_black_alpha(alpha),
+    };
+    v.window_shadow = shadow(8, 24, 50);
+    v.popup_shadow = shadow(4, 12, 35);
+
+    let hover = pal.header_bg.lerp_to_gamma(pal.text_fg, 0.06);
+    let press = pal.header_bg.lerp_to_gamma(pal.text_fg, 0.12);
+    let w = &mut v.widgets;
+    for (state, fill) in [
+        (&mut w.noninteractive, pal.window_bg),
+        (&mut w.inactive, pal.header_bg),
+        (&mut w.hovered, hover),
+        (&mut w.active, press),
+        (&mut w.open, press),
+    ] {
+        state.corner_radius = CornerRadius::same(6);
+        state.bg_fill = fill;
+        state.weak_bg_fill = fill;
+        // Thin outline: text fields share it and would vanish on a white
+        // dialog without one.
+        state.bg_stroke = Stroke::new(1.0_f32, pal.pane_border);
+        state.fg_stroke = Stroke::new(1.0_f32, pal.text_fg);
+        state.expansion = 0.0;
+    }
 }
