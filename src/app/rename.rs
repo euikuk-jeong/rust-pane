@@ -79,10 +79,75 @@ impl RenameEdit {
 
     /// The new name to rename to, or `None` when nothing changed. A name
     /// that is not valid text shows lossy; unchanged text keeps the
-    /// original bytes instead of renaming to the lossy form.
+    /// original bytes instead of renaming to the lossy form. The field
+    /// shows NFC, so the unchanged start and end are taken from the
+    /// original: an NFD name (`café` with a combining accent, macOS
+    /// Hangul) keeps its form where the user did not type.
     pub fn new_name(&self) -> Option<OsString> {
-        (self.text != name::display(&self.original)).then(|| OsString::from(&self.text))
+        let shown = name::display(&self.original);
+        if self.text == shown {
+            return None;
+        }
+        let Some(original) = self.original.to_str() else {
+            return Some(OsString::from(&self.text));
+        };
+        Some(keep_original_form(original, &shown, &self.text).into())
     }
+}
+
+/// `edited` (a change of `shown`, the NFC form of `original`) with its
+/// unchanged start and end spelled as in `original`. Only the changed
+/// middle is the typed text. Splits fall where `original` normalizes
+/// apart, so a character and its combining marks stay together.
+fn keep_original_form(original: &str, shown: &str, edited: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let nfc = |s: &str| -> String { s.nfc().collect() };
+    let shown_chars: Vec<char> = shown.chars().collect();
+    let edited_chars: Vec<char> = edited.chars().collect();
+    let max = shown_chars.len().min(edited_chars.len());
+    let mut prefix = shown_chars
+        .iter()
+        .zip(&edited_chars)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut suffix = shown_chars
+        .iter()
+        .rev()
+        .zip(edited_chars.iter().rev())
+        .take(max - prefix)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let cuts: Vec<usize> = original
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain([original.len()])
+        .collect();
+    // Byte index in `original` whose two sides normalize to the first
+    // `n` shown chars and the rest.
+    let split = |n: usize| -> Option<usize> {
+        let head: String = shown_chars[..n].iter().collect();
+        let tail: String = shown_chars[n..].iter().collect();
+        cuts.iter()
+            .copied()
+            .find(|&i| nfc(&original[..i]) == head && nfc(&original[i..]) == tail)
+    };
+    let start = loop {
+        match split(prefix) {
+            Some(i) => break i,
+            None => prefix -= 1,
+        }
+    };
+    // `split(0)` and `split(len)` always exist, so both loops end.
+    let end = loop {
+        match split(shown_chars.len() - suffix) {
+            Some(i) => break i.max(start),
+            None => suffix -= 1,
+        }
+    };
+    let middle: String = edited_chars[prefix..edited_chars.len() - suffix]
+        .iter()
+        .collect();
+    format!("{}{middle}{}", &original[..start], &original[end..])
 }
 
 /// Char index of the extension dot, as [`Path::extension`] sees it (none
@@ -143,5 +208,60 @@ mod tests {
         assert_eq!(e.new_name(), Some("b.txt".into()));
         e.text.clear();
         assert!(e.problem().is_some());
+    }
+
+    const CAFE_NFD: &str = "cafe\u{301}.txt";
+    // 바나나 as conjoining jamo (macOS style).
+    const BANANA_NFD: &str = "\u{1107}\u{1161}\u{1102}\u{1161}\u{1102}\u{1161}.txt";
+    const NA_NFD: &str = "\u{1102}\u{1161}";
+
+    fn renamed(original: &str, typed: &str) -> Option<OsString> {
+        let mut e = edit(original, false);
+        e.text = typed.into();
+        e.new_name()
+    }
+
+    /// Windows E2E F1: renaming `café.txt` (combining accent) made the
+    /// whole name NFC.
+    #[test]
+    fn nfd_name_keeps_untouched_parts() {
+        let mut e = edit(CAFE_NFD, false);
+        assert_eq!(e.text, "café.txt");
+        assert_eq!(e.new_name(), None);
+        e.text = "café 2.txt".into();
+        assert_eq!(e.new_name(), Some("cafe\u{301} 2.txt".into()));
+        assert_eq!(renamed(CAFE_NFD, "café.md"), Some("cafe\u{301}.md".into()));
+        assert_eq!(
+            renamed(CAFE_NFD, "new café.txt"),
+            Some("new cafe\u{301}.txt".into())
+        );
+    }
+
+    #[test]
+    fn nfd_hangul_keeps_jamo_outside_the_edit() {
+        // The typed 나 stays as typed (NFC); the rest stays jamo.
+        let typed = format!("{}나.txt", &BANANA_NFD[..BANANA_NFD.len() - 4]);
+        assert_eq!(renamed(BANANA_NFD, "바나나나.txt"), Some(typed.into()));
+        // Deleting a syllable removes its jamo, not half of them.
+        let shorter = format!("{}.txt", &BANANA_NFD[..BANANA_NFD.len() - 4 - NA_NFD.len()]);
+        assert_eq!(renamed(BANANA_NFD, "바나.txt"), Some(shorter.into()));
+        assert_eq!(
+            renamed(BANANA_NFD, "바나나.md"),
+            Some(BANANA_NFD.replace(".txt", ".md").into())
+        );
+    }
+
+    /// Changing the accent itself replaces the whole character.
+    #[test]
+    fn edit_inside_a_composed_char() {
+        assert_eq!(renamed(CAFE_NFD, "cafe.txt"), Some("cafe.txt".into()));
+        assert_eq!(renamed(CAFE_NFD, "cafè.txt"), Some("cafè.txt".into()));
+    }
+
+    #[test]
+    fn whole_new_name_and_nfc_names() {
+        assert_eq!(renamed(CAFE_NFD, "x"), Some("x".into()));
+        assert_eq!(renamed("café.txt", "café.md"), Some("café.md".into()));
+        assert_eq!(renamed("a.txt", "aa.txt"), Some("aa.txt".into()));
     }
 }
