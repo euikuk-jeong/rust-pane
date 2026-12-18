@@ -11,7 +11,7 @@ pub mod volumes;
 use std::ffi::OsStr;
 use std::fs::{self, Metadata};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Opens `path` with the OS default app (Windows `ShellExecuteW`, macOS
 /// `open`, Linux `xdg-open`). May block briefly (macOS waits for `open`),
@@ -69,6 +69,15 @@ pub fn remove_dir(path: &Path) -> io::Result<()> {
     imp::remove_dir(path)
 }
 
+/// `path` with Windows 8.3 short names (`EKJEON~1`) spelled out, as the
+/// folder is really named, so it compares equal to the same folder
+/// reached by its long name (sidebar highlight, history). `%TEMP%` often
+/// holds short names. Unchanged when it has no `~`, when the OS cannot
+/// resolve it (missing folder) and on other systems.
+pub fn long_path(path: &Path) -> PathBuf {
+    imp::long_path(path)
+}
+
 /// Moves a file, folder or link (not what it points to) to the Recycle
 /// Bin / Trash. The only caller of the `trash` crate, so it can be
 /// replaced by own OS calls.
@@ -112,7 +121,12 @@ mod imp {
     use std::io;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+
+    /// No short names on Unix.
+    pub fn long_path(path: &Path) -> PathBuf {
+        path.to_path_buf()
+    }
 
     pub fn symlink(_original: &Path, target: &Path, link: &Path) -> io::Result<()> {
         std::os::unix::fs::symlink(target, link)
@@ -157,12 +171,44 @@ mod imp {
     use std::fs::Metadata;
     use std::io;
     use std::os::windows::fs::{FileTypeExt, MetadataExt};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     // winnt.h
     const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
     // winbase.h
     const DRIVE_FIXED: u32 = 3;
+
+    pub fn long_path(path: &Path) -> PathBuf {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        // Every 8.3 alias has a `~`; skip the call (it touches the disk)
+        // for all other paths.
+        if !path.as_os_str().encode_wide().any(|c| c == u16::from(b'~')) {
+            return path.to_path_buf();
+        }
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut buf = vec![0u16; wide.len() + 64];
+        loop {
+            // SAFETY: `wide` is NUL-terminated; `buf` holds `buf.len()`
+            // u16s. Returns the length written (no NUL), the size needed
+            // (with NUL) when `buf` is too small, or 0 on failure.
+            let n = unsafe {
+                windows_sys::Win32::Storage::FileSystem::GetLongPathNameW(
+                    wide.as_ptr(),
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                )
+            } as usize;
+            if n == 0 {
+                return path.to_path_buf();
+            }
+            if n < buf.len() {
+                buf.truncate(n);
+                return PathBuf::from(OsString::from_wide(&buf));
+            }
+            buf.resize(n, 0);
+        }
+    }
 
     /// Whether the volume of `path` has a Recycle Bin. Only fixed drives
     /// have one; network, removable, optical and RAM drives do not. When
@@ -312,6 +358,53 @@ mod tests {
             .success();
         assert!(ok);
         assert!(hidden_on_disk(&dir, "flagged"));
+    }
+
+    #[test]
+    fn long_path_keeps_plain_and_missing_paths() {
+        let dir = TempDir::new().unwrap();
+        let plain = dir.path().join("plain");
+        fs::create_dir(&plain).unwrap();
+        // The temp folder itself may sit under a short name (Windows CI:
+        // `C:\Users\RUNNER~1`), so only the folder must stay the same.
+        let resolved = long_path(&plain);
+        assert!(same_entry(&resolved, &plain), "{}", resolved.display());
+        #[cfg(unix)]
+        assert_eq!(resolved, plain);
+        assert_eq!(long_path(&resolved), resolved);
+        // A `~` that names nothing on disk stays as it is.
+        let missing = dir.path().join("NOSUCH~1").join("x");
+        assert_eq!(long_path(&missing), missing);
+    }
+
+    /// The short alias of a real folder comes back as its long name.
+    /// Skipped where the volume makes no 8.3 names.
+    #[cfg(windows)]
+    #[test]
+    fn long_path_spells_out_short_names() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let dir = TempDir::new().unwrap();
+        let long = dir.path().join("rust-pane long folder name");
+        fs::create_dir(&long).unwrap();
+        let long = fs::canonicalize(&long).unwrap();
+        let wide: Vec<u16> = long.as_os_str().encode_wide().chain([0]).collect();
+        let mut buf = vec![0u16; wide.len() + 16];
+        // SAFETY: `wide` is NUL-terminated; `buf` holds `buf.len()` u16s.
+        let n = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(
+                wide.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+            )
+        } as usize;
+        assert!(n > 0 && n < buf.len());
+        buf.truncate(n);
+        let short = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf));
+        if !short.as_os_str().to_string_lossy().contains('~') {
+            eprintln!("no 8.3 names on this volume: {}", short.display());
+            return;
+        }
+        assert_eq!(long_path(&short), long);
     }
 
     #[cfg(windows)]

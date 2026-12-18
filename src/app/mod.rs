@@ -478,6 +478,9 @@ impl RustPaneApp {
             self.cancel_size_job();
             self.notice = None;
         }
+        // One spelling per folder: `C:\Users\EKJEON~1` (often from
+        // `%TEMP%`) would not match the sidebar's home.
+        let path = platform::long_path(&path);
         let generation = self.loader.next_generation();
         let target = self.target(pane);
         self.panes[pane]
@@ -489,6 +492,7 @@ impl RustPaneApp {
 
     /// A user move to a new folder: recorded in history.
     fn go(&mut self, ctx: &egui::Context, pane: usize, path: PathBuf, focus: Option<OsString>) {
+        let path = platform::long_path(&path);
         let from = self.panes[pane].tab().path.clone();
         self.panes[pane].history.visit(&from, &path);
         self.load(ctx, pane, path, focus, false);
@@ -1977,6 +1981,7 @@ fn restore_pane(saved: Option<&PaneSettings>, start: &Path) -> Pane {
         .path
         .clone()
         .filter(|p| p.is_absolute())
+        .map(|p| platform::long_path(&p))
         .unwrap_or_else(|| start.to_path_buf());
     let history = History::from_saved(s.back.clone(), s.forward.clone(), s.recent.clone());
     Pane::restore(&path, s.sort, history)
