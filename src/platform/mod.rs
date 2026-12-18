@@ -365,7 +365,13 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let plain = dir.path().join("plain");
         fs::create_dir(&plain).unwrap();
-        assert_eq!(long_path(&plain), plain);
+        // The temp folder itself may sit under a short name (Windows CI:
+        // `C:\Users\RUNNER~1`), so only the folder must stay the same.
+        let resolved = long_path(&plain);
+        assert!(same_entry(&resolved, &plain), "{}", resolved.display());
+        #[cfg(unix)]
+        assert_eq!(resolved, plain);
+        assert_eq!(long_path(&resolved), resolved);
         // A `~` that names nothing on disk stays as it is.
         let missing = dir.path().join("NOSUCH~1").join("x");
         assert_eq!(long_path(&missing), missing);
