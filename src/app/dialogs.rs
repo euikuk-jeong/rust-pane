@@ -395,6 +395,9 @@ pub enum PanelAction {
 /// Failures listed per finished task at most; the rest are counted.
 const MAX_FAILURES_SHOWN: usize = 50;
 
+/// Taller job lists scroll.
+const JOB_PANEL_MAX_HEIGHT: f32 = 200.0;
+
 /// Bottom dock: one block per job.
 pub fn job_panel(ui: &mut egui::Ui, tasks: &Tasks, pal: &Palette) -> Vec<PanelAction> {
     let mut actions = Vec::new();
@@ -406,8 +409,15 @@ pub fn job_panel(ui: &mut egui::Ui, tasks: &Tasks, pal: &Palette) -> Vec<PanelAc
             }
         });
     });
-    egui::ScrollArea::vertical()
-        .max_height(200.0)
+    // A bottom panel lends its content only last frame's height, and the
+    // scroll area keeps to that: a list that grows (a failure line, a
+    // wrapped reason) stays cut off. So the scroll area asks for the
+    // height its content had last frame (up to the cap).
+    let height_id = ui.id().with("job-panel-content-height");
+    let last_height: f32 = ui.ctx().data(|d| d.get_temp(height_id)).unwrap_or(0.0);
+    let out = egui::ScrollArea::vertical()
+        .max_height(JOB_PANEL_MAX_HEIGHT)
+        .min_scrolled_height(last_height.min(JOB_PANEL_MAX_HEIGHT))
         .auto_shrink([false, true])
         .show(ui, |ui| {
             for task in &tasks.list {
@@ -471,5 +481,11 @@ pub fn job_panel(ui: &mut egui::Ui, tasks: &Tasks, pal: &Palette) -> Vec<PanelAc
                 }
             }
         });
+    let height = out.content_size.y;
+    if (height - last_height).abs() > 0.5 {
+        ui.ctx().data_mut(|d| d.insert_temp(height_id, height));
+        // The new height shows only on the next frame.
+        ui.ctx().request_repaint();
+    }
     actions
 }

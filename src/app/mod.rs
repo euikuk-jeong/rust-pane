@@ -910,8 +910,15 @@ impl RustPaneApp {
         match dialogs::trash_failed_ui(ctx, t, pal) {
             Outcome::Open => {}
             Outcome::Cancel => {
+                let Some(t) = self.trash_failed.take() else {
+                    return;
+                };
                 self.trash_failed = self.trash_failed_next.pop_front();
                 release_focus(ctx);
+                // Kept on purpose: no longer a failure to show.
+                for id in &t.jobs {
+                    self.tasks.resolve(*id, &t.paths);
+                }
             }
             Outcome::Run => {
                 let Some(t) = self.trash_failed.take() else {
@@ -919,9 +926,10 @@ impl RustPaneApp {
                 };
                 self.trash_failed = self.trash_failed_next.pop_front();
                 release_focus(ctx);
-                // Their failure lists are answered by this job.
-                for id in t.jobs {
-                    self.tasks.dismiss(id);
+                // Answered by the permanent delete job, which reports
+                // its own failures.
+                for id in &t.jobs {
+                    self.tasks.resolve(*id, &t.paths);
                 }
                 self.submit_delete(Mode::Permanent, t.paths, t.stamp);
             }
@@ -2174,6 +2182,61 @@ mod tests {
             delete_dialog_enter(Mode::Permanent),
             dialogs::Outcome::Cancel
         );
+    }
+
+    /// A reason that wraps in a narrow window makes the job panel taller
+    /// (it used to keep last frame's height and cut the line off).
+    #[test]
+    fn job_panel_grows_with_wrapped_failure() {
+        use crate::filesystem::ops::OpError;
+        use crate::filesystem::ops::transfer::{Failure, Progress, Report};
+        let ctx = egui::Context::default();
+        theme::install_style(&ctx);
+        let pal = theme::Palette::for_visuals(&ctx.style().visuals);
+        let mut tasks = Tasks::default();
+        tasks.add(tasks::Task {
+            id: 1,
+            kind: tasks::TaskKind::Trash,
+            count: 1,
+            dest: None,
+            stamp: None,
+            started: true,
+            progress: Progress::default(),
+            ask: None,
+            cancelling: false,
+            report: Some(Report {
+                failed: vec![Failure {
+                    path: "X:/temp/rp-e6-n1.txt".into(),
+                    error: OpError::Io {
+                        kind: std::io::ErrorKind::Unsupported,
+                        message: "이 드라이브에는 휴지통이 없습니다 (네트워크·이동식 드라이브)"
+                            .into(),
+                    },
+                }],
+                ..Default::default()
+            }),
+        });
+        let height_at = |width: f32| {
+            let mut height = 0.0;
+            for _ in 0..4 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 700.0),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    let r = egui::TopBottomPanel::bottom("jobs")
+                        .show(ctx, |ui| dialogs::job_panel(ui, &tasks, &pal));
+                    height = r.response.rect.height();
+                });
+            }
+            height
+        };
+        let wide = height_at(1000.0);
+        let narrow = height_at(300.0);
+        assert!(narrow > wide + 5.0, "wide {wide}, narrow {narrow}");
     }
 
     #[test]

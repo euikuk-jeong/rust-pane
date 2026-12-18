@@ -186,6 +186,23 @@ impl Tasks {
         self.list.retain(|t| t.id != id || t.report.is_none());
     }
 
+    /// The user answered the trash failure question for `paths` (delete
+    /// for good or keep): those failures leave job `id`, and the job
+    /// leaves the panel when no failure is left. Others (a missing item)
+    /// stay listed.
+    pub fn resolve(&mut self, id: JobId, paths: &[PathBuf]) {
+        let Some(i) = self.list.iter().position(|t| t.id == id) else {
+            return;
+        };
+        let Some(report) = self.list[i].report.as_mut() else {
+            return;
+        };
+        report.failed.retain(|f| !paths.contains(&f.path));
+        if report.failed.is_empty() {
+            self.list.remove(i);
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.list.is_empty()
     }
@@ -223,11 +240,19 @@ pub fn result_text(task: &Task) -> (String, bool) {
         // "작업을" avoids the 를/을 choice after 복사/이동.
         return (format!("{verb} 작업을 취소했습니다"), false);
     }
-    let mut text = format!("{verb} 완료: {}개 항목", r.done.len());
+    // Nothing done and something failed: not a "완료".
+    let all_failed = r.done.is_empty() && !r.failed.is_empty();
+    let mut text = if all_failed {
+        format!("{verb} 실패: {}개 항목", r.failed.len())
+    } else {
+        format!("{verb} 완료: {}개 항목", r.done.len())
+    };
     if !r.skipped.is_empty() {
         text.push_str(&format!(", 건너뜀 {}개", r.skipped.len()));
     }
-    if !r.failed.is_empty() {
+    if all_failed {
+        text.push_str(" (작업 패널)");
+    } else if !r.failed.is_empty() {
         text.push_str(&format!(", 실패 {}개 (작업 패널)", r.failed.len()));
     }
     (text, !r.failed.is_empty())
@@ -401,6 +426,56 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(result_text(&x).0, "영구 삭제 작업을 취소했습니다");
+    }
+
+    #[test]
+    fn all_failed_is_not_done() {
+        let mut x = task(1);
+        x.kind = TaskKind::Trash;
+        x.report = Some(Report {
+            failed: vec![Failure {
+                path: "/s/net".into(),
+                error: OpError::NoName,
+            }],
+            ..Default::default()
+        });
+        assert_eq!(
+            result_text(&x),
+            ("휴지통 이동 실패: 1개 항목 (작업 패널)".into(), true)
+        );
+        let r = x.report.as_mut().unwrap();
+        r.done.push("/s/a".into());
+        assert_eq!(
+            result_text(&x).0,
+            "휴지통 이동 완료: 1개 항목, 실패 1개 (작업 패널)"
+        );
+    }
+
+    /// Answered trash failures leave the panel; others stay.
+    #[test]
+    fn resolve_removes_answered_failures() {
+        let fail = |p: &str| Failure {
+            path: p.into(),
+            error: OpError::NoName,
+        };
+        let mut t = Tasks::default();
+        t.add(task(1));
+        t.apply(Event::Finished(
+            1,
+            Report {
+                failed: vec![fail("/s/net"), fail("/s/gone")],
+                ..Default::default()
+            },
+        ));
+        t.resolve(1, &["/s/net".into()]);
+        assert_eq!(t.summary(), Some(("실패 1건".into(), true)));
+        t.resolve(1, &["/s/gone".into()]);
+        assert!(t.is_empty());
+        // Unknown or running jobs are left alone.
+        t.add(task(2));
+        t.resolve(2, &["/s/net".into()]);
+        t.resolve(9, &["/s/net".into()]);
+        assert_eq!(t.list.len(), 1);
     }
 
     /// Only trash jobs offer their failures, and not missing items.
