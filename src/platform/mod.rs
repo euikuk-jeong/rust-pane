@@ -77,7 +77,18 @@ pub fn remove_dir(path: &Path) -> io::Result<()> {
 /// Finder), which asks to control Finder (refused → every trash fails),
 /// is slow and plays the Finder sound. Cost: Finder's "Put Back" may be
 /// missing for these items (dragging out of the Trash still works).
+///
+/// Windows: the crate runs without UI, so on a drive with no Recycle Bin
+/// (network, removable) the shell deletes for good and reports success.
+/// Such a drive is refused here first (`Unsupported`), so the app asks.
 pub fn trash(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    if !imp::has_recycle_bin(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "이 드라이브에는 휴지통이 없습니다 (네트워크·이동식 드라이브)",
+        ));
+    }
     #[allow(unused_mut)]
     let mut ctx = trash::TrashContext::default();
     #[cfg(target_os = "macos")]
@@ -150,6 +161,39 @@ mod imp {
 
     // winnt.h
     const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    // winbase.h
+    const DRIVE_FIXED: u32 = 3;
+
+    /// Whether the volume of `path` has a Recycle Bin. Only fixed drives
+    /// have one; network, removable, optical and RAM drives do not. When
+    /// the volume cannot be found, `false`: asking is safer than a silent
+    /// permanent delete.
+    pub fn has_recycle_bin(path: &Path) -> bool {
+        volume_root(path).is_some_and(|root| {
+            // SAFETY: `root` is a NUL-terminated UTF-16 string.
+            let kind =
+                unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) };
+            kind == DRIVE_FIXED
+        })
+    }
+
+    /// The mount point of the volume holding `path` (`C:\`, `\\server\share\`,
+    /// or a folder a volume is mounted on), NUL-terminated UTF-16.
+    fn volume_root(path: &Path) -> Option<Vec<u16>> {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // The mount point is never longer than the path plus a `\`.
+        let mut buf = vec![0u16; wide.len() + 1];
+        // SAFETY: `wide` is NUL-terminated; `buf` holds `buf.len()` u16s.
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW(
+                wide.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+            )
+        };
+        (ok != 0).then_some(buf)
+    }
 
     /// No stable file id in std on Windows; the final path from the OS
     /// carries the stored letter case, so one file gives one path.
@@ -268,6 +312,35 @@ mod tests {
             .success();
         assert!(ok);
         assert!(hidden_on_disk(&dir, "flagged"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fixed_drive_has_recycle_bin() {
+        let dir = TempDir::new().unwrap();
+        assert!(imp::has_recycle_bin(dir.path()));
+    }
+
+    /// A network path never counts as having a Recycle Bin: either the
+    /// share answers as a remote drive, or it cannot be found (refused
+    /// too).
+    #[cfg(windows)]
+    #[test]
+    fn network_path_has_no_recycle_bin() {
+        assert!(!imp::has_recycle_bin(Path::new(
+            r"\\localhost\C$\Windows\win.ini"
+        )));
+        assert!(!imp::has_recycle_bin(Path::new(
+            r"\\rust-pane-no-such-host\share\file.txt"
+        )));
+    }
+
+    /// Refused before the shell runs, so a network file stays on disk.
+    #[cfg(windows)]
+    #[test]
+    fn trash_refuses_network_path() {
+        let err = trash(Path::new(r"\\rust-pane-no-such-host\share\file.txt")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     }
 
     #[cfg(windows)]
