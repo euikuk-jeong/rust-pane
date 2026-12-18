@@ -1636,8 +1636,11 @@ impl RustPaneApp {
     }
 
     /// Leaves path editing and gives the keyboard back to the list.
+    /// Clears the status message too, as other navigation does: a "path
+    /// not found" from an earlier `Enter` must not outlive the field.
     fn close_path_edit(&mut self, ctx: &egui::Context, p: usize) {
         self.path_edit[p] = None;
+        self.notice = None;
         let field = egui::Id::new(("pane", p)).with("edit");
         ctx.memory_mut(|m| m.surrender_focus(field));
     }
