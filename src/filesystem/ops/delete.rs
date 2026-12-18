@@ -374,6 +374,17 @@ mod tests {
         assert!(!folder.exists());
     }
 
+    /// A drive without a Recycle Bin (`platform::trash` refuses it) must
+    /// lead to the permanent delete question.
+    #[test]
+    fn trash_unsupported_drive_is_offered() {
+        let failure = Failure {
+            path: PathBuf::from(r"X:\net\file.txt"),
+            error: io::Error::new(io::ErrorKind::Unsupported, "no recycle bin").into(),
+        };
+        assert!(may_delete_for_good(&failure));
+    }
+
     #[test]
     fn trash_missing_path_fails_without_offer() {
         let dir = TempDir::new().unwrap();
