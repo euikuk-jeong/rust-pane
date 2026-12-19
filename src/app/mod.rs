@@ -2462,16 +2462,27 @@ mod tests {
         }
     }
 
+    /// An absolute path on this OS (`/a` has no drive on Windows, so the
+    /// restore treats it as a hand edit).
+    fn abs(p: &str) -> PathBuf {
+        if IS_WINDOWS {
+            PathBuf::from(format!("C:{p}"))
+        } else {
+            PathBuf::from(p)
+        }
+    }
+
     /// Tabs, their order, locks and the active one survive save and load.
     #[test]
     fn tabs_round_trip_through_settings() {
-        let start = Path::new("/start");
-        let mut pane = Pane::new(Path::new("/a"));
-        pane.open_tab("/b".into(), Default::default());
-        pane.open_tab("/c".into(), Default::default());
+        let start = abs("/start");
+        let start = start.as_path();
+        let mut pane = Pane::new(&abs("/a"));
+        pane.open_tab(abs("/b"), Default::default());
+        pane.open_tab(abs("/c"), Default::default());
         pane.set_lock(1, LockKind::Fixed);
         pane.set_lock(2, LockKind::Free);
-        pane.tabs[2].path = "/c/deeper".into();
+        pane.tabs[2].path = abs("/c/deeper");
         pane.active = 1;
         let saved = PaneSettings {
             path: Some(pane.tab().path.clone()),
@@ -2497,14 +2508,15 @@ mod tests {
     /// index past the end: all give a usable pane.
     #[test]
     fn restore_old_or_odd_tab_settings() {
-        let start = Path::new("/start");
+        let start = abs("/start");
+        let start = start.as_path();
         let old = PaneSettings {
-            path: Some("/old".into()),
+            path: Some(abs("/old")),
             ..PaneSettings::default()
         };
         let p = restore_pane(Some(&old), start);
         assert_eq!(p.tabs.len(), 1);
-        assert_eq!(p.tab().path, Path::new("/old"));
+        assert_eq!(p.tab().path, abs("/old"));
 
         let odd = PaneSettings {
             active_tab: 9,
@@ -2515,7 +2527,7 @@ mod tests {
                     ..TabSettings::default()
                 },
                 TabSettings {
-                    path: Some("/x".into()),
+                    path: Some(abs("/x")),
                     ..TabSettings::default()
                 },
             ],
