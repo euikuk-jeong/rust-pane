@@ -41,7 +41,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -175,6 +175,8 @@ pub struct RustPaneApp {
     hwnd: Option<isize>,
     /// When to re-read both panes after a Windows shell menu command.
     shell_refresh_at: Option<Instant>,
+    /// The Windows shell menu that is up (its outcome comes later).
+    shell_pending: Option<ShellPending>,
     /// Properties window.
     properties: Option<Properties>,
     /// `F3` windows, each its own OS window.
@@ -330,6 +332,7 @@ impl RustPaneApp {
             context_menu: None,
             hwnd: None,
             shell_refresh_at: None,
+            shell_pending: None,
             properties: None,
             previews: Vec::new(),
             external_ask: None,
@@ -2097,8 +2100,8 @@ impl RustPaneApp {
     }
 
     /// Windows: Explorer's menu for `names` of pane `p` at `pos` (in
-    /// points, window coordinates). Blocks while it is up. A command that
-    /// ran may have changed both panes' folders: both are re-read.
+    /// points, window coordinates). Runs on the shell menu thread; the app
+    /// keeps drawing, and [`Self::shell_menu_done`] takes the outcome.
     fn show_shell_menu(
         &mut self,
         ctx: &egui::Context,
@@ -2113,7 +2116,39 @@ impl RustPaneApp {
         let paths = self.panes[p].tab().paths_of(&names);
         let ppp = ctx.pixels_per_point();
         let at = ((pos.x * ppp).round() as i32, (pos.y * ppp).round() as i32);
-        match platform::shell::shell_menu(hwnd, &paths, at, extended) {
+        let (tx, rx) = channel();
+        let repaint = ctx.clone();
+        platform::shell::shell_menu(
+            hwnd,
+            paths,
+            at,
+            extended,
+            Box::new(move |out| {
+                let _ = tx.send(out);
+                repaint.request_repaint();
+            }),
+        );
+        self.shell_pending = Some(ShellPending { pane: p, names, rx });
+    }
+
+    /// The outcome of the shell menu, once it is there. A command that ran
+    /// may have changed both panes' folders: both are re-read.
+    fn shell_menu_done(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.shell_pending.as_ref() else {
+            return;
+        };
+        let out = match pending.rx.try_recv() {
+            Ok(out) => out,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                self.shell_pending = None;
+                return;
+            }
+        };
+        let Some(ShellPending { pane: p, names, .. }) = self.shell_pending.take() else {
+            return;
+        };
+        match out {
             Ok(Picked::Nothing) => {}
             Ok(Picked::Ran) => {
                 for q in 0..2 {
@@ -3332,6 +3367,14 @@ fn start_dir() -> PathBuf {
         .unwrap_or_else(|| Path::new(std::path::MAIN_SEPARATOR_STR).to_path_buf())
 }
 
+/// A Windows shell menu that is up: what it was for, and where its
+/// outcome arrives.
+struct ShellPending {
+    pane: usize,
+    names: Vec<OsString>,
+    rx: Receiver<std::io::Result<Picked>>,
+}
+
 /// The main window's `HWND` (Windows only: the shell menu needs an owner).
 fn window_handle(frame: &eframe::Frame) -> Option<isize> {
     #[cfg(windows)]
@@ -3398,6 +3441,7 @@ impl eframe::App for RustPaneApp {
         if let Some(wait) = self.quick_search.tick(Instant::now()) {
             ctx.request_repaint_after(wait);
         }
+        self.shell_menu_done(ctx);
         if let Some(at) = self.shell_refresh_at {
             let now = Instant::now();
             if now >= at {

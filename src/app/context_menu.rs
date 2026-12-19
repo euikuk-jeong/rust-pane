@@ -587,9 +587,18 @@ impl Row<'_> {
         let pal = self.pal;
         let (rect, resp) =
             ui.allocate_exact_size(Vec2::new(Self::WIDTH, self.height), Sense::CLICK);
-        if lit {
+        if lit && enabled {
             ui.painter()
                 .rect_filled(rect, egui::CornerRadius::same(4), pal.cursor_bg);
+        } else if lit {
+            // A dimmed line gets only an outline: it must not look like it
+            // can be pressed (E2E W14 memo).
+            ui.painter().rect_stroke(
+                rect.shrink(0.5),
+                egui::CornerRadius::same(4),
+                egui::Stroke::new(1.0_f32, pal.weak_fg),
+                egui::StrokeKind::Inside,
+            );
         }
         let fg = match (lit, enabled) {
             (_, false) => pal.weak_fg,
