@@ -80,6 +80,35 @@ pub fn sections(is_mac: bool) -> Vec<Section> {
             ],
         },
         Section {
+            title: "탭",
+            rows: vec![
+                (k("{C}+T / + 버튼"), "새 탭 (지금 폴더)"),
+                (
+                    if is_mac {
+                        k("{C}+Enter / 휠 클릭")
+                    } else {
+                        k("{C}+↑ / 휠 클릭")
+                    },
+                    "커서 폴더를 새 탭으로",
+                ),
+                (k("{C}+W / 휠 클릭"), "탭 닫기 (잠긴 탭은 확인)"),
+                (
+                    // The physical Control key on both OS.
+                    if is_mac {
+                        "Control+Tab / Control+Shift+Tab".to_string()
+                    } else {
+                        "Ctrl+Tab / Ctrl+Shift+Tab".to_string()
+                    },
+                    "다음 / 이전 탭",
+                ),
+                (
+                    k("탭 우클릭"),
+                    "잠금 · 닫기 · 다른 탭 닫기 · 상대 pane으로 복사",
+                ),
+                (k("탭 끌기"), "탭 순서 바꾸기"),
+            ],
+        },
+        Section {
             title: "보기",
             rows: vec![
                 (k("문자 입력"), "빠른 검색(초성 가능), ↑/↓ 다음 일치"),

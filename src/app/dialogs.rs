@@ -388,6 +388,45 @@ pub fn delete_ui(ctx: &egui::Context, d: &mut DeleteConfirm, pal: &Palette) -> O
     outcome
 }
 
+/// "Close the locked tab?" for a fixed-locked tab.
+#[derive(Debug, Clone)]
+pub struct CloseTabAsk {
+    pub pane: usize,
+    /// Tab id (it may move while the question is open).
+    pub tab: u64,
+    pub title: String,
+    pub just_opened: bool,
+}
+
+/// The close button has the focus: Enter closes (the user asked to).
+pub fn close_tab_ui(ctx: &egui::Context, a: &mut CloseTabAsk) -> Outcome {
+    let mut outcome = Outcome::Open;
+    let first = std::mem::take(&mut a.just_opened);
+    let modal = egui::Modal::new(Id::new("close-tab-dialog")).show(ctx, |ui| {
+        ui.set_width(320.0);
+        ui.heading("잠긴 탭을 닫을까요?");
+        ui.label(&a.title);
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let run = ui.button("닫기");
+            let cancel = ui.button("취소");
+            if first {
+                run.request_focus();
+            }
+            if run.clicked() {
+                outcome = Outcome::Run;
+            }
+            if cancel.clicked() {
+                outcome = Outcome::Cancel;
+            }
+        });
+    });
+    if outcome == Outcome::Open && modal.should_close() {
+        outcome = Outcome::Cancel;
+    }
+    outcome
+}
+
 /// Items a trash job could not put in the trash (network drive, some
 /// USB disks, too long paths): delete them for good?
 #[derive(Debug, Clone)]

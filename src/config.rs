@@ -138,6 +138,8 @@ impl Default for WindowGeometry {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PaneSettings {
+    /// The active tab's folder and sort. Also what files from before tabs
+    /// hold, and what such an older app reads back.
     pub path: Option<PathBuf>,
     pub sort: SortOrder,
     /// Back stack, oldest first.
@@ -146,6 +148,32 @@ pub struct PaneSettings {
     pub forward: Vec<PathBuf>,
     /// Recent folders, newest first.
     pub recent: Vec<PathBuf>,
+    /// Index into `tabs` of the active tab.
+    pub active_tab: usize,
+    /// Left to right. Empty: one tab from `path` and `sort`.
+    pub tabs: Vec<TabSettings>,
+}
+
+/// One tab's last state.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TabSettings {
+    pub path: Option<PathBuf>,
+    pub sort: SortOrder,
+    pub lock: TabLock,
+    /// Folder of a free lock (the tab's name, where double click goes).
+    pub lock_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TabLock {
+    #[default]
+    None,
+    /// Moves open new tabs.
+    Fixed,
+    /// Moves freely, named after `lock_path`, cannot be closed.
+    Free,
 }
 
 impl Settings {
@@ -184,6 +212,28 @@ impl Settings {
             for list in [&mut pane.back, &mut pane.forward, &mut pane.recent] {
                 list.retain(|p| is_storable(p));
             }
+            // A tab whose folder cannot be written is left out; the active
+            // index follows the tabs that stay.
+            let active = pane.active_tab;
+            let mut kept = 0;
+            let mut new_active = 0;
+            let mut tabs = Vec::new();
+            for (i, mut tab) in std::mem::take(&mut pane.tabs).into_iter().enumerate() {
+                if !tab.path.as_deref().is_some_and(is_storable) {
+                    continue;
+                }
+                if i <= active {
+                    new_active = kept;
+                }
+                if !tab.lock_path.as_deref().is_none_or(is_storable) {
+                    tab.lock = TabLock::None;
+                    tab.lock_path = None;
+                }
+                tabs.push(tab);
+                kept += 1;
+            }
+            pane.active_tab = new_active;
+            pane.tabs = tabs;
         }
         s
     }
@@ -407,6 +457,24 @@ mod tests {
                     back: vec![PathBuf::from("/a"), PathBuf::from("/b")],
                     forward: vec![PathBuf::from("/c")],
                     recent: vec![PathBuf::from("/home/u/漢字"), PathBuf::from("/b")],
+                    active_tab: 1,
+                    tabs: vec![
+                        TabSettings {
+                            path: Some(PathBuf::from("/work")),
+                            sort: SortOrder::default(),
+                            lock: TabLock::Free,
+                            lock_path: Some(PathBuf::from("/work")),
+                        },
+                        TabSettings {
+                            path: Some(PathBuf::from("/home/u/漢字")),
+                            sort: SortOrder {
+                                key: SortKey::Size,
+                                descending: true,
+                            },
+                            lock: TabLock::Fixed,
+                            lock_path: None,
+                        },
+                    ],
                 },
                 PaneSettings::default(),
             ],
@@ -484,6 +552,50 @@ mod tests {
         assert_eq!(back.favorites, full_sample().favorites);
         assert_eq!(back.panes[0].path, None);
         assert_eq!(back.panes[0].recent, full_sample().panes[0].recent);
+    }
+
+    /// A tab whose folder is not UTF-8 is left out; the active index
+    /// still points at the same tab. A free lock whose folder cannot be
+    /// written becomes no lock.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_tabs_are_left_out_and_active_follows() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let bad = PathBuf::from(OsStr::from_bytes(b"/tmp/\xFF"));
+        let tab = |path: &PathBuf| TabSettings {
+            path: Some(path.clone()),
+            ..TabSettings::default()
+        };
+        let mut s = Settings::default();
+        let mut free = tab(&PathBuf::from("/c"));
+        free.lock = TabLock::Free;
+        free.lock_path = Some(bad.clone());
+        s.panes = vec![PaneSettings {
+            tabs: vec![tab(&bad), tab(&PathBuf::from("/b")), free],
+            active_tab: 2,
+            ..PaneSettings::default()
+        }];
+
+        let back = parse(&to_toml(&s)).unwrap().settings;
+
+        let pane = &back.panes[0];
+        assert_eq!(pane.tabs.len(), 2);
+        assert_eq!(pane.tabs[0].path, Some(PathBuf::from("/b")));
+        assert_eq!(pane.active_tab, 1);
+        assert_eq!(pane.tabs[1].lock, TabLock::None);
+        assert_eq!(pane.tabs[1].lock_path, None);
+    }
+
+    /// A file from before tabs: no `tabs`, the pane's `path` and `sort`.
+    #[test]
+    fn pane_without_tabs_parses() {
+        let text = "[[panes]]\npath = \"/home/u\"\nback = []\n";
+        let parsed = parse(text).unwrap();
+        let pane = &parsed.settings.panes[0];
+        assert_eq!(pane.path, Some(PathBuf::from("/home/u")));
+        assert!(pane.tabs.is_empty());
+        assert_eq!(pane.active_tab, 0);
     }
 
     #[test]

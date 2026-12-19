@@ -1,0 +1,342 @@
+//! The tab bar at the top of a pane (M3). Draws and reports what the user
+//! did as [`TabEvent`]s; the app changes the tabs.
+//!
+//! Tabs shrink to fit, down to [`MIN_TAB_WIDTH`]; past that the bar
+//! scrolls sideways and keeps the active tab in view.
+
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Id, Pos2, Rect, Sense, Shape, Stroke, TextStyle,
+    Ui, Vec2,
+};
+
+use super::elide;
+use super::tabs::LockKind;
+use super::theme::Palette;
+
+const MIN_TAB_WIDTH: f32 = 80.0;
+const MAX_TAB_WIDTH: f32 = 200.0;
+const PLUS_WIDTH: f32 = 24.0;
+const GAP: f32 = 2.0;
+
+/// What the bar shows of one tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabInfo {
+    pub title: String,
+    /// Full path of the folder shown.
+    pub tooltip: String,
+    pub lock: LockKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabEvent {
+    Activate(usize),
+    /// `×`, middle click or the menu; the app applies the lock rules.
+    Close(usize),
+    /// `+` or a double click on the empty part of the bar.
+    New,
+    Move {
+        from: usize,
+        to: usize,
+    },
+    SetLock(usize, LockKind),
+    CloseOthers(usize),
+    CopyToOther(usize),
+    /// Double click on a free-locked tab: back to its locked folder.
+    GoHome(usize),
+}
+
+/// Drag payload: tab `index` of the bar `bar`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TabDrag {
+    bar: Id,
+    index: usize,
+}
+
+/// Tab width for `count` tabs in `width` (the `+` button not included).
+pub fn tab_width(width: f32, count: usize) -> f32 {
+    let count = count.max(1) as f32;
+    ((width - GAP * (count - 1.0)) / count).clamp(MIN_TAB_WIDTH, MAX_TAB_WIDTH)
+}
+
+pub fn tab_bar(
+    ui: &mut Ui,
+    id: Id,
+    tabs: &[TabInfo],
+    active: usize,
+    pal: &Palette,
+) -> Vec<TabEvent> {
+    let mut events = Vec::new();
+    let height = ui.text_style_height(&TextStyle::Body) + 8.0;
+    let font = TextStyle::Body.resolve(ui.style());
+    let width = tab_width(ui.available_width() - PLUS_WIDTH - GAP, tabs.len());
+    // Scroll the active tab into view when it changes (new tab, Ctrl+Tab).
+    let shown_id = id.with("tab-bar-active");
+    let last_active: Option<usize> = ui.data(|d| d.get_temp(shown_id));
+    let scroll_to_active = last_active != Some(active);
+    ui.data_mut(|d| d.insert_temp(shown_id, active));
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = GAP;
+        let bar_width = ui.available_width() - PLUS_WIDTH - GAP;
+        egui::ScrollArea::horizontal()
+            .id_salt(id.with("tab-bar"))
+            .max_width(bar_width.max(0.0))
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = GAP;
+                ui.horizontal(|ui| {
+                    for (i, info) in tabs.iter().enumerate() {
+                        let resp = one_tab(
+                            ui,
+                            id,
+                            i,
+                            info,
+                            i == active,
+                            width,
+                            height,
+                            &font,
+                            pal,
+                            &mut events,
+                        );
+                        if scroll_to_active && i == active {
+                            resp.scroll_to_me(None);
+                        }
+                    }
+                    // The rest of the strip: double click = new tab.
+                    // From the bar width: a horizontal scroll area may
+                    // offer its content unbounded width.
+                    let used = tabs.len() as f32 * (width + GAP);
+                    let rest = (bar_width - used).max(0.0);
+                    let (_, empty) = ui.allocate_exact_size(Vec2::new(rest, height), Sense::CLICK);
+                    if empty.double_clicked() {
+                        events.push(TabEvent::New);
+                    }
+                });
+            });
+        let (rect, plus) = ui.allocate_exact_size(Vec2::new(PLUS_WIDTH, height), Sense::CLICK);
+        if plus.hovered() {
+            ui.painter()
+                .rect_filled(rect.shrink(2.0), CornerRadius::same(4), pal.header_bg);
+        }
+        paint_plus(ui, rect.center(), height * 0.32, pal.text_fg);
+        if plus.on_hover_text("새 탭 (Cmd/Ctrl+T)").clicked() {
+            events.push(TabEvent::New);
+        }
+    });
+    events
+}
+
+#[allow(clippy::too_many_arguments)]
+fn one_tab(
+    ui: &mut Ui,
+    bar: Id,
+    i: usize,
+    info: &TabInfo,
+    is_active: bool,
+    width: f32,
+    height: f32,
+    font: &FontId,
+    pal: &Palette,
+    events: &mut Vec<TabEvent>,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::CLICK | Sense::DRAG);
+    let hovered = resp.hovered();
+    let fill = if is_active {
+        pal.header_bg
+    } else if hovered {
+        pal.stripe_bg
+    } else {
+        Color32::TRANSPARENT
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(5), fill);
+    if is_active {
+        let y = rect.bottom() - 1.0;
+        painter.hline(
+            rect.x_range().shrink(4.0),
+            y,
+            Stroke::new(2.0_f32, pal.active_border),
+        );
+    }
+    let fg = if is_active { pal.text_fg } else { pal.weak_fg };
+
+    let mut left = rect.left() + 8.0;
+    if info.lock != LockKind::None {
+        let size = height * 0.42;
+        paint_lock(
+            ui,
+            Pos2::new(left + size / 2.0, rect.center().y),
+            size,
+            info.lock == LockKind::Free,
+            fg,
+        );
+        left += size + 5.0;
+    }
+    // `×` on the active and the hovered tab, never on a locked one.
+    let close_size = height * 0.6;
+    let show_close = (is_active || hovered) && info.lock == LockKind::None;
+    let mut right = rect.right() - 6.0;
+    let mut close_clicked = false;
+    if show_close {
+        let close_rect = Rect::from_center_size(
+            Pos2::new(right - close_size / 2.0, rect.center().y),
+            Vec2::splat(close_size),
+        );
+        let close = ui.interact(close_rect, bar.with(("tab-close", i)), Sense::CLICK);
+        if close.hovered() {
+            ui.painter()
+                .rect_filled(close_rect, CornerRadius::same(4), pal.stripe_bg);
+        }
+        paint_cross(ui, close_rect.center(), close_size * 0.28, fg);
+        close_clicked = close.on_hover_text("탭 닫기 (Cmd/Ctrl+W)").clicked();
+        right -= close_size + 2.0;
+    }
+    let text_w = (right - left).max(0.0);
+    let fits = |s: &str| {
+        ui.fonts(|f| {
+            f.layout_no_wrap(s.to_owned(), font.clone(), Color32::PLACEHOLDER)
+                .size()
+                .x
+        }) <= text_w
+    };
+    let shown = elide::middle(&info.title, fits).unwrap_or_else(|| info.title.clone());
+    ui.painter()
+        .with_clip_rect(rect.intersect(ui.clip_rect()))
+        .text(
+            Pos2::new(left, rect.center().y),
+            Align2::LEFT_CENTER,
+            shown,
+            font.clone(),
+            fg,
+        );
+
+    if close_clicked || resp.middle_clicked() {
+        events.push(TabEvent::Close(i));
+    } else if resp.double_clicked() && info.lock == LockKind::Free {
+        events.push(TabEvent::GoHome(i));
+    } else if resp.clicked() {
+        events.push(TabEvent::Activate(i));
+    }
+
+    // Reorder by dragging within this bar.
+    if resp.drag_started() {
+        resp.dnd_set_drag_payload(TabDrag { bar, index: i });
+    }
+    if let Some(drag) = resp.dnd_hover_payload::<TabDrag>() {
+        if drag.bar == bar && drag.index != i {
+            let x = if drag.index < i {
+                rect.right()
+            } else {
+                rect.left()
+            };
+            ui.painter()
+                .vline(x, rect.y_range(), Stroke::new(2.0_f32, pal.active_border));
+        }
+    }
+    if let Some(drag) = resp.dnd_release_payload::<TabDrag>() {
+        if drag.bar == bar && drag.index != i {
+            events.push(TabEvent::Move {
+                from: drag.index,
+                to: i,
+            });
+        }
+    }
+
+    let resp = resp.on_hover_text(&info.tooltip);
+    resp.context_menu(|ui| {
+        let mut lock = info.lock;
+        for (kind, label) in [
+            (LockKind::None, "잠금 없음"),
+            (LockKind::Fixed, "잠금"),
+            (LockKind::Free, "잠금 (경로 변경 허용)"),
+        ] {
+            // The selected one reports clicks too: picking it again must
+            // not move a free lock's folder.
+            if ui.radio_value(&mut lock, kind, label).clicked() && kind != info.lock {
+                events.push(TabEvent::SetLock(i, kind));
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui
+            .add_enabled(info.lock != LockKind::Free, egui::Button::new("닫기"))
+            .clicked()
+        {
+            events.push(TabEvent::Close(i));
+            ui.close();
+        }
+        if ui.button("다른 탭 모두 닫기").clicked() {
+            events.push(TabEvent::CloseOthers(i));
+            ui.close();
+        }
+        if ui.button("상대 pane으로 복사").clicked() {
+            events.push(TabEvent::CopyToOther(i));
+            ui.close();
+        }
+    });
+    resp
+}
+
+/// A padlock: body and shackle; an open one (free lock) has the shackle
+/// lifted on one side.
+fn paint_lock(ui: &Ui, center: Pos2, size: f32, open: bool, color: Color32) {
+    let painter = ui.painter();
+    let body = Rect::from_center_size(
+        center + Vec2::new(0.0, size * 0.2),
+        Vec2::new(size * 0.9, size * 0.6),
+    );
+    painter.rect_filled(body, CornerRadius::same(2), color);
+    let r = size * 0.28;
+    let base = body.top();
+    let lift = if open { size * 0.22 } else { 0.0 };
+    let cx = body.center().x;
+    // Left leg in the body, arc over the top, right leg: back into the
+    // body when closed, short and out of it when open.
+    let top = base - size * 0.28 - lift;
+    let mut points = vec![Pos2::new(cx - r, base)];
+    for k in 0..=8 {
+        let a = std::f32::consts::PI * (1.0 - k as f32 / 8.0);
+        points.push(Pos2::new(cx + r * a.cos(), top - r * a.sin()));
+    }
+    points.push(Pos2::new(cx + r, if open { top + r * 0.4 } else { base }));
+    painter.add(Shape::line(points, Stroke::new(1.4_f32, color)));
+}
+
+fn paint_cross(ui: &Ui, center: Pos2, half: f32, color: Color32) {
+    let stroke = Stroke::new(1.3_f32, color);
+    let d = Vec2::splat(half);
+    ui.painter().line_segment([center - d, center + d], stroke);
+    ui.painter().line_segment(
+        [
+            center + Vec2::new(-half, half),
+            center + Vec2::new(half, -half),
+        ],
+        stroke,
+    );
+}
+
+fn paint_plus(ui: &Ui, center: Pos2, half: f32, color: Color32) {
+    let stroke = Stroke::new(1.5_f32, color);
+    ui.painter().line_segment(
+        [center - Vec2::new(half, 0.0), center + Vec2::new(half, 0.0)],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [center - Vec2::new(0.0, half), center + Vec2::new(0.0, half)],
+        stroke,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tabs_shrink_to_fit_then_stop_at_minimum() {
+        assert_eq!(tab_width(1000.0, 1), MAX_TAB_WIDTH);
+        let w = tab_width(500.0, 4);
+        assert!((w * 4.0 + GAP * 3.0 - 500.0).abs() < 0.01, "{w}");
+        assert_eq!(tab_width(500.0, 20), MIN_TAB_WIDTH);
+        assert_eq!(tab_width(0.0, 0), MIN_TAB_WIDTH);
+    }
+}

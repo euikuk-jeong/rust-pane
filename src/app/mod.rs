@@ -23,6 +23,8 @@ mod rename;
 mod saver;
 mod sidebar;
 mod status;
+mod tab_bar;
+mod tabs;
 mod tasks;
 mod theme;
 mod view;
@@ -37,7 +39,9 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::config::{self, ColumnWidths, PaneSettings, Settings, Theme, WindowGeometry};
+use crate::config::{
+    self, ColumnWidths, PaneSettings, Settings, TabLock, TabSettings, Theme, WindowGeometry,
+};
 use crate::filesystem::matcher::PatternSet;
 use crate::filesystem::ops::delete::Mode;
 use crate::filesystem::ops::dest;
@@ -50,20 +54,23 @@ use crate::filesystem::{format, listing, name};
 use crate::platform;
 use clipboard::FileClip;
 use dialogs::{
-    Confirm, ConflictOutcome, DeleteConfirm, NewFolder, Outcome, PanelAction, TrashFailed,
+    CloseTabAsk, Confirm, ConflictOutcome, DeleteConfirm, NewFolder, Outcome, PanelAction,
+    TrashFailed,
 };
 use history::History;
 use jobs::{JobResult, Jobs};
 use keys::{Action, Move};
 use layers::Layer;
 use loader::{Loader, Target};
-use pane::Pane;
+use pane::{Lock, Pane, TabState};
 use path_bar::{PathBarEvent, PathEdit};
 use quick_search::QuickSearch;
 use rename::RenameEdit;
 use saver::Saver;
 use sidebar::{Places, SidebarOutput};
 use status::{Notice, ViewPrefs};
+use tab_bar::{TabEvent, TabInfo};
+use tabs::{Close, LockKind};
 use tasks::{PaneStamp, Task, TaskKind, Tasks};
 use theme::Palette;
 use view::{DragFiles, PaneOutput, RenameEvent};
@@ -138,6 +145,8 @@ pub struct RustPaneApp {
     conflict_open: bool,
     conflict_apply_rest: bool,
     delete: Option<DeleteConfirm>,
+    /// "Close the locked tab?"
+    close_tab_ask: Option<CloseTabAsk>,
     /// Asked after a trash job, when no other dialog or edit is open.
     trash_failed: Option<TrashFailed>,
     /// Later failures while one question is on screen, asked after it.
@@ -255,6 +264,7 @@ impl RustPaneApp {
             conflict_open: false,
             conflict_apply_rest: false,
             delete: None,
+            close_tab_ask: None,
             trash_failed: None,
             trash_failed_next: VecDeque::new(),
             clipboard: None,
@@ -314,6 +324,8 @@ impl RustPaneApp {
                         back,
                         forward,
                         recent,
+                        active_tab: p.active,
+                        tabs: p.tabs.iter().map(tab_settings).collect(),
                     }
                 })
                 .collect(),
@@ -460,7 +472,7 @@ impl RustPaneApp {
     fn target(&self, pane: usize) -> Target {
         Target {
             pane,
-            tab: self.panes[pane].active,
+            tab: self.panes[pane].tab().id,
         }
     }
 
@@ -496,7 +508,196 @@ impl RustPaneApp {
         let path = platform::long_path(&path);
         let from = self.panes[pane].tab().path.clone();
         self.panes[pane].history.visit(&from, &path);
+        self.tab_for_move(ctx, pane, &path);
         self.load(ctx, pane, path, focus, false);
+    }
+
+    /// Before a user move of `pane` to `path`: a fixed-locked tab stays
+    /// where it is, and the move happens in a new tab right of it.
+    fn tab_for_move(&mut self, ctx: &egui::Context, pane: usize, path: &Path) {
+        if self.panes[pane].redirects(path) {
+            self.leave_tab(ctx, pane);
+            let sort = self.panes[pane].tab().sort;
+            self.panes[pane].open_tab(path.to_path_buf(), sort);
+        }
+    }
+
+    /// The active tab of `pane` is about to be hidden: what belongs to it
+    /// on screen ends (path field, rename, quick search, size count).
+    fn leave_tab(&mut self, ctx: &egui::Context, pane: usize) {
+        if self.path_edit[pane].is_some() {
+            self.close_path_edit(ctx, pane);
+        }
+        if self.rename.as_ref().is_some_and(|r| r.pane == pane) {
+            self.end_rename(ctx);
+        }
+        if pane == self.active {
+            self.quick_search.end();
+        }
+        if self.size_job.as_ref().is_some_and(|(_, p, _)| *p == pane) {
+            self.cancel_size_job();
+        }
+    }
+
+    /// A tab of `pane` became active: listed the first time it shows,
+    /// re-read after that (it may be stale).
+    fn show_tab(&mut self, ctx: &egui::Context, pane: usize) {
+        let tab = self.panes[pane].tab();
+        if tab.unlisted() {
+            let path = tab.path.clone();
+            self.load(ctx, pane, path, None, true);
+        } else {
+            self.refresh(ctx, pane);
+        }
+    }
+
+    /// Switches `pane` to tab `index`.
+    fn activate_tab(&mut self, ctx: &egui::Context, pane: usize, index: usize) {
+        if index == self.panes[pane].active || index >= self.panes[pane].tabs.len() {
+            return;
+        }
+        self.leave_tab(ctx, pane);
+        self.panes[pane].active = index;
+        self.show_tab(ctx, pane);
+    }
+
+    /// `Cmd/Ctrl+T`, `+`: a new tab with `path` (the current folder).
+    fn new_tab(&mut self, ctx: &egui::Context, pane: usize, path: PathBuf) {
+        self.leave_tab(ctx, pane);
+        let sort = self.panes[pane].tab().sort;
+        self.panes[pane].open_tab(path, sort);
+        self.show_tab(ctx, pane);
+    }
+
+    fn cycle_tab(&mut self, ctx: &egui::Context, pane: usize, forward: bool) {
+        if self.panes[pane].tabs.len() < 2 {
+            return;
+        }
+        self.leave_tab(ctx, pane);
+        self.panes[pane].cycle(forward);
+        self.show_tab(ctx, pane);
+    }
+
+    /// Close request (`Cmd/Ctrl+W`, `×`, middle click, menu): the lock
+    /// rules decide.
+    fn request_close_tab(&mut self, ctx: &egui::Context, pane: usize, index: usize) {
+        match self.panes[pane].close_check(index) {
+            Close::Yes => self.close_tab(ctx, pane, index),
+            Close::Last => {}
+            Close::Pinned => {
+                self.notice = Some(Notice {
+                    text: "경로 변경 허용 잠금 탭은 닫을 수 없습니다. 잠금을 먼저 푸세요".into(),
+                    error: false,
+                });
+            }
+            Close::Ask => {
+                let tab = &self.panes[pane].tabs[index];
+                self.close_tab_ask = Some(CloseTabAsk {
+                    pane,
+                    tab: tab.id,
+                    title: tab.title(),
+                    just_opened: true,
+                });
+            }
+        }
+    }
+
+    fn close_tab(&mut self, ctx: &egui::Context, pane: usize, index: usize) {
+        if index == self.panes[pane].active {
+            self.leave_tab(ctx, pane);
+        }
+        if self.panes[pane].close_tab(index) {
+            self.show_tab(ctx, pane);
+        }
+    }
+
+    fn close_tab_dialog(&mut self, ctx: &egui::Context) {
+        let Some(ask) = self.close_tab_ask.as_mut() else {
+            return;
+        };
+        match dialogs::close_tab_ui(ctx, ask) {
+            Outcome::Open => {}
+            Outcome::Cancel => self.close_tab_ask = None,
+            Outcome::Run => {
+                let Some(ask) = self.close_tab_ask.take() else {
+                    return;
+                };
+                // The tab may be gone or moved since the question.
+                if let Some(index) = self.panes[ask.pane].index_of(ask.tab) {
+                    if self.panes[ask.pane].tabs.len() > 1 {
+                        self.close_tab(ctx, ask.pane, index);
+                    }
+                }
+            }
+        }
+    }
+
+    /// win `Ctrl+↑`, mac `Cmd+Enter`, middle click on a row: the cursor
+    /// folder (else the current one) in a new tab.
+    fn open_in_new_tab(&mut self, ctx: &egui::Context, pane: usize) {
+        let tab = self.panes[pane].tab();
+        let path = tab
+            .cursor_entry()
+            .filter(|e| e.is_dir())
+            .map(|e| tab.path.join(&e.name))
+            .unwrap_or_else(|| tab.path.clone());
+        self.new_tab(ctx, pane, path);
+    }
+
+    fn apply_tab_events(&mut self, ctx: &egui::Context, p: usize, events: Vec<TabEvent>) {
+        for event in events {
+            match event {
+                TabEvent::Activate(i) => self.activate_tab(ctx, p, i),
+                TabEvent::Close(i) => self.request_close_tab(ctx, p, i),
+                TabEvent::New => {
+                    let path = self.panes[p].tab().path.clone();
+                    self.new_tab(ctx, p, path);
+                }
+                TabEvent::Move { from, to } => self.panes[p].move_tab(from, to),
+                TabEvent::SetLock(i, kind) => self.panes[p].set_lock(i, kind),
+                TabEvent::CloseOthers(keep) => {
+                    let active_id = self.panes[p].tab().id;
+                    let keeps_active = self.panes[p].tabs.get(keep).map(|t| t.id)
+                        == Some(active_id)
+                        || self.panes[p].tab().lock.is_locked();
+                    if !keeps_active {
+                        self.leave_tab(ctx, p);
+                    }
+                    if self.panes[p].close_others(keep) {
+                        self.show_tab(ctx, p);
+                    }
+                }
+                TabEvent::CopyToOther(i) => {
+                    if let Some(tab) = self.panes[p].tabs.get(i) {
+                        let copy = tabs::copy_of(tab);
+                        self.panes[1 - p].add_tab(copy);
+                    }
+                }
+                TabEvent::GoHome(i) => {
+                    self.activate_tab(ctx, p, i);
+                    if let Lock::Free { home } = self.panes[p].tab().lock.clone() {
+                        if self.panes[p].tab().path != home {
+                            self.go(ctx, p, home, None);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// What the tab bar of `pane` shows, if it shows.
+    fn tab_infos(&self, pane: usize) -> Option<Vec<TabInfo>> {
+        let p = &self.panes[pane];
+        p.shows_tab_bar().then(|| {
+            p.tabs
+                .iter()
+                .map(|t| TabInfo {
+                    title: t.title(),
+                    tooltip: name::display(t.path.as_os_str()),
+                    lock: LockKind::of(&t.lock),
+                })
+                .collect()
+        })
     }
 
     fn refresh(&mut self, ctx: &egui::Context, pane: usize) {
@@ -511,7 +712,7 @@ impl RustPaneApp {
     fn receive_background(&mut self, ctx: &egui::Context) {
         while let Some(done) = self.loader.try_recv() {
             let Target { pane, tab } = done.target;
-            if let Some(tab) = self.panes[pane].tabs.get_mut(tab) {
+            if let Some(tab) = self.panes[pane].tab_by_id_mut(tab) {
                 tab.apply(done.generation, done.result, self.show_hidden);
             }
         }
@@ -534,8 +735,8 @@ impl RustPaneApp {
         let (text, error) = tasks::result_text(&task);
         self.notice = Some(Notice { text, error });
         if let (Some(stamp), Some(report)) = (&task.stamp, &task.report) {
-            let tab = self.panes[stamp.pane].tab_mut();
-            if tab.path == stamp.path && tab.moves() == stamp.moves {
+            let tab = self.panes[stamp.pane].tab_by_id_mut(stamp.tab);
+            if let Some(tab) = tab.filter(|t| t.path == stamp.path && t.moves() == stamp.moves) {
                 let done: Vec<OsString> = report
                     .done
                     .iter()
@@ -708,6 +909,7 @@ impl RustPaneApp {
         let tab = self.panes[pane].tab();
         PaneStamp {
             pane,
+            tab: tab.id,
             path: tab.path.clone(),
             moves: tab.moves(),
         }
@@ -1072,6 +1274,7 @@ impl RustPaneApp {
                 || self.confirm.is_some()
                 || self.new_folder.is_some()
                 || self.delete.is_some()
+                || self.close_tab_ask.is_some()
                 || self.trash_failed.as_ref().is_some_and(|t| !t.just_opened)
                 || (self.conflict_open && self.tasks.waiting().is_some()),
             menu: egui::Popup::is_any_open(ctx),
@@ -1270,6 +1473,7 @@ impl RustPaneApp {
         let p = popup.pane;
         let from = self.panes[p].tab().path.clone();
         self.panes[p].history.visit(&from, &path);
+        self.tab_for_move(ctx, p, &path);
         // Missing folders fall back to the nearest existing ancestor.
         self.load(ctx, p, path, None, true);
     }
@@ -1324,9 +1528,21 @@ impl RustPaneApp {
                     history.forward(&current)
                 };
                 if let Some(path) = target {
+                    self.tab_for_move(ctx, p, &path);
                     self.load(ctx, p, path, None, true);
                 }
             }
+            Action::NewTab => {
+                let path = tab.path.clone();
+                self.new_tab(ctx, p, path);
+            }
+            Action::CloseTab => {
+                let index = self.panes[p].active;
+                self.request_close_tab(ctx, p, index);
+            }
+            Action::NextTab => self.cycle_tab(ctx, p, true),
+            Action::PrevTab => self.cycle_tab(ctx, p, false),
+            Action::OpenInNewTab => self.open_in_new_tab(ctx, p),
             Action::RecentList => {
                 let items: Vec<_> = self.panes[p]
                     .history
@@ -1612,6 +1828,19 @@ impl RustPaneApp {
         if let Some(files) = out.dropped {
             self.drop_files(ctx, p, files);
         }
+        // A folder row only; the cursor stays where it is.
+        if let Some(row) = out.middle_clicked_row {
+            let tab = self.panes[p].tab();
+            let folder = match tab.row(row) {
+                Some(pane::Row::Entry(e)) if e.is_dir() => Some(tab.path.join(&e.name)),
+                _ => None,
+            };
+            if let Some(path) = folder {
+                self.new_tab(ctx, p, path);
+            }
+        }
+        // Last: they may switch the tab the events above were about.
+        self.apply_tab_events(ctx, p, out.tab_events);
     }
 
     fn apply_path_event(&mut self, ctx: &egui::Context, p: usize, event: PathBarEvent) {
@@ -1893,6 +2122,7 @@ impl RustPaneApp {
         }
 
         let drives = self.show_drive_tabs.then(|| self.drive_tabs());
+        let mut tab_infos = [self.tab_infos(0), self.tab_infos(1)];
         let mut outputs = Vec::with_capacity(2);
         egui::CentralPanel::default().show(ctx, |ui| {
             let area = ui.available_rect_before_wrap();
@@ -1908,6 +2138,9 @@ impl RustPaneApp {
                 let id = egui::Id::new(("pane", p));
                 let edit = self.path_edit[p].as_mut();
                 let rename = self.rename.as_mut().filter(|r| r.pane == p);
+                let infos = tab_infos[p].take();
+                let active_tab = self.panes[p].active;
+                let tabs = infos.as_deref().map(|i| (i, active_tab));
                 let tab = self.panes[p].tab_mut();
                 let cut = self
                     .clipboard
@@ -1921,7 +2154,9 @@ impl RustPaneApp {
                         // (1pt spare for the 2pt active border.)
                         ui.set_clip_rect(rect.expand(1.0).intersect(ui.clip_rect()));
                         let drives = drives.as_deref();
-                        view::pane_ui(ui, id, tab, edit, rename, cut, drives, columns, active, pal)
+                        view::pane_ui(
+                            ui, id, tab, tabs, edit, rename, cut, drives, columns, active, pal,
+                        )
                     })
                     .inner;
                 outputs.push((p, out));
@@ -2003,19 +2238,56 @@ fn theme_preference(theme: Theme) -> egui::ThemePreference {
 }
 
 /// A pane as saved last time; a missing entry or a path that is not
-/// absolute (hand edit) starts at `start`.
+/// absolute (hand edit) starts at `start`. A file from before tabs has
+/// one tab from `path` and `sort`.
 fn restore_pane(saved: Option<&PaneSettings>, start: &Path) -> Pane {
     let Some(s) = saved else {
         return Pane::new(start);
     };
-    let path = s
-        .path
-        .clone()
-        .filter(|p| p.is_absolute())
-        .map(|p| platform::long_path(&p))
-        .unwrap_or_else(|| start.to_path_buf());
+    let folder = |p: &Option<PathBuf>| {
+        p.clone()
+            .filter(|p| p.is_absolute())
+            .map(|p| platform::long_path(&p))
+    };
+    let mut tabs: Vec<TabState> = s
+        .tabs
+        .iter()
+        .map(|t| {
+            let mut tab = TabState::new(folder(&t.path).unwrap_or_else(|| start.to_path_buf()));
+            tab.sort = t.sort;
+            tab.lock = match (t.lock, folder(&t.lock_path)) {
+                (TabLock::Fixed, _) => Lock::Fixed,
+                (TabLock::Free, Some(home)) => Lock::Free { home },
+                // A free lock needs its folder; without it the tab is
+                // just a tab.
+                _ => Lock::None,
+            };
+            tab
+        })
+        .collect();
+    let mut active = s.active_tab;
+    if tabs.is_empty() {
+        let mut tab = TabState::new(folder(&s.path).unwrap_or_else(|| start.to_path_buf()));
+        tab.sort = s.sort;
+        tabs.push(tab);
+        active = 0;
+    }
     let history = History::from_saved(s.back.clone(), s.forward.clone(), s.recent.clone());
-    Pane::restore(&path, s.sort, history)
+    Pane::restore(tabs, active, history)
+}
+
+fn tab_settings(t: &TabState) -> TabSettings {
+    let (lock, lock_path) = match &t.lock {
+        Lock::None => (TabLock::None, None),
+        Lock::Fixed => (TabLock::Fixed, None),
+        Lock::Free { home } => (TabLock::Free, Some(home.clone())),
+    };
+    TabSettings {
+        path: Some(t.path.clone()),
+        sort: t.sort,
+        lock,
+        lock_path,
+    }
 }
 
 fn env_var(name: &str) -> Option<OsString> {
@@ -2123,6 +2395,7 @@ impl eframe::App for RustPaneApp {
         self.confirm_dialog(ctx, &pal);
         self.new_folder_dialog(ctx, &pal);
         self.delete_dialog(ctx, &pal);
+        self.close_tab_dialog(ctx);
         self.conflict_dialog(ctx, &pal);
         self.trash_failed_dialog(ctx, &pal);
         if self.help_open && help::show(ctx, IS_MAC, &pal) {
@@ -2187,6 +2460,125 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         }
+    }
+
+    /// Tabs, their order, locks and the active one survive save and load.
+    #[test]
+    fn tabs_round_trip_through_settings() {
+        let start = Path::new("/start");
+        let mut pane = Pane::new(Path::new("/a"));
+        pane.open_tab("/b".into(), Default::default());
+        pane.open_tab("/c".into(), Default::default());
+        pane.set_lock(1, LockKind::Fixed);
+        pane.set_lock(2, LockKind::Free);
+        pane.tabs[2].path = "/c/deeper".into();
+        pane.active = 1;
+        let saved = PaneSettings {
+            path: Some(pane.tab().path.clone()),
+            active_tab: pane.active,
+            tabs: pane.tabs.iter().map(tab_settings).collect(),
+            ..PaneSettings::default()
+        };
+
+        let back = restore_pane(Some(&saved), start);
+
+        let summary = |p: &Pane| -> Vec<(PathBuf, Lock)> {
+            p.tabs
+                .iter()
+                .map(|t| (t.path.clone(), t.lock.clone()))
+                .collect()
+        };
+        assert_eq!(summary(&back), summary(&pane));
+        assert_eq!(back.active, 1);
+        assert!(back.tabs.iter().all(TabState::unlisted));
+    }
+
+    /// A file from before tabs, a free lock without its folder, an active
+    /// index past the end: all give a usable pane.
+    #[test]
+    fn restore_old_or_odd_tab_settings() {
+        let start = Path::new("/start");
+        let old = PaneSettings {
+            path: Some("/old".into()),
+            ..PaneSettings::default()
+        };
+        let p = restore_pane(Some(&old), start);
+        assert_eq!(p.tabs.len(), 1);
+        assert_eq!(p.tab().path, Path::new("/old"));
+
+        let odd = PaneSettings {
+            active_tab: 9,
+            tabs: vec![
+                TabSettings {
+                    path: Some("relative".into()),
+                    lock: TabLock::Free,
+                    ..TabSettings::default()
+                },
+                TabSettings {
+                    path: Some("/x".into()),
+                    ..TabSettings::default()
+                },
+            ],
+            ..PaneSettings::default()
+        };
+        let p = restore_pane(Some(&odd), start);
+        assert_eq!(p.tabs[0].path, start);
+        assert_eq!(p.tabs[0].lock, Lock::None);
+        assert_eq!(p.active, 1);
+    }
+
+    /// Clicks on the tab bar: a tab activates it, its middle click closes
+    /// it, `+` makes a new one.
+    #[test]
+    fn tab_bar_clicks() {
+        let ctx = egui::Context::default();
+        let pal = theme::Palette::for_visuals(&ctx.style().visuals);
+        let infos: Vec<TabInfo> = ["a", "b"]
+            .iter()
+            .map(|t| TabInfo {
+                title: t.to_string(),
+                tooltip: format!("/{t}"),
+                lock: LockKind::None,
+            })
+            .collect();
+        let frame = |events: Vec<egui::Event>| {
+            let mut out = Vec::new();
+            let _ = ctx.run(input(events), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    out = tab_bar::tab_bar(ui, egui::Id::new("t"), &infos, 0, &pal);
+                });
+            });
+            out
+        };
+        let click = |pos: egui::Pos2, button: egui::PointerButton| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+            ]
+        };
+        frame(vec![]);
+        // CentralPanel margin ~8; tabs are 200 wide here (1000 px window).
+        let second = egui::pos2(8.0 + 200.0 + 2.0 + 40.0, 18.0);
+        let out = frame(click(second, egui::PointerButton::Primary));
+        assert_eq!(out, vec![TabEvent::Activate(1)]);
+        frame(vec![]);
+        let out = frame(click(second, egui::PointerButton::Middle));
+        assert_eq!(out, vec![TabEvent::Close(1)]);
+        frame(vec![]);
+        let plus = egui::pos2(1000.0 - 8.0 - 12.0, 18.0);
+        let out = frame(click(plus, egui::PointerButton::Primary));
+        assert_eq!(out, vec![TabEvent::New]);
     }
 
     /// Runs the delete dialog as the app does (stray focus released at the
