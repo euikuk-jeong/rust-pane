@@ -40,6 +40,7 @@ use eframe::egui;
 use crate::config::{self, ColumnWidths, PaneSettings, Settings, Theme, WindowGeometry};
 use crate::filesystem::matcher::PatternSet;
 use crate::filesystem::ops::delete::Mode;
+use crate::filesystem::ops::dest;
 use crate::filesystem::ops::queue::{JobSpec, Queue};
 use crate::filesystem::ops::size::{FolderSize, folder_size};
 use crate::filesystem::ops::transfer::{Answer, Choice, Kind, Policy};
@@ -679,6 +680,13 @@ impl RustPaneApp {
                 dir,
                 sizes,
             } => self.apply_folder_sizes(pane, generation, dir, sizes),
+            JobResult::DestChecked { generation, dest } => {
+                if let Some(c) = self.confirm.as_mut() {
+                    if c.check_done(generation, dest) {
+                        self.run_confirm(ctx);
+                    }
+                }
+            }
         }
     }
 
@@ -750,34 +758,53 @@ impl RustPaneApp {
         self.confirm = Some(Confirm::new(Kind::Copy, paths, None, dest));
     }
 
-    fn confirm_dialog(&mut self, ctx: &egui::Context) {
+    fn confirm_dialog(&mut self, ctx: &egui::Context, pal: &Palette) {
         let Some(confirm) = self.confirm.as_mut() else {
             return;
         };
-        match dialogs::confirm_ui(ctx, confirm) {
+        if confirm.needs_check() {
+            let generation = self.jobs.next_generation();
+            confirm.start_check(generation);
+            let path = confirm_dest(confirm);
+            let started = self.jobs.spawn(ctx, move || JobResult::DestChecked {
+                generation,
+                dest: dest::check(&path),
+            });
+            // No thread for the check: run as before D2 (the job reports
+            // a missing target) rather than wait for nothing.
+            if !started && confirm.check_done(generation, dest::Dest::Unknown) {
+                self.run_confirm(ctx);
+                return;
+            }
+        }
+        let Some(confirm) = self.confirm.as_mut() else {
+            return;
+        };
+        match dialogs::confirm_ui(ctx, confirm, pal) {
             Outcome::Open => {}
             Outcome::Cancel => self.close_dialog_field(ctx, dialogs::CONFIRM_FIELD),
-            Outcome::Run => {
-                let Some(c) = self.confirm.take() else {
-                    return;
-                };
-                self.close_dialog_field(ctx, dialogs::CONFIRM_FIELD);
-                self.submit(c);
-            }
+            Outcome::Run => self.run_confirm(ctx),
         }
     }
 
+    fn run_confirm(&mut self, ctx: &egui::Context) {
+        let Some(c) = self.confirm.take() else {
+            return;
+        };
+        self.close_dialog_field(ctx, dialogs::CONFIRM_FIELD);
+        self.submit(c);
+    }
+
     fn submit(&mut self, c: Confirm) {
-        let anchor = Some((c.base_text.as_str(), c.base.as_path()));
-        let home = home_dir();
-        let dest =
-            path_input::expand_anchored(&c.target, anchor, &c.base, home.as_deref(), env_var);
+        let dest = confirm_dest(&c);
         let count = c.sources.len();
+        let create = c.create();
         let spec = JobSpec::Transfer {
             kind: c.kind,
             sources: c.sources,
             dest: dest.clone(),
             policy: c.policy,
+            create,
         };
         self.submit_job(spec, c.kind.into(), count, Some(dest), c.stamp);
     }
@@ -1441,6 +1468,7 @@ impl RustPaneApp {
             sources: sources.clone(),
             dest: dest.clone(),
             policy: Policy::Ask,
+            create: false,
         };
         self.submit_job(spec, clip.kind.into(), sources.len(), Some(dest), stamp);
         // Cut items move once; copied ones can be pasted again.
@@ -2004,6 +2032,13 @@ fn release_focus(ctx: &egui::Context) {
     });
 }
 
+/// The confirm dialog's target folder as a path.
+fn confirm_dest(c: &Confirm) -> PathBuf {
+    let anchor = Some((c.base_text.as_str(), c.base.as_path()));
+    let home = home_dir();
+    path_input::expand_anchored(&c.target, anchor, &c.base, home.as_deref(), env_var)
+}
+
 fn home_dir() -> Option<PathBuf> {
     directories::UserDirs::new().map(|d| d.home_dir().to_path_buf())
 }
@@ -2085,7 +2120,7 @@ impl eframe::App for RustPaneApp {
         self.drag_tooltip(ctx);
         self.recent_popup_ui(ctx, &pal);
         self.pattern_dialog_ui(ctx);
-        self.confirm_dialog(ctx);
+        self.confirm_dialog(ctx, &pal);
         self.new_folder_dialog(ctx, &pal);
         self.delete_dialog(ctx, &pal);
         self.conflict_dialog(ctx, &pal);
@@ -2266,6 +2301,52 @@ mod tests {
             });
         }
         assert_eq!(outcome, dialogs::Outcome::Cancel);
+    }
+
+    /// D2: `Enter` before the check waits; the folder turns out missing,
+    /// the dialog stays open; the next `Enter` (focus on the run button
+    /// by then, kept over frames) runs and makes the folder.
+    #[test]
+    fn confirm_enter_waits_for_check_then_makes_missing_folder() {
+        let ctx = egui::Context::default();
+        let pal = theme::Palette::for_visuals(&ctx.style().visuals);
+        let mut c = Confirm::new(Kind::Copy, vec![PathBuf::from("/a/x")], None, "/b".into());
+        let frame = |c: &mut Confirm, events| {
+            let mut outcome = dialogs::Outcome::Open;
+            let _ = ctx.run(input(events), |ctx| {
+                release_stray_focus(ctx);
+                outcome = dialogs::confirm_ui(ctx, c, &pal);
+            });
+            outcome
+        };
+        c.start_check(1);
+        assert_eq!(frame(&mut c, vec![enter()]), dialogs::Outcome::Open);
+        let first = PathBuf::from("/b/new");
+        assert!(!c.check_done(1, dest::Dest::Missing { first }));
+        for _ in 0..4 {
+            assert_eq!(frame(&mut c, vec![]), dialogs::Outcome::Open);
+        }
+        assert_eq!(frame(&mut c, vec![enter()]), dialogs::Outcome::Run);
+        assert!(c.create());
+
+        // A character typed in the same frame as Enter: the checked
+        // (missing) result was for other text, so nothing runs yet.
+        let mut c = Confirm::new(Kind::Copy, vec![PathBuf::from("/a/x")], None, "/b".into());
+        c.start_check(1);
+        let first = PathBuf::from("/b/new");
+        c.check_done(1, dest::Dest::Missing { first });
+        assert_eq!(frame(&mut c, vec![]), dialogs::Outcome::Open);
+        let typed = vec![egui::Event::Text("2".into()), enter()];
+        assert_eq!(frame(&mut c, typed), dialogs::Outcome::Open);
+        assert_eq!(c.target, "2", "the field had all text selected");
+        assert!(c.needs_check() && !c.create());
+
+        let mut c = Confirm::new(Kind::Move, vec![PathBuf::from("/a/x")], None, "/b".into());
+        c.start_check(1);
+        c.check_done(1, dest::Dest::NotFolder);
+        for _ in 0..3 {
+            assert_eq!(frame(&mut c, vec![enter()]), dialogs::Outcome::Open);
+        }
     }
 
     /// The original reason for releasing focus: a button outside any

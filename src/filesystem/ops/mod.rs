@@ -8,6 +8,7 @@
 //! file first and only swaps it in when complete (see [`transfer`]).
 
 pub mod delete;
+pub mod dest;
 pub mod queue;
 pub mod size;
 pub mod transfer;
