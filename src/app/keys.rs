@@ -101,6 +101,9 @@ pub enum Action {
     OpenExternal,
     /// `Cmd/Ctrl+1/2/3`: details, list, thumbnails for this tab.
     View(ViewMode),
+    /// `Ctrl+M` (physical Ctrl on both OS): rename the selection (or
+    /// cursor entry) by rules in a window.
+    MultiRename,
 }
 
 /// egui-winit turns the clipboard shortcuts into these events instead of
@@ -265,6 +268,8 @@ pub fn action_for(key: Key, physical: Option<Key>, m: Modifiers, is_mac: bool) -
     match key {
         Key::Tab if ctrl_key(false) => Some(NextTab),
         Key::Tab if ctrl_key(true) => Some(PrevTab),
+        // Physical Ctrl on both OS: mac `Cmd+M` minimizes the window.
+        Key::M if ctrl_key(false) => Some(MultiRename),
         Key::T if cmd => Some(NewTab),
         Key::W if cmd => Some(CloseTab),
         Key::ArrowUp if !is_mac && cmd => Some(OpenInNewTab),
@@ -412,6 +417,17 @@ mod tests {
             );
             assert_eq!(act(Key::T, NONE, mac), None, "letters are quick search");
         }
+        // Multi rename: physical Ctrl+M on both OS, never mac Cmd+M.
+        assert_eq!(
+            act(Key::M, Modifiers::CTRL | cmd(false), false),
+            Some(Action::MultiRename)
+        );
+        assert_eq!(
+            act(Key::M, Modifiers::CTRL, true),
+            Some(Action::MultiRename)
+        );
+        assert_eq!(act(Key::M, cmd(true), true), None);
+        assert_eq!(act(Key::M, Modifiers::CTRL | SHIFT, true), None);
         // mac: `Ctrl` alone sets no `command`; `Cmd+Tab` is the OS app switcher.
         assert_eq!(act(Key::Tab, Modifiers::CTRL, true), Some(Action::NextTab));
         assert_eq!(act(Key::Tab, cmd(true), true), None);

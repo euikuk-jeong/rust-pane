@@ -13,6 +13,7 @@ use std::thread;
 use eframe::egui;
 
 use crate::filesystem::info::Info;
+use crate::filesystem::multi_rename;
 use crate::filesystem::ops::OpError;
 use crate::filesystem::ops::dest::Dest;
 use crate::filesystem::ops::size::FolderSize;
@@ -69,6 +70,17 @@ pub enum JobResult {
     Preview {
         id: u64,
         result: std::io::Result<super::preview::Loaded>,
+    },
+    /// `Ctrl+M` run in `dir`: what was renamed, where it stopped.
+    MultiRenamed {
+        pane: usize,
+        dir: PathBuf,
+        run: multi_rename::Run,
+    },
+    /// The last multi rename taken back.
+    RenameUndone {
+        dir: PathBuf,
+        undone: multi_rename::Undone,
     },
 }
 
