@@ -52,6 +52,7 @@ Press `F1` in the app for the full list.
 | `F5` / `F6` | Copy / move to the other pane |
 | `F2` | Rename in place |
 | `Ctrl+M` | Multi rename (physical `Ctrl` on macOS too) |
+| `Alt+F7`, `Cmd/Ctrl+F` | File search |
 | `F7` | New folder |
 | `F8`, `Delete` / `Shift+Delete` | To trash / delete permanently |
 | `Cmd/Ctrl+C`, `X`, `V` | Copy, cut, paste files (inside the app) |
@@ -93,6 +94,17 @@ letter case for the name and the extension. Nothing runs while two new names
 clash, a name is taken or not allowed. Swaps (`a` ↔ `b`) work. The last run
 can be undone from the window until the app closes. Presets are saved in
 `config.toml`.
+
+### File search (`Alt+F7`)
+
+Searches below a start folder by name (wildcards such as `*.rs;*.toml`, or a
+regular expression), contents (text or a regular expression; encoding detected,
+binary files skipped), depth, hidden files, files or folders only, size and
+modified date. Symbolic links are not followed. Results appear as they are
+found; `Enter` shows one in the active pane, `F3`/`F4` preview or open it.
+**Feed to list** opens the results in a new tab, named by their path from the
+start folder, where copy, move, delete, preview and drag work on the real
+files. Renaming there is not supported yet; nothing can be copied into it.
 
 ## Build from source
 

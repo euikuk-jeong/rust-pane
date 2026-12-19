@@ -93,6 +93,13 @@ pub struct TabState {
     /// the selection (an unselected row was right-clicked; the selection
     /// stays but is not the target).
     pub menu_names: Option<Vec<OsString>>,
+    /// A search result list (`Alt+F7` → "목록으로"): `path` is the search
+    /// root and entry names are paths from it. Holds what was searched
+    /// for. Going to any folder ends it.
+    pub results: Option<String>,
+    /// The names a result list was made with: a refresh looks at these
+    /// again (one that failed to read once comes back when it can).
+    result_names: Vec<OsString>,
 }
 
 impl TabState {
@@ -117,7 +124,39 @@ impl TabState {
             moves: 0,
             folder_sizes: HashMap::new(),
             menu_names: None,
+            results: None,
+            result_names: Vec::new(),
         }
+    }
+
+    /// Shows search results (`entries` named by their path from `root`)
+    /// in place of a folder listing.
+    pub fn show_results(
+        &mut self,
+        root: PathBuf,
+        entries: Vec<Entry>,
+        searched: String,
+        generation: u64,
+        show_hidden: bool,
+    ) {
+        self.navigate(root.clone(), None, generation);
+        self.results = Some(searched);
+        self.result_names = entries.iter().map(|e| e.name.clone()).collect();
+        let listing = Listing {
+            path: root,
+            entries,
+            skipped: 0,
+        };
+        self.apply(generation, Ok(listing), show_hidden);
+    }
+
+    pub fn is_results(&self) -> bool {
+        self.results.is_some()
+    }
+
+    /// What a result list refreshes: the names it was made with.
+    pub fn result_names(&self) -> Vec<OsString> {
+        self.result_names.clone()
     }
 
     pub fn moves(&self) -> u64 {
@@ -140,6 +179,9 @@ impl TabState {
 
     /// Tab label: folder name, or the whole path for a root (`C:\`, `/`).
     pub fn title(&self) -> String {
+        if let Some(searched) = &self.results {
+            return format!("검색: {searched}");
+        }
         let p = self.title_path();
         p.file_name()
             .map(name::display)
@@ -161,6 +203,8 @@ impl TabState {
         self.generation = generation;
         self.moves += 1;
         self.folder_sizes.clear();
+        self.results = None;
+        self.result_names.clear();
     }
 
     /// Re-reads the same path, keeping list, cursor and selection until the
@@ -283,6 +327,9 @@ impl TabState {
     fn rebuild(&mut self, show_hidden: bool, focus: Option<OsString>) {
         let at_parent = self.has_parent_row() && self.cursor == 0 && focus.is_none();
         let old_cursor = self.cursor;
+        // A result list shows what the search found, hidden ones too (the
+        // search had its own option for them).
+        let show_hidden = show_hidden || self.is_results();
         self.visible = (0..self.entries.len())
             .filter(|&i| show_hidden || !self.entries[i].hidden)
             .collect();
@@ -538,6 +585,10 @@ impl TabState {
 
     /// Parent folder and the name to focus there (the folder we leave).
     pub fn parent_target(&self) -> Option<(PathBuf, Option<OsString>)> {
+        // A result list's `..` is its search root as a real folder.
+        if self.is_results() {
+            return Some((self.path.clone(), None));
+        }
         let parent = self.path.parent()?;
         Some((parent.to_path_buf(), self.path.file_name().map(Into::into)))
     }
@@ -555,12 +606,18 @@ impl TabState {
                 .into_iter()
                 .collect();
         }
-        self.visible
+        let names: Vec<OsString> = self
+            .visible
             .iter()
             .map(|&i| &self.entries[i].name)
             .filter(|n| self.selection.contains(*n))
             .cloned()
-            .collect()
+            .collect();
+        if self.is_results() {
+            outermost(names)
+        } else {
+            names
+        }
     }
 
     /// Right click (or `Shift+F10`) on `row`: what the menu acts on. A
@@ -677,6 +734,33 @@ impl Pane {
     pub fn tab_mut(&mut self) -> &mut TabState {
         &mut self.tabs[self.active]
     }
+}
+
+/// A result list can hold a folder and things inside it: acting on the
+/// folder covers them, so they are left out (else moving or deleting the
+/// folder first makes them fail as missing).
+fn outermost(names: Vec<OsString>) -> Vec<OsString> {
+    let set: HashSet<&Path> = names.iter().map(Path::new).collect();
+    let inside: Vec<bool> = names
+        .iter()
+        .map(|n| Path::new(n).ancestors().skip(1).any(|a| set.contains(a)))
+        .collect();
+    names
+        .into_iter()
+        .zip(inside)
+        .filter_map(|(n, inside)| (!inside).then_some(n))
+        .collect()
+}
+
+/// A file name two of `sources` end in: copied or moved into one folder
+/// they would collide (possible from a search result list).
+pub fn clashing_name(sources: &[PathBuf]) -> Option<OsString> {
+    let mut seen = HashSet::new();
+    sources
+        .iter()
+        .filter_map(|s| s.file_name())
+        .find(|n| !seen.insert(name::compare_key(n)))
+        .map(Into::into)
 }
 
 #[cfg(test)]
@@ -838,6 +922,63 @@ mod tests {
         tab.set_cursor(3);
         tab.extend_to(3);
         assert_eq!(tab.selection_len(), 3);
+    }
+
+    /// A result list: names are paths from the root, `..` goes to the root
+    /// itself, and going anywhere ends the list.
+    #[test]
+    fn result_list_mode() {
+        let mut tab = loaded(false);
+        let rel = |p: &str| Path::new(p).iter().collect::<PathBuf>().into_os_string();
+        let entries = vec![
+            Entry {
+                name: rel("src/b.rs"),
+                ..entry("x", EntryKind::File, false, 2)
+            },
+            Entry {
+                name: rel("a.rs"),
+                ..entry("x", EntryKind::File, false, 1)
+            },
+        ];
+        tab.show_results("/w".into(), entries, "*.rs".into(), 7, false);
+        assert!(tab.is_results());
+        assert_eq!(tab.title(), "검색: *.rs");
+        assert_eq!(
+            row_names(&tab),
+            ["..", "a.rs", &rel("src/b.rs").to_string_lossy()]
+        );
+        assert_eq!(tab.parent_target(), Some(("/w".into(), None)));
+        tab.set_cursor(2);
+        assert_eq!(tab.operation_names(), [rel("src/b.rs")]);
+        assert_eq!(tab.result_names().len(), 2);
+        // A folder selected with things inside it: only the folder.
+        tab.toggle_row(1);
+        tab.toggle_row(2);
+        assert_eq!(tab.operation_names(), [rel("a.rs"), rel("src/b.rs")]);
+        assert_eq!(
+            outermost(vec![rel("src"), rel("src/b.rs"), rel("a.rs")]),
+            [rel("src"), rel("a.rs")]
+        );
+        assert_eq!(
+            clashing_name(&["/w/x/A.txt".into(), "/w/y/a.txt".into()]),
+            Some("a.txt".into())
+        );
+        assert_eq!(
+            clashing_name(&["/w/x/a.txt".into(), "/w/b.txt".into()]),
+            None
+        );
+        // Hidden hits stay with hidden files off.
+        let hidden = Entry {
+            hidden: true,
+            ..entry(".h.rs", EntryKind::File, false, 1)
+        };
+        tab.show_results("/w".into(), vec![hidden], "*.rs".into(), 9, false);
+        assert_eq!(row_names(&tab), ["..", ".h.rs"]);
+        tab.set_show_hidden(false);
+        assert_eq!(row_names(&tab), ["..", ".h.rs"]);
+        tab.navigate("/w".into(), None, 10);
+        assert!(!tab.is_results());
+        assert_eq!(tab.title(), "w");
     }
 
     #[test]

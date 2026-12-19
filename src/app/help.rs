@@ -62,6 +62,7 @@ pub fn sections(is_mac: bool) -> Vec<Section> {
                     "이름 여러 개 바꾸기",
                 ),
                 (k("F7 / {C}+Shift+N"), "새 폴더"),
+                (k("{A}+F7 / {C}+F"), "파일 검색"),
                 (
                     if is_mac {
                         k("F8 / Delete / {C}+Backspace")

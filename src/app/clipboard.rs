@@ -41,7 +41,10 @@ impl FileClip {
 
     /// Why pasting into `dest` cannot work, if it cannot.
     pub fn paste_problem(&self, dest: &Path) -> Option<&'static str> {
-        (self.parent == dest).then_some(match self.kind {
+        // Items of a search result list are named by their path from the
+        // list's root: compare each one's real folder.
+        let all_here = self.sources().iter().all(|s| s.parent() == Some(dest));
+        all_here.then_some(match self.kind {
             Kind::Copy => "원본과 같은 폴더에는 붙여넣을 수 없습니다",
             Kind::Move => "이미 이 폴더에 있습니다",
         })
@@ -118,6 +121,11 @@ mod tests {
         let clip = FileClip::new(Kind::Copy, "/a".into(), names(&["x"]));
         assert!(clip.paste_problem(Path::new("/a")).is_some());
         assert!(clip.paste_problem(Path::new("/b")).is_none());
+        // From a search result list: names are paths below its root.
+        let sub = Path::new("sub").join("b.rs").into_os_string();
+        let fed = FileClip::new(Kind::Move, "/a".into(), vec![sub]);
+        assert!(fed.paste_problem(Path::new("/a")).is_none());
+        assert!(fed.paste_problem(&Path::new("/a").join("sub")).is_some());
         assert_eq!(clip.hint(false), "복사 1개 항목 — 붙여넣을 폴더에서 Ctrl+V");
     }
 

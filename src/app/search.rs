@@ -1,0 +1,665 @@
+//! `Alt+F7` / `Cmd/Ctrl+F` file search window: query fields, live results
+//! (이름 | 폴더 | 크기 | 수정일) and a stop button. The walk is
+//! `crate::filesystem::search`, run on a thread this window owns; the app
+//! acts on what the window reports ([`Event`]).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, channel};
+use std::thread;
+
+use eframe::egui::{self, Align2, Color32, Key, Modifiers, Rect, Sense, TextStyle, Vec2};
+
+use super::theme::Palette;
+use crate::filesystem::listing::Entry;
+use crate::filesystem::search::{self, Compiled, Hit, KindFilter, Query, Summary};
+use crate::filesystem::{format, name, path_input};
+use crate::platform;
+
+/// What the window asks the app to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// Show this entry in the active pane (its folder, cursor on it).
+    Go(PathBuf),
+    /// `F3` on a result file.
+    Preview(PathBuf),
+    /// `F4` on a result file.
+    External(PathBuf),
+    /// The results as a list in a new tab of the active pane.
+    Feed,
+}
+
+/// The query fields as typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Form {
+    pub root: String,
+    pub name: String,
+    pub name_regex: bool,
+    pub name_case: bool,
+    pub content: String,
+    pub content_regex: bool,
+    pub content_case: bool,
+    pub subfolders: bool,
+    /// Empty: no limit.
+    pub depth: String,
+    pub hidden: bool,
+    pub kind: KindFilter,
+    pub min_size: String,
+    pub max_size: String,
+    pub after: String,
+    pub before: String,
+}
+
+impl Form {
+    pub fn new(root: &Path, hidden: bool) -> Self {
+        Self {
+            root: name::display(root.as_os_str()),
+            name: String::new(),
+            name_regex: false,
+            name_case: false,
+            content: String::new(),
+            content_regex: false,
+            content_case: false,
+            subfolders: true,
+            depth: String::new(),
+            hidden,
+            kind: KindFilter::Any,
+            min_size: String::new(),
+            max_size: String::new(),
+            after: String::new(),
+            before: String::new(),
+        }
+    }
+
+    /// The query, or what is wrong with a field. `root` is the start
+    /// folder as typed (kept as given: the path field is the only source).
+    pub fn query(&self, root: PathBuf) -> Result<Compiled, String> {
+        let depth = if !self.subfolders {
+            Some(0)
+        } else if self.depth.trim().is_empty() {
+            None
+        } else {
+            Some(
+                self.depth
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| "깊이는 0 이상의 정수로 쓰세요".to_string())?,
+            )
+        };
+        let size =
+            |t: &str| search::parse_size(t).map_err(|_| format!("크기를 읽을 수 없습니다: {t}"));
+        let day = |t: &str, next| {
+            search::parse_day(t, next).map_err(|_| format!("날짜는 YYYY-MM-DD로 쓰세요: {t}"))
+        };
+        let q = Query {
+            root,
+            name: self.name.clone(),
+            name_regex: self.name_regex,
+            name_case: self.name_case,
+            content: self.content.clone(),
+            content_regex: self.content_regex,
+            content_case: self.content_case,
+            depth,
+            hidden: self.hidden,
+            kind: self.kind,
+            min_size: size(&self.min_size)?,
+            max_size: size(&self.max_size)?,
+            after: day(&self.after, false)?,
+            before: day(&self.before, true)?,
+        };
+        Compiled::new(q).map_err(|e| e.to_string())
+    }
+
+    /// Short text for the result tab: what was searched for.
+    pub fn label(&self) -> String {
+        match (self.name.trim(), self.content.is_empty()) {
+            ("", true) => "*".into(),
+            ("", false) => format!("\"{}\"", self.content),
+            (n, true) => n.into(),
+            (n, false) => format!("{n} \"{}\"", self.content),
+        }
+    }
+}
+
+enum Msg {
+    Event(search::Event),
+    Done(Summary),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum State {
+    Idle,
+    /// In this folder now.
+    Running(PathBuf),
+    Done(Summary),
+    /// The query could not start.
+    Error(String),
+}
+
+pub struct SearchWindow {
+    pub form: Form,
+    /// Root and label of the shown results (the search that made them).
+    pub root: PathBuf,
+    pub label: String,
+    pub hits: Vec<Hit>,
+    /// The start folder the window opened with and its field text: a
+    /// field still starting with that text resolves from the real path
+    /// (names that do not survive display conversion stay exact).
+    anchor: (String, PathBuf),
+    pub cursor: Option<usize>,
+    pub state: State,
+    cancel: Option<Arc<AtomicBool>>,
+    rx: Option<Receiver<Msg>>,
+    pub close: bool,
+    pub focus: bool,
+    /// Put the keyboard in the name field (on open).
+    focus_name: bool,
+    scroll_to_cursor: bool,
+    viewport: egui::ViewportId,
+}
+
+impl SearchWindow {
+    pub fn new(root: &Path, hidden: bool) -> Self {
+        Self {
+            form: Form::new(root, hidden),
+            anchor: (name::display(root.as_os_str()), root.to_path_buf()),
+            root: root.to_path_buf(),
+            label: String::new(),
+            hits: Vec::new(),
+            cursor: None,
+            state: State::Idle,
+            cancel: None,
+            rx: None,
+            close: false,
+            focus: true,
+            scroll_to_cursor: false,
+            focus_name: true,
+            viewport: egui::ViewportId::from_hash_of("file-search"),
+        }
+    }
+
+    pub fn running(&self) -> bool {
+        matches!(self.state, State::Running(_))
+    }
+
+    /// Starts a search with the form's query (stopping one running).
+    pub fn start(&mut self, ctx: &egui::Context) {
+        self.stop();
+        let (text, path) = &self.anchor;
+        let root = path_input::expand_anchored(
+            &self.form.root,
+            Some((text, path)),
+            path,
+            super::home_dir().as_deref(),
+            super::env_var,
+        );
+        if !root.is_dir() {
+            self.state = State::Error("시작 폴더가 없거나 폴더가 아닙니다".into());
+            return;
+        }
+        let compiled = match self.form.query(root.clone()) {
+            Ok(c) => c,
+            Err(e) => {
+                self.state = State::Error(e);
+                return;
+            }
+        };
+        self.root = root.clone();
+        self.label = self.form.label();
+        self.hits.clear();
+        self.cursor = None;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = channel();
+        let flag = cancel.clone();
+        let ctx = ctx.clone();
+        let spawned = thread::Builder::new()
+            .name("file-search".into())
+            .spawn(move || {
+                let summary = search::search(&compiled, &flag, |e| {
+                    let _ = tx.send(Msg::Event(e));
+                    ctx.request_repaint();
+                });
+                let _ = tx.send(Msg::Done(summary));
+                ctx.request_repaint();
+            });
+        if spawned.is_err() {
+            self.state = State::Error("검색을 시작하지 못했습니다".into());
+            return;
+        }
+        self.cancel = Some(cancel);
+        self.rx = Some(rx);
+        self.state = State::Running(root);
+    }
+
+    /// Asks a running search to stop; its last message ends it.
+    pub fn stop(&mut self) {
+        if let Some(c) = &self.cancel {
+            c.store(true, Ordering::Relaxed);
+        }
+        // A new search must not take the old one's messages.
+        if self.running() {
+            self.rx = None;
+            self.cancel = None;
+            self.state = State::Done(Summary {
+                cancelled: true,
+                ..Summary::default()
+            });
+        }
+    }
+
+    /// Takes what the search thread sent since the last frame.
+    pub fn poll(&mut self) {
+        let Some(rx) = &self.rx else {
+            return;
+        };
+        let mut done = None;
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                Msg::Event(search::Event::Hit(h)) => self.hits.push(h),
+                Msg::Event(search::Event::Folder(f)) => self.state = State::Running(f),
+                Msg::Done(s) => done = Some(s),
+            }
+        }
+        if let Some(s) = done {
+            self.state = State::Done(s);
+            self.rx = None;
+            self.cancel = None;
+        }
+    }
+
+    pub fn hit_path(&self, i: usize) -> Option<PathBuf> {
+        self.hits.get(i).map(|h| self.root.join(&h.rel))
+    }
+
+    /// The results as list entries named by their path from the root.
+    pub fn entries(&self) -> Vec<Entry> {
+        self.hits
+            .iter()
+            .map(|h| Entry {
+                name: h.rel.clone().into_os_string(),
+                ..h.entry.clone()
+            })
+            .collect()
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context, pal: &Palette) -> Option<Event> {
+        self.poll();
+        if std::mem::take(&mut self.focus) {
+            ctx.send_viewport_cmd_to(self.viewport, egui::ViewportCommand::Focus);
+        }
+        let title = "파일 검색";
+        let builder = egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_inner_size([900.0, 640.0])
+            .with_min_inner_size([600.0, 400.0]);
+        let mut event = None;
+        ctx.show_viewport_immediate(self.viewport, builder, |ctx, class| {
+            if class == egui::ViewportClass::Embedded {
+                let mut open = true;
+                egui::Window::new(title)
+                    .id(egui::Id::new("file-search-embedded"))
+                    .open(&mut open)
+                    .default_size([780.0, 540.0])
+                    .show(ctx, |ui| event = self.body(ui, pal));
+                self.close |= !open;
+                return;
+            }
+            if ctx.input(|i| i.viewport().close_requested()) {
+                self.close = true;
+            }
+            let typing = ctx.memory(|m| m.focused().is_some());
+            if !typing && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.close = true;
+            }
+            egui::CentralPanel::default().show(ctx, |ui| event = self.body(ui, pal));
+        });
+        if self.close {
+            self.stop();
+        }
+        event
+    }
+
+    fn body(&mut self, ui: &mut egui::Ui, pal: &Palette) -> Option<Event> {
+        let mut start = self.fields(ui);
+        ui.separator();
+        let mut event = None;
+        ui.horizontal(|ui| {
+            if self.running() {
+                if ui.button("중지").clicked() {
+                    self.stop();
+                }
+            } else if ui.button("검색 (Enter)").clicked() {
+                start = true;
+            }
+            let can_feed = !self.running() && !self.hits.is_empty();
+            if ui
+                .add_enabled(can_feed, egui::Button::new("목록으로 (새 탭)"))
+                .on_hover_text("결과를 활성 pane의 새 탭에 목록으로 엽니다")
+                .clicked()
+            {
+                event = Some(Event::Feed);
+            }
+            ui.label(self.status_text());
+        });
+        if start {
+            self.start(ui.ctx());
+        }
+        // The Enter that started the search (from a field) is not also a
+        // result key: the field let go of focus this frame.
+        let keys = if start { None } else { self.keys(ui) };
+        if let Some(e) = keys {
+            event = Some(e);
+        }
+        if let Some(e) = self.table(ui, pal) {
+            event = Some(e);
+        }
+        event
+    }
+
+    fn status_text(&self) -> String {
+        let n = self.hits.len();
+        match &self.state {
+            State::Idle => String::new(),
+            State::Running(dir) => format!("{n}개 찾음 — {}", name::display(dir.as_os_str())),
+            State::Done(s) => {
+                let mut t = if s.cancelled {
+                    format!("중지됨: {n}개")
+                } else {
+                    format!("완료: {n}개 (폴더 {}개)", s.folders)
+                };
+                if s.unreadable > 0 {
+                    t.push_str(&format!(", 읽지 못함 {}개", s.unreadable));
+                }
+                t
+            }
+            State::Error(e) => e.clone(),
+        }
+    }
+
+    /// The fields; `true` when Enter was pressed in one.
+    fn fields(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut enter = false;
+        let focus_name = std::mem::take(&mut self.focus_name);
+        let f = &mut self.form;
+        let mut line = |ui: &mut egui::Ui, text: &mut String, width: f32, hint: &str| {
+            let r = ui.add(
+                egui::TextEdit::singleline(text)
+                    .desired_width(width)
+                    .hint_text(hint),
+            );
+            enter |= r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            r
+        };
+        egui::Grid::new("file-search-fields")
+            .num_columns(2)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("시작 폴더");
+                line(ui, &mut f.root, 520.0, "");
+                ui.end_row();
+
+                ui.label("이름");
+                ui.horizontal(|ui| {
+                    let r = line(ui, &mut f.name, 300.0, "*.rs;*.toml (비우면 모두)");
+                    if focus_name {
+                        r.request_focus();
+                    }
+                    ui.checkbox(&mut f.name_regex, "정규식");
+                    ui.checkbox(&mut f.name_case, "대소문자 구분");
+                });
+                ui.end_row();
+
+                ui.label("내용");
+                ui.horizontal(|ui| {
+                    line(ui, &mut f.content, 300.0, "파일 안의 글자 (비우면 안 찾음)");
+                    ui.checkbox(&mut f.content_regex, "정규식");
+                    ui.checkbox(&mut f.content_case, "대소문자 구분");
+                });
+                ui.end_row();
+
+                ui.label("범위");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut f.subfolders, "하위 폴더");
+                    ui.add_enabled_ui(f.subfolders, |ui| {
+                        ui.label("깊이");
+                        line(ui, &mut f.depth, 40.0, "모두");
+                    });
+                    ui.checkbox(&mut f.hidden, "숨김 포함");
+                    ui.separator();
+                    ui.radio_value(&mut f.kind, KindFilter::Any, "모두");
+                    ui.radio_value(&mut f.kind, KindFilter::Files, "파일만");
+                    ui.radio_value(&mut f.kind, KindFilter::Folders, "폴더만");
+                });
+                ui.end_row();
+
+                ui.label("크기");
+                ui.horizontal(|ui| {
+                    line(ui, &mut f.min_size, 80.0, "예: 10K");
+                    ui.label("~");
+                    line(ui, &mut f.max_size, 80.0, "예: 2M");
+                    ui.separator();
+                    ui.label("수정일");
+                    line(ui, &mut f.after, 100.0, "YYYY-MM-DD");
+                    ui.label("~");
+                    line(ui, &mut f.before, 100.0, "YYYY-MM-DD");
+                });
+                ui.end_row();
+            });
+        enter
+    }
+
+    /// Result keys while no field has focus.
+    fn keys(&mut self, ui: &egui::Ui) -> Option<Event> {
+        if ui.ctx().memory(|m| m.focused().is_some()) || self.hits.is_empty() {
+            return None;
+        }
+        let last = self.hits.len() - 1;
+        let (down, up, enter, f3, f4) = ui.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::NONE, Key::ArrowDown),
+                i.consume_key(Modifiers::NONE, Key::ArrowUp),
+                i.consume_key(Modifiers::NONE, Key::Enter),
+                i.consume_key(Modifiers::NONE, Key::F3),
+                i.consume_key(Modifiers::NONE, Key::F4),
+            )
+        });
+        if down || up {
+            self.cursor = Some(match self.cursor {
+                None => 0,
+                Some(c) if down => (c + 1).min(last),
+                Some(c) => c.saturating_sub(1),
+            });
+            self.scroll_to_cursor = true;
+        }
+        let c = self.cursor?;
+        let path = self.hit_path(c)?;
+        let is_dir = self.hits[c].entry.is_dir();
+        if enter {
+            Some(Event::Go(path))
+        } else if (f3 || f4) && is_dir {
+            None
+        } else if f3 {
+            Some(Event::Preview(path))
+        } else if f4 {
+            Some(Event::External(path))
+        } else {
+            None
+        }
+    }
+
+    fn table(&mut self, ui: &mut egui::Ui, pal: &Palette) -> Option<Event> {
+        let row_h = ui.text_style_height(&TextStyle::Body) + 6.0;
+        let font = TextStyle::Body.resolve(ui.style());
+        let width = ui.available_width();
+        let cols = [width * 0.34, width * 0.36, width * 0.12, width * 0.18];
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::hover());
+        ui.painter().rect_filled(rect, 0.0, pal.header_bg);
+        let mut x = rect.left();
+        for (w, label) in cols.iter().zip(["이름", "폴더", "크기", "수정일"]) {
+            let cell = Rect::from_min_size(egui::pos2(x, rect.top()), Vec2::new(*w, row_h));
+            cell_text(ui, cell, label, &font, pal.weak_fg, false);
+            x += w;
+        }
+        let mut event = None;
+        let scroll_to = std::mem::take(&mut self.scroll_to_cursor)
+            .then_some(self.cursor)
+            .flatten();
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let mut area = egui::ScrollArea::vertical().auto_shrink(false);
+        if let Some(c) = scroll_to {
+            // Keep the cursor row in view: scroll so it is roughly in sight.
+            let top = c as f32 * row_h;
+            let view_h = ui.available_height().max(row_h);
+            let offset = ui
+                .ctx()
+                .data(|d| d.get_temp::<f32>(ui.id().with("search-offset")))
+                .unwrap_or(0.0);
+            if top < offset || top + row_h > offset + view_h - row_h {
+                area = area.vertical_scroll_offset((top - view_h / 2.0).max(0.0));
+            }
+        }
+        let out = area.show_rows(ui, row_h, self.hits.len(), |ui, range| {
+            for i in range {
+                let h = &self.hits[i];
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::click());
+                if self.cursor == Some(i) {
+                    ui.painter().rect_filled(rect, 0.0, pal.cursor_bg);
+                } else if i % 2 == 1 {
+                    ui.painter().rect_filled(rect, 0.0, pal.stripe_bg);
+                }
+                let folder = h
+                    .rel
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| name::display(p.as_os_str()))
+                    .unwrap_or_else(|| ".".into());
+                let size = match h.entry.size {
+                    _ if h.entry.is_dir() => "<DIR>".to_string(),
+                    Some(s) => format::size(s, platform::SIZE_UNIT_BASE),
+                    None => String::new(),
+                };
+                let date = h.entry.modified.map(format::modified).unwrap_or_default();
+                let fg = if self.cursor == Some(i) {
+                    pal.cursor_fg
+                } else {
+                    pal.text_fg
+                };
+                let texts = [name::display(&h.entry.name), folder, size, date];
+                let mut x = rect.left();
+                for (k, (w, text)) in cols.iter().zip(texts).enumerate() {
+                    let cell = Rect::from_min_size(egui::pos2(x, rect.top()), Vec2::new(*w, row_h));
+                    cell_text(ui, cell, &text, &font, fg, k == 2);
+                    x += w;
+                }
+                let resp = match h.line {
+                    Some(line) => resp.on_hover_text(format!("{line}번째 줄에서 찾음")),
+                    None => resp,
+                };
+                if resp.clicked() {
+                    self.cursor = Some(i);
+                }
+                if resp.double_clicked() {
+                    event = Some(Event::Go(self.root.join(&h.rel)));
+                }
+            }
+        });
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(ui.id().with("search-offset"), out.state.offset.y));
+        if self.hits.is_empty() && matches!(self.state, State::Done(_)) {
+            ui.weak("찾은 항목이 없습니다");
+        }
+        event
+    }
+}
+
+fn cell_text(
+    ui: &egui::Ui,
+    cell: Rect,
+    text: &str,
+    font: &egui::FontId,
+    color: Color32,
+    right: bool,
+) {
+    let inner = cell.shrink2(Vec2::new(6.0, 0.0));
+    let (pos, align) = if right {
+        (inner.right_center(), Align2::RIGHT_CENTER)
+    } else {
+        (inner.left_center(), Align2::LEFT_CENTER)
+    };
+    ui.painter()
+        .with_clip_rect(inner)
+        .text(pos, align, text, font.clone(), color);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{Duration, Instant};
+    use tempfile::TempDir;
+
+    #[test]
+    fn form_checks_fields() {
+        let mut f = Form::new(Path::new("/x"), false);
+        assert!(f.query("/x".into()).is_ok());
+        f.depth = "a".into();
+        assert!(f.query("/x".into()).is_err());
+        f.subfolders = false;
+        // Depth is not used without subfolders.
+        assert_eq!(f.query("/x".into()).unwrap().query().depth, Some(0));
+        f.min_size = "zz".into();
+        assert!(f.query("/x".into()).unwrap_err().contains("크기"));
+        f.min_size.clear();
+        f.before = "2026/1/1".into();
+        assert!(f.query("/x".into()).unwrap_err().contains("날짜"));
+        f.before.clear();
+        f.name = "(".into();
+        f.name_regex = true;
+        assert!(f.query("/x".into()).unwrap_err().starts_with("이름"));
+        f.name = "*.rs".into();
+        f.name_regex = false;
+        f.content = "fn".into();
+        assert_eq!(f.label(), "*.rs \"fn\"");
+    }
+
+    /// A real search on a thread: results arrive, the window lists them
+    /// as entries named by path, and every frame draws.
+    #[test]
+    fn search_runs_and_feeds() {
+        let t = TempDir::new().unwrap();
+        fs::create_dir(t.path().join("sub")).unwrap();
+        fs::write(t.path().join("a.rs"), "x").unwrap();
+        fs::write(t.path().join("sub/b.rs"), "x").unwrap();
+        let ctx = egui::Context::default();
+        let pal = Palette::for_visuals(&ctx.style().visuals);
+        let mut w = SearchWindow::new(t.path(), false);
+        w.form.name = "*.rs".into();
+        w.start(&ctx);
+        let until = Instant::now() + Duration::from_secs(10);
+        while w.running() && Instant::now() < until {
+            w.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(w.state, State::Done(Summary { folders: 2, .. })));
+        let names: Vec<_> = w.entries().into_iter().map(|e| e.name).collect();
+        assert_eq!(
+            names,
+            [
+                PathBuf::from("a.rs").into_os_string(),
+                Path::new("sub").join("b.rs").into_os_string()
+            ]
+        );
+        assert_eq!(w.hit_path(1), Some(t.path().join("sub").join("b.rs")));
+        w.cursor = Some(1);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                assert_eq!(w.body(ui, &pal), None);
+            });
+        });
+        // A missing start folder is an error, not a search.
+        w.form.root = t.path().join("none").to_string_lossy().into_owned();
+        w.start(&ctx);
+        assert!(matches!(w.state, State::Error(_)));
+    }
+}

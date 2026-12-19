@@ -164,6 +164,25 @@ pub fn decode(bytes: &[u8], truncated: bool) -> Option<(String, &'static str)> {
     Some((text.into_owned(), enc.name()))
 }
 
+/// Encoding of a file from its first bytes (`head`), as [`decode`] picks
+/// it, or `None` for binary data. `whole`: `head` is the whole file.
+pub fn detect(head: &[u8], whole: bool) -> Option<&'static Encoding> {
+    if let Some((enc, _)) = Encoding::for_bom(head) {
+        return Some(enc);
+    }
+    if head[..head.len().min(BINARY_PROBE)].contains(&0) {
+        return None;
+    }
+    match std::str::from_utf8(head) {
+        Ok(_) => return Some(encoding_rs::UTF_8),
+        Err(e) if !whole && e.error_len().is_none() => return Some(encoding_rs::UTF_8),
+        Err(_) => {}
+    }
+    let mut detector = EncodingDetector::new(Iso2022JpDetection::Deny);
+    detector.feed(head, whole);
+    Some(detector.guess(None, Utf8Detection::Deny))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

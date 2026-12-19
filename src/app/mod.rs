@@ -26,6 +26,7 @@ mod properties;
 mod quick_search;
 mod rename;
 mod saver;
+mod search;
 mod sidebar;
 mod status;
 mod tab_bar;
@@ -174,6 +175,8 @@ pub struct RustPaneApp {
     external_ask: Option<ExternalAsk>,
     /// `Ctrl+M` window (one at a time).
     rename_window: Option<multi_rename::RenameWindow>,
+    /// `Alt+F7` file search window (one).
+    search_window: Option<search::SearchWindow>,
     /// Steps of the last multi rename, for its undo (this run only).
     last_rename: Option<Vec<filesystem::multi_rename::Step>>,
     /// Cursor row on screen per pane, from the last frame.
@@ -316,6 +319,7 @@ impl RustPaneApp {
             previews: Vec::new(),
             external_ask: None,
             rename_window: None,
+            search_window: None,
             last_rename: None,
             cursor_rect: [None, None],
             trash_failed: None,
@@ -765,7 +769,13 @@ impl RustPaneApp {
         let tab = self.panes[pane].tab_mut();
         tab.refresh(generation);
         let path = tab.path.clone();
-        self.loader.spawn(ctx, target, generation, path, true);
+        if tab.is_results() {
+            // Its entries again; files new in those folders stay out.
+            let names = tab.result_names();
+            self.loader.spawn_list(ctx, target, generation, path, names);
+        } else {
+            self.loader.spawn(ctx, target, generation, path, true);
+        }
     }
 
     fn receive_background(&mut self, ctx: &egui::Context) {
@@ -799,7 +809,10 @@ impl RustPaneApp {
                 let done: Vec<OsString> = report
                     .done
                     .iter()
-                    .filter_map(|p| p.file_name().map(Into::into))
+                    // As the list names them: a search result list by the
+                    // path from its root.
+                    .filter_map(|p| p.strip_prefix(&stamp.path).ok())
+                    .map(|rel| rel.as_os_str().to_os_string())
                     .collect();
                 tab.deselect(&done);
                 if task.kind.removes_sources() {
@@ -974,14 +987,62 @@ impl RustPaneApp {
 
     /// `F5`/`F6`: confirm dialog for the selection (or cursor entry) of
     /// the active pane into the other pane's folder.
+    /// A search result list is no folder to put files in: `true` (with a
+    /// notice) when `pane` shows one.
+    fn refuse_into_results(&mut self, pane: usize) -> bool {
+        let refuse = self.panes[pane].tab().is_results();
+        if refuse {
+            self.notice = Some(Notice {
+                text: "검색 결과 목록에는 넣을 수 없습니다 (폴더로 가서 하세요)".into(),
+                error: true,
+            });
+        }
+        refuse
+    }
+
+    /// Renaming in a search result list is not there yet: `true` (with a
+    /// notice) when `pane` shows one.
+    fn refuse_rename_in_results(&mut self, pane: usize) -> bool {
+        let refuse = self.panes[pane].tab().is_results();
+        if refuse {
+            self.notice = Some(Notice {
+                text: "검색 결과 목록에서는 이름을 바꿀 수 없습니다 (원래 폴더에서 하세요)".into(),
+                error: true,
+            });
+        }
+        refuse
+    }
+
+    /// Sources that would land on one name in the target (items of a
+    /// search result list from different folders): `true` with a notice.
+    fn refuse_clash(&mut self, sources: &[PathBuf]) -> bool {
+        let Some(clash) = pane::clashing_name(sources) else {
+            return false;
+        };
+        self.notice = Some(Notice {
+            text: format!(
+                "같은 이름이 둘 이상입니다: {} (한 폴더에 넣을 수 없습니다)",
+                name::display(&clash)
+            ),
+            error: true,
+        });
+        true
+    }
+
     fn begin_transfer(&mut self, kind: Kind) {
         let p = self.active;
+        if self.refuse_into_results(1 - p) {
+            return;
+        }
         let tab = self.panes[p].tab();
         let names = tab.operation_names();
         if names.is_empty() {
             return;
         }
-        let sources = names.iter().map(|n| tab.path.join(n)).collect();
+        let sources: Vec<PathBuf> = names.iter().map(|n| tab.path.join(n)).collect();
+        if self.refuse_clash(&sources) {
+            return;
+        }
         let dest = self.panes[1 - p].tab().path.clone();
         self.confirm = Some(Confirm::new(kind, sources, Some(self.stamp(p)), dest));
     }
@@ -998,6 +1059,9 @@ impl RustPaneApp {
 
     /// Rows dragged from the other pane onto `pane`. Shift at release = move.
     fn drop_files(&mut self, ctx: &egui::Context, pane: usize, files: DragFiles) {
+        if self.refuse_into_results(pane) {
+            return;
+        }
         let from = (0..2).find(|&q| egui::Id::new(("pane", q)) == files.from);
         let kind = if ctx.input(|i| i.modifiers.shift) {
             Kind::Move
@@ -1006,6 +1070,9 @@ impl RustPaneApp {
         };
         let stamp = from.map(|q| self.stamp(q));
         let dest = self.panes[pane].tab().path.clone();
+        if self.refuse_clash(&files.paths) {
+            return;
+        }
         self.confirm = Some(Confirm::new(kind, files.paths, stamp, dest));
     }
 
@@ -1037,6 +1104,9 @@ impl RustPaneApp {
         let pane = pos
             .and_then(|pos| (0..2).find(|&q| self.list_rect[q].contains(pos)))
             .unwrap_or(self.active);
+        if self.refuse_into_results(pane) {
+            return;
+        }
         let dest = self.panes[pane].tab().path.clone();
         self.confirm = Some(Confirm::new(Kind::Copy, paths, None, dest));
     }
@@ -1619,7 +1689,12 @@ impl RustPaneApp {
             }
             Action::Preview => self.open_preview(ctx, p),
             Action::OpenExternal => self.open_external(ctx, p),
-            Action::MultiRename => self.open_multi_rename(p),
+            Action::Search => self.open_search(p),
+            Action::MultiRename => {
+                if !self.refuse_rename_in_results(p) {
+                    self.open_multi_rename(p);
+                }
+            }
             Action::RecentList => {
                 let items: Vec<_> = self.panes[p]
                     .history
@@ -1655,8 +1730,16 @@ impl RustPaneApp {
             Action::Help => self.help_open = true,
             Action::CopyFiles => self.begin_transfer(Kind::Copy),
             Action::MoveFiles => self.begin_transfer(Kind::Move),
-            Action::Rename => self.begin_rename(p),
-            Action::NewFolder => self.new_folder = Some(NewFolder::new(p)),
+            Action::Rename => {
+                if !self.refuse_rename_in_results(p) {
+                    self.begin_rename(p);
+                }
+            }
+            Action::NewFolder => {
+                if !self.refuse_into_results(p) {
+                    self.new_folder = Some(NewFolder::new(p));
+                }
+            }
             Action::Jobs => {
                 if self.tasks.waiting().is_some() {
                     self.conflict_open = true;
@@ -1741,6 +1824,9 @@ impl RustPaneApp {
         let Some(clip) = self.clipboard.clone() else {
             return;
         };
+        if self.refuse_into_results(self.active) {
+            return;
+        }
         let dest = self.panes[self.active].tab().path.clone();
         if let Some(problem) = clip.paste_problem(&dest) {
             self.notice = Some(Notice {
@@ -1756,6 +1842,9 @@ impl RustPaneApp {
             .find(|&q| self.panes[q].tab().path == clip.parent)
             .map(|q| self.stamp(q));
         let sources = clip.sources();
+        if self.refuse_clash(&sources) {
+            return;
+        }
         let spec = JobSpec::Transfer {
             kind: clip.kind,
             sources: sources.clone(),
@@ -2138,6 +2227,11 @@ impl RustPaneApp {
             return;
         }
         let path = tab.path.join(&entry.name);
+        self.preview_path(ctx, path);
+    }
+
+    /// Preview window for the file `path` (brought to the front if open).
+    fn preview_path(&mut self, ctx: &egui::Context, path: PathBuf) {
         if let Some(w) = self.previews.iter_mut().find(|w| w.path == path) {
             w.focus = true;
             return;
@@ -2170,6 +2264,11 @@ impl RustPaneApp {
         }
         let files = tab.file_paths(&names);
         let skipped = names.len() - files.len();
+        self.open_files_external(ctx, files, skipped);
+    }
+
+    /// `files` in their external apps; `skipped` folders were left out.
+    fn open_files_external(&mut self, ctx: &egui::Context, files: Vec<PathBuf>, skipped: usize) {
         if files.is_empty() {
             self.notice = Some(Notice {
                 text: "폴더는 외부 앱으로 열 수 없습니다".into(),
@@ -2213,6 +2312,61 @@ impl RustPaneApp {
                 ctx.request_repaint();
             }
         });
+    }
+
+    /// `Alt+F7`, `Cmd/Ctrl+F`: the search window, starting in pane `p`'s
+    /// folder; brought to the front if open.
+    fn open_search(&mut self, p: usize) {
+        if let Some(w) = self.search_window.as_mut() {
+            w.focus = true;
+            return;
+        }
+        let root = self.panes[p].tab().path.clone();
+        self.search_window = Some(search::SearchWindow::new(&root, self.show_hidden));
+    }
+
+    fn search_window(&mut self, ctx: &egui::Context, pal: &Palette) {
+        let Some(w) = self.search_window.as_mut() else {
+            return;
+        };
+        let event = w.show(ctx, pal);
+        if w.close {
+            self.search_window = None;
+        }
+        match event {
+            None => {}
+            Some(search::Event::Go(path)) => {
+                let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+                    return;
+                };
+                let (dir, name) = (dir.to_path_buf(), name.to_os_string());
+                let p = self.active;
+                self.leave_tab(ctx, p);
+                self.go(ctx, p, dir, Some(name));
+                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+            }
+            Some(search::Event::Preview(path)) => self.preview_path(ctx, path),
+            Some(search::Event::External(path)) => self.open_files_external(ctx, vec![path], 0),
+            Some(search::Event::Feed) => self.feed_results(ctx),
+        }
+    }
+
+    /// The search results in a new tab of the active pane.
+    fn feed_results(&mut self, ctx: &egui::Context) {
+        let Some(w) = self.search_window.as_ref() else {
+            return;
+        };
+        let (root, entries, label) = (w.root.clone(), w.entries(), w.label.clone());
+        let p = self.active;
+        self.leave_tab(ctx, p);
+        let sort = self.panes[p].tab().sort;
+        self.panes[p].open_tab(root.clone(), sort);
+        let generation = self.loader.next_generation();
+        let show_hidden = self.show_hidden;
+        self.panes[p]
+            .tab_mut()
+            .show_results(root, entries, label, generation, show_hidden);
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
     }
 
     /// `Ctrl+M`: the window for the selection (or cursor entry) of pane
@@ -2964,6 +3118,7 @@ impl eframe::App for RustPaneApp {
         }
         self.previews.retain(|w| !w.close);
         self.multi_rename_window(ctx, &pal);
+        self.search_window(ctx, &pal);
 
         self.track_window(ctx);
         self.save_settings();

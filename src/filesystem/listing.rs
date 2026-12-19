@@ -84,7 +84,61 @@ pub fn list_dir(path: &Path) -> io::Result<Listing> {
     })
 }
 
-fn read_entry(dir_entry: &fs::DirEntry) -> Entry {
+/// The entries `names` (paths from `root`, as a search result list keeps
+/// them) as they are now; ones gone since are left out. For refreshing a
+/// search result list: only the names given, never the folder's others.
+pub fn stat_entries(root: &Path, names: &[OsString]) -> Listing {
+    let mut entries = Vec::new();
+    for rel in names {
+        let path = root.join(rel);
+        let link_meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            // Cannot look now (permission, network): kept with unknown
+            // size and date, as a listing keeps such an entry.
+            Err(_) => {
+                let own_name = path.file_name().unwrap_or(rel.as_os_str());
+                entries.push(Entry {
+                    hidden: platform::is_hidden(own_name, None),
+                    name: rel.clone(),
+                    kind: EntryKind::File,
+                    is_symlink: false,
+                    size: None,
+                    modified: None,
+                });
+                continue;
+            }
+        };
+        let is_symlink = link_meta.file_type().is_symlink();
+        let target_meta = if is_symlink {
+            fs::metadata(&path).ok()
+        } else {
+            None
+        };
+        let meta = target_meta.as_ref().unwrap_or(&link_meta);
+        let kind = if meta.is_dir() {
+            EntryKind::Dir
+        } else {
+            EntryKind::File
+        };
+        let own_name = path.file_name().unwrap_or(rel.as_os_str());
+        entries.push(Entry {
+            hidden: platform::is_hidden(own_name, Some(&link_meta)),
+            size: (kind == EntryKind::File).then_some(meta.len()),
+            modified: meta.modified().ok(),
+            name: rel.clone(),
+            kind,
+            is_symlink,
+        });
+    }
+    Listing {
+        path: root.to_path_buf(),
+        entries,
+        skipped: 0,
+    }
+}
+
+pub(crate) fn read_entry(dir_entry: &fs::DirEntry) -> Entry {
     let name = dir_entry.file_name();
     // Does not follow symbolic links (lstat on Unix; cheap on Windows,
     // where it comes from the directory enumeration).
@@ -137,6 +191,25 @@ pub fn is_existing_dir(path: &Path) -> bool {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn stat_entries_keeps_paths_and_drops_gone_ones() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir_all(dir.path().join("sub/inner")).unwrap();
+        fs::write(dir.path().join("sub/a.txt"), b"abc").unwrap();
+        let names: Vec<OsString> = ["sub/a.txt", "sub/inner", "sub/gone.txt"]
+            .iter()
+            .map(|n| Path::new(n).iter().collect::<PathBuf>().into_os_string())
+            .collect();
+        let got = stat_entries(dir.path(), &names);
+        assert_eq!(got.path, dir.path());
+        assert_eq!(got.entries.len(), 2);
+        assert_eq!(got.entries[0].name, names[0]);
+        assert_eq!(got.entries[0].size, Some(3));
+        assert!(got.entries[1].is_dir());
+        // Extension of the last part only.
+        assert_eq!(got.entries[0].extension(), Some(OsStr::new("txt")));
+    }
 
     #[test]
     fn existing_dir_check() {
@@ -232,6 +305,27 @@ mod tests {
         if let Err(e) = result {
             assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
         }
+    }
+
+    /// An entry inside a folder that cannot be looked into now stays in a
+    /// result list (unknown size), so a later refresh can find it again.
+    #[cfg(unix)]
+    #[test]
+    fn stat_entries_keeps_unreadable_ones() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let locked = dir.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("a.txt"), b"abc").unwrap();
+        let name = Path::new("locked").join("a.txt").into_os_string();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let got = stat_entries(dir.path(), std::slice::from_ref(&name));
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(got.entries.len(), 1);
+        assert_eq!(got.entries[0].name, name);
+        // Root ignores permission bits and still reads the size.
+        let again = stat_entries(dir.path(), &[name]);
+        assert_eq!(again.entries[0].size, Some(3));
     }
 
     #[cfg(unix)]

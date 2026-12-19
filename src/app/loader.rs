@@ -4,6 +4,7 @@
 //! refresh) and a slow network drive must not block other requests.
 //! Results carry the request's generation; the tab drops stale ones.
 
+use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -79,6 +80,38 @@ impl Loader {
                     }
                 }
                 // Receiver gone means the app is closing; nothing to do.
+                let _ = tx.send(Finished {
+                    target,
+                    generation,
+                    result,
+                });
+                ctx.request_repaint();
+            });
+        if let Err(e) = spawned {
+            let _ = self.tx.send(Finished {
+                target,
+                generation,
+                result: Err(e),
+            });
+        }
+    }
+
+    /// A search result list again: the entries `names` (from `root`) as
+    /// they are now.
+    pub fn spawn_list(
+        &self,
+        ctx: &egui::Context,
+        target: Target,
+        generation: u64,
+        root: PathBuf,
+        names: Vec<OsString>,
+    ) {
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        let spawned = thread::Builder::new()
+            .name("stat-list".into())
+            .spawn(move || {
+                let result = Ok(listing::stat_entries(&root, &names));
                 let _ = tx.send(Finished {
                     target,
                     generation,
