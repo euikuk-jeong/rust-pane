@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::filesystem::multi_rename::Rules;
 use crate::filesystem::sort::SortOrder;
 
 /// Current settings schema version.
@@ -78,6 +79,23 @@ pub struct Settings {
     /// `F4` apps, edited by hand (no settings screen yet). Left out of
     /// the M4 export (device-specific program paths).
     pub external_apps: ExternalApps,
+    /// `Ctrl+M`: the last rules used and saved presets (in the export).
+    pub multi_rename: MultiRenameSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MultiRenameSettings {
+    /// Filled in when the window opens.
+    pub last: Rules,
+    pub presets: Vec<RenamePreset>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RenamePreset {
+    pub name: String,
+    pub rules: Rules,
 }
 
 /// `F4`: which program opens which files.
@@ -144,6 +162,7 @@ impl Default for Settings {
             window: None,
             panes: Vec::new(),
             external_apps: ExternalApps::default(),
+            multi_rename: MultiRenameSettings::default(),
         }
     }
 }
@@ -338,6 +357,8 @@ pub struct Parsed {
 /// Section only edited by hand: checked on its own, so a mistake in it
 /// drops that section instead of the whole file.
 const EXTERNAL_APPS: &str = "external_apps";
+/// Holds hand-made patterns (presets): a bad one must not cost the rest.
+const MULTI_RENAME: &str = "multi_rename";
 
 #[derive(Debug)]
 pub enum ConfigError {
@@ -371,12 +392,20 @@ pub fn default_path() -> Option<PathBuf> {
 pub fn parse(text: &str) -> Result<Parsed, ConfigError> {
     let mut table: toml::Table = toml::from_str(text).map_err(ConfigError::Parse)?;
     let mut invalid_keys = Vec::new();
-    let bad = table
-        .get(EXTERNAL_APPS)
-        .is_some_and(|v| ExternalApps::deserialize(v.clone()).is_err());
-    if bad {
-        table.remove(EXTERNAL_APPS);
-        invalid_keys.push(EXTERNAL_APPS.to_string());
+    type Parses = fn(&toml::Value) -> bool;
+    let sections: [(&str, Parses); 2] = [
+        (EXTERNAL_APPS, |v| {
+            ExternalApps::deserialize(v.clone()).is_ok()
+        }),
+        (MULTI_RENAME, |v| {
+            MultiRenameSettings::deserialize(v.clone()).is_ok()
+        }),
+    ];
+    for (key, parses) in sections {
+        if table.get(key).is_some_and(|v| !parses(v)) {
+            table.remove(key);
+            invalid_keys.push(key.to_string());
+        }
     }
     let known = known_keys();
     let mut unknown_keys: Vec<String> = table
@@ -585,6 +614,23 @@ mod tests {
                     args: vec!["--file=%P".into(), "-r".into()],
                 }],
             },
+            multi_rename: MultiRenameSettings {
+                last: Rules {
+                    name_mask: "[P]_[C]".into(),
+                    search: "(\\d+)".into(),
+                    replace: "#$1".into(),
+                    regex: true,
+                    ..Rules::default()
+                },
+                presets: vec![RenamePreset {
+                    name: "사진 날짜".into(),
+                    rules: Rules {
+                        name_mask: "[Y]-[M]-[D]_[C]".into(),
+                        ext_case: crate::filesystem::multi_rename::Case::Lower,
+                        ..Rules::default()
+                    },
+                }],
+            },
             ..Settings::default()
         }
     }
@@ -636,6 +682,15 @@ mod tests {
         assert!(st.moved_broken_to.is_none());
         assert_eq!(st.invalid_keys, ["external_apps"]);
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+
+    #[test]
+    fn bad_multi_rename_drops_only_that_section() {
+        let text = "theme = \"dark\"\n\n[multi_rename]\npresets = \"x\"\n";
+        let parsed = parse(text).unwrap();
+        assert_eq!(parsed.settings.theme, Theme::Dark);
+        assert_eq!(parsed.settings.multi_rename, MultiRenameSettings::default());
+        assert_eq!(parsed.invalid_keys, ["multi_rename"]);
     }
 
     #[test]

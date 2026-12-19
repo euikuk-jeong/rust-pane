@@ -51,6 +51,7 @@ Press `F1` in the app for the full list.
 | `F4` | Open in an external app (see below) |
 | `F5` / `F6` | Copy / move to the other pane |
 | `F2` | Rename in place |
+| `Ctrl+M` | Multi rename (physical `Ctrl` on macOS too) |
 | `F7` | New folder |
 | `F8`, `Delete` / `Shift+Delete` | To trash / delete permanently |
 | `Cmd/Ctrl+C`, `X`, `V` | Copy, cut, paste files (inside the app) |
@@ -80,6 +81,18 @@ argument per file, and an argument containing `%P` is repeated for each file.
 Without `%P`, the paths go last. Files that use the same app open in one start.
 On macOS a `.app` program runs as `open -a <app> <files>`. Give the full path
 of the program: on Windows a `.cmd` or `.bat` file is not found by name.
+
+### Multi rename (`Ctrl+M`)
+
+Renames the selected files and folders (or the cursor entry) by rules, with a
+live preview of every new name. Masks: `[N]` name, `[N2-5]` its characters
+2 to 5, `[E]` extension, `[C]` counter (start, step, digits), `[P]` parent
+folder, `[Y]` `[M]` `[D]` `[h]` `[m]` `[s]` modified time, `[[` a literal `[`.
+Then search/replace (plain text or a regular expression with `$1`), then
+letter case for the name and the extension. Nothing runs while two new names
+clash, a name is taken or not allowed. Swaps (`a` ↔ `b`) work. The last run
+can be undone from the window until the app closes. Presets are saved in
+`config.toml`.
 
 ## Build from source
 

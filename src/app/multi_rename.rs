@@ -1,0 +1,575 @@
+//! `Ctrl+M` multi rename window: rule fields, a live table of old and new
+//! names with each item's status, presets, run and undo. The renaming
+//! itself is `crate::filesystem::multi_rename`; the app runs it on a job
+//! thread and reports back through [`RenameWindow::finished`].
+
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+use eframe::egui::{self, Align2, Color32, Key, Modifiers, Rect, Sense, TextStyle, Vec2};
+
+use super::tasks;
+use super::theme::Palette;
+use crate::config::RenamePreset;
+use crate::filesystem::multi_rename::{self, Case, Item, Planned, RuleError, Rules, Status};
+use crate::filesystem::name;
+
+/// What the window asks the app to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// Rename (old, new) in the window's folder.
+    Run(Vec<(OsString, OsString)>),
+    /// Take back the last run (also a failed one).
+    Undo,
+    /// Save the current rules under this name (replacing one).
+    SavePreset(String),
+    DeletePreset(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Phase {
+    Edit,
+    Running,
+    /// Stopped at an error: undo or keep what this run did (`can_undo`:
+    /// it renamed something).
+    Failed {
+        message: String,
+        can_undo: bool,
+    },
+    Undoing,
+}
+
+pub struct RenameWindow {
+    pub pane: usize,
+    pub dir: PathBuf,
+    items: Vec<Item>,
+    existing: HashSet<String>,
+    pub rules: Rules,
+    /// Plan of `planned_for` (redone when the rules change).
+    planned: Result<Vec<Planned>, RuleError>,
+    planned_for: Option<Rules>,
+    pub phase: Phase,
+    preset_name: String,
+    pub close: bool,
+    pub focus: bool,
+    viewport: egui::ViewportId,
+}
+
+impl RenameWindow {
+    pub fn new(
+        pane: usize,
+        dir: PathBuf,
+        items: Vec<Item>,
+        existing: HashSet<String>,
+        rules: Rules,
+    ) -> Self {
+        Self {
+            pane,
+            dir,
+            items,
+            existing,
+            rules,
+            planned: Ok(Vec::new()),
+            planned_for: None,
+            phase: Phase::Edit,
+            preset_name: String::new(),
+            close: false,
+            focus: false,
+            viewport: egui::ViewportId::from_hash_of("multi-rename"),
+        }
+    }
+
+    /// The plan for the current rules (made again only when they changed).
+    pub fn plan(&mut self) -> &Result<Vec<Planned>, RuleError> {
+        if self.planned_for.as_ref() != Some(&self.rules) {
+            let parent = self.dir.file_name().unwrap_or_default();
+            self.planned = multi_rename::plan(&self.items, parent, &self.rules, &self.existing);
+            self.planned_for = Some(self.rules.clone());
+        }
+        &self.planned
+    }
+
+    /// The run stopped at an error (`None`: it went through).
+    /// `renamed`: items this run renamed before it stopped (what undo
+    /// would take back).
+    pub fn finished(&mut self, error: Option<String>, renamed: usize) {
+        match error {
+            Some(message) => {
+                self.phase = Phase::Failed {
+                    message,
+                    can_undo: renamed > 0,
+                }
+            }
+            None => self.close = true,
+        }
+    }
+
+    /// Draws the window (its own OS window where the backend has them).
+    /// `undo`: items the last run renamed, if it can be taken back.
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        pal: &Palette,
+        presets: &[RenamePreset],
+        undo: Option<usize>,
+    ) -> Option<Event> {
+        if std::mem::take(&mut self.focus) {
+            ctx.send_viewport_cmd_to(self.viewport, egui::ViewportCommand::Focus);
+        }
+        let folder = self.dir.file_name().map(name::display).unwrap_or_default();
+        let title = format!("이름 여러 개 바꾸기 — {folder}");
+        let builder = egui::ViewportBuilder::default()
+            .with_title(&title)
+            .with_inner_size([860.0, 640.0])
+            .with_min_inner_size([560.0, 360.0]);
+        let mut event = None;
+        ctx.show_viewport_immediate(self.viewport, builder, |ctx, class| {
+            if class == egui::ViewportClass::Embedded {
+                let mut open = true;
+                egui::Window::new(title.clone())
+                    .id(egui::Id::new("multi-rename-embedded"))
+                    .open(&mut open)
+                    .default_size([760.0, 520.0])
+                    .show(ctx, |ui| event = self.body(ui, pal, presets, undo));
+                self.close |= !open;
+                return;
+            }
+            if ctx.input(|i| i.viewport().close_requested()) {
+                self.close = true;
+            }
+            let typing = ctx.memory(|m| m.focused().is_some());
+            if !typing && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.close = true;
+            }
+            egui::CentralPanel::default().show(ctx, |ui| {
+                event = self.body(ui, pal, presets, undo);
+            });
+        });
+        // Busy: the window stays until the job reports.
+        if matches!(self.phase, Phase::Running | Phase::Undoing) {
+            self.close = false;
+        }
+        event
+    }
+
+    fn body(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        presets: &[RenamePreset],
+        undo: Option<usize>,
+    ) -> Option<Event> {
+        let mut event = None;
+        let editing = self.phase == Phase::Edit;
+        ui.add_enabled_ui(editing, |ui| {
+            event = self.presets_row(ui, presets);
+            self.rule_fields(ui);
+        });
+        ui.separator();
+
+        // Bottom bar first so the table takes the rest.
+        let bottom = egui::TopBottomPanel::bottom(ui.id().with("multi-rename-bottom"))
+            .show_separator_line(true)
+            .show_inside(ui, |ui| self.bottom_bar(ui, pal, undo));
+        if let Some(e) = bottom.inner {
+            event = Some(e);
+        }
+        self.table(ui, pal);
+        event
+    }
+
+    fn presets_row(&mut self, ui: &mut egui::Ui, presets: &[RenamePreset]) -> Option<Event> {
+        let mut event = None;
+        ui.horizontal(|ui| {
+            ui.label("프리셋");
+            egui::ComboBox::from_id_salt("multi-rename-preset")
+                .selected_text("불러오기…")
+                .width(180.0)
+                .show_ui(ui, |ui| {
+                    if presets.is_empty() {
+                        ui.weak("저장한 프리셋 없음");
+                    }
+                    for p in presets {
+                        if ui.selectable_label(false, &p.name).clicked() {
+                            self.rules = p.rules.clone();
+                            self.preset_name = p.name.clone();
+                        }
+                    }
+                });
+            ui.add(
+                egui::TextEdit::singleline(&mut self.preset_name)
+                    .hint_text("프리셋 이름")
+                    .desired_width(160.0),
+            );
+            let name = self.preset_name.trim().to_string();
+            if ui
+                .add_enabled(!name.is_empty(), egui::Button::new("저장"))
+                .clicked()
+            {
+                event = Some(Event::SavePreset(name.clone()));
+            }
+            let known = presets.iter().any(|p| p.name == name);
+            if ui.add_enabled(known, egui::Button::new("삭제")).clicked() {
+                event = Some(Event::DeletePreset(name));
+            }
+        });
+        event
+    }
+
+    fn rule_fields(&mut self, ui: &mut egui::Ui) {
+        let r = &mut self.rules;
+        egui::Grid::new("multi-rename-rules")
+            .num_columns(2)
+            .spacing([10.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("이름 마스크");
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut r.name_mask).desired_width(260.0));
+                    for (label, token) in [
+                        ("[N]", "[N]"),
+                        ("[C]", "[C]"),
+                        ("[P]", "[P]"),
+                        ("[Y]-[M]-[D]", "[Y]-[M]-[D]"),
+                    ] {
+                        if ui.small_button(label).clicked() {
+                            r.name_mask.push_str(token);
+                        }
+                    }
+                    ui.label("확장자");
+                    ui.add(egui::TextEdit::singleline(&mut r.ext_mask).desired_width(80.0));
+                })
+                .response
+                .on_hover_text(MASK_HELP);
+                ui.end_row();
+
+                ui.label("찾기");
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut r.search).desired_width(200.0));
+                    ui.label("바꾸기");
+                    ui.add(egui::TextEdit::singleline(&mut r.replace).desired_width(200.0));
+                    ui.checkbox(&mut r.regex, "정규식");
+                    ui.checkbox(&mut r.case_sensitive, "대소문자 구분");
+                });
+                ui.end_row();
+
+                ui.label("대소문자");
+                ui.horizontal(|ui| {
+                    case_combo(ui, "multi-rename-name-case", "이름", &mut r.name_case);
+                    case_combo(ui, "multi-rename-ext-case", "확장자", &mut r.ext_case);
+                });
+                ui.end_row();
+
+                ui.label("번호 [C]");
+                ui.horizontal(|ui| {
+                    ui.label("시작");
+                    ui.add(egui::DragValue::new(&mut r.counter.start).range(0..=999_999_999));
+                    ui.label("증가");
+                    ui.add(egui::DragValue::new(&mut r.counter.step).range(0..=1_000_000));
+                    ui.label("자릿수");
+                    ui.add(
+                        egui::DragValue::new(&mut r.counter.digits)
+                            .range(0..=12)
+                            .custom_formatter(|v, _| {
+                                if v == 0.0 {
+                                    "자동".into()
+                                } else {
+                                    format!("{v}")
+                                }
+                            }),
+                    );
+                });
+                ui.end_row();
+            });
+    }
+
+    fn bottom_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        undo: Option<usize>,
+    ) -> Option<Event> {
+        let mut event = None;
+        let phase = self.phase.clone();
+        ui.add_space(4.0);
+        if let Phase::Failed { message, can_undo } = &phase {
+            ui.colored_label(pal.error_fg, message);
+            ui.horizontal(|ui| {
+                // Only this run's renames: none, nothing to ask.
+                if !can_undo {
+                    if ui.button("닫기").clicked() {
+                        self.close = true;
+                    }
+                    return;
+                }
+                ui.label("앞서 바꾼 이름을 되돌릴까요?");
+                if ui.button("되돌리기").clicked() {
+                    self.phase = Phase::Undoing;
+                    event = Some(Event::Undo);
+                }
+                if ui.button("그대로 두기").clicked() {
+                    self.close = true;
+                }
+            });
+            ui.add_space(4.0);
+            return event;
+        }
+        let (summary, color, runnable) = match self.plan() {
+            Err(e) => (e.to_string(), pal.error_fg, false),
+            Ok(planned) => {
+                let changes = planned
+                    .iter()
+                    .filter(|p| p.status == Status::Rename)
+                    .count();
+                let problems = planned.iter().filter(|p| p.status.blocks()).count();
+                if problems > 0 {
+                    (
+                        format!("문제 {problems}개: 고칠 때까지 실행할 수 없습니다"),
+                        pal.error_fg,
+                        false,
+                    )
+                } else {
+                    let text = format!("{}개 중 {changes}개 바뀜", planned.len());
+                    (text, pal.weak_fg, multi_rename::runnable(planned))
+                }
+            }
+        };
+        ui.horizontal(|ui| {
+            ui.colored_label(color, summary);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("닫기").clicked() {
+                    self.close = true;
+                }
+                let idle = phase == Phase::Edit;
+                let label = if idle { "실행" } else { "실행 중…" };
+                let run = ui.add_enabled(idle && runnable, egui::Button::new(label));
+                if run.clicked() {
+                    if let Ok(planned) = &self.planned {
+                        event = Some(Event::Run(multi_rename::renames(planned)));
+                        self.phase = Phase::Running;
+                    }
+                }
+                if let Some(n) = undo {
+                    let undo_btn = ui
+                        .add_enabled(
+                            idle,
+                            egui::Button::new(format!("마지막 변경 되돌리기 ({n}개)")),
+                        )
+                        .on_hover_text("그사이 바뀐 항목은 건너뜁니다");
+                    if undo_btn.clicked() {
+                        self.phase = Phase::Undoing;
+                        event = Some(Event::Undo);
+                    }
+                }
+            });
+        });
+        ui.add_space(4.0);
+        event
+    }
+
+    fn table(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let row_h = ui.text_style_height(&TextStyle::Body) + 6.0;
+        let font = TextStyle::Body.resolve(ui.style());
+        let width = ui.available_width();
+        let cols = [width * 0.38, width * 0.38, width * 0.24];
+        let header = |ui: &mut egui::Ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::hover());
+            ui.painter().rect_filled(rect, 0.0, pal.header_bg);
+            let mut x = rect.left();
+            for (w, label) in cols.iter().zip(["원래 이름", "새 이름", "상태"]) {
+                let cell = Rect::from_min_size(egui::pos2(x, rect.top()), Vec2::new(*w, row_h));
+                cell_text(ui, cell, label, &font, pal.weak_fg);
+                x += w;
+            }
+        };
+        header(ui);
+        if self.items.is_empty() {
+            ui.add_space(12.0);
+            ui.weak("바꿀 항목이 없습니다 (마지막 변경 되돌리기만 할 수 있습니다)");
+            return;
+        }
+        let planned = match self.plan() {
+            Ok(p) => p.clone(),
+            // Rules broken: the old names alone.
+            Err(_) => self
+                .items
+                .iter()
+                .map(|i| Planned {
+                    old: i.name.clone(),
+                    new: None,
+                    status: Status::Unchanged,
+                })
+                .collect(),
+        };
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::ScrollArea::vertical().auto_shrink(false).show_rows(
+            ui,
+            row_h,
+            planned.len(),
+            |ui, range| {
+                for i in range {
+                    let p = &planned[i];
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::hover());
+                    if i % 2 == 1 {
+                        ui.painter().rect_filled(rect, 0.0, pal.stripe_bg);
+                    }
+                    let (status, color) = status_text(&p.status, pal);
+                    let new = p.new.as_deref().unwrap_or("");
+                    let new_color = if p.status == Status::Rename {
+                        pal.text_fg
+                    } else {
+                        pal.weak_fg
+                    };
+                    let mut x = rect.left();
+                    let texts = [
+                        (name::display(&p.old), pal.text_fg),
+                        (new.to_string(), new_color),
+                        (status, color),
+                    ];
+                    for (w, (text, color)) in cols.iter().zip(texts) {
+                        let cell =
+                            Rect::from_min_size(egui::pos2(x, rect.top()), Vec2::new(*w, row_h));
+                        cell_text(ui, cell, &text, &font, color);
+                        x += w;
+                    }
+                }
+            },
+        );
+    }
+}
+
+const MASK_HELP: &str = "[N] 이름  [N2-5] 2~5번째 글자  [N3-] 3번째부터\n\
+[E] 확장자  [C] 번호  [P] 상위 폴더 이름\n\
+[Y] [M] [D] [h] [m] [s] 수정 시각  [[ 는 '[' 글자";
+
+fn case_combo(ui: &mut egui::Ui, id: &str, label: &str, case: &mut Case) {
+    ui.label(label);
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(case.label())
+        .width(130.0)
+        .show_ui(ui, |ui| {
+            for c in Case::ALL {
+                ui.selectable_value(case, c, c.label());
+            }
+        });
+}
+
+fn status_text(status: &Status, pal: &Palette) -> (String, Color32) {
+    match status {
+        Status::Rename => ("바뀜".into(), pal.text_fg),
+        Status::Unchanged => ("그대로".into(), pal.weak_fg),
+        Status::NotText => ("건너뜀(이름을 읽을 수 없음)".into(), pal.weak_fg),
+        Status::Invalid(p) => (tasks::name_problem(*p), pal.error_fg),
+        Status::Duplicate => ("새 이름이 겹칩니다".into(), pal.error_fg),
+        Status::Exists => ("같은 이름이 이미 있습니다".into(), pal.error_fg),
+    }
+}
+
+fn cell_text(ui: &egui::Ui, cell: Rect, text: &str, font: &egui::FontId, color: Color32) {
+    let inner = cell.shrink2(Vec2::new(6.0, 0.0));
+    ui.painter().with_clip_rect(inner).text(
+        inner.left_center(),
+        Align2::LEFT_CENTER,
+        text,
+        font.clone(),
+        color,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn window(names: &[&str]) -> RenameWindow {
+        let items = names
+            .iter()
+            .map(|n| Item {
+                name: n.into(),
+                is_dir: false,
+                modified: None,
+            })
+            .collect();
+        let existing = names
+            .iter()
+            .map(|n| name::compare_key(std::ffi::OsStr::new(n)))
+            .collect();
+        RenameWindow::new(0, "/d/pics".into(), items, existing, Rules::default())
+    }
+
+    #[test]
+    fn plan_follows_rule_changes() {
+        let mut w = window(&["a.txt", "b.txt"]);
+        let renamed = |w: &mut RenameWindow| {
+            w.plan()
+                .as_ref()
+                .unwrap()
+                .iter()
+                .filter(|p| p.status == Status::Rename)
+                .count()
+        };
+        assert_eq!(renamed(&mut w), 0);
+        w.rules.name_mask = "[P]_[C]".into();
+        assert_eq!(renamed(&mut w), 2);
+        assert_eq!(
+            w.plan().as_ref().unwrap()[1].new.as_deref(),
+            Some("pics_2.txt")
+        );
+        w.rules.name_mask = "[".into();
+        assert!(w.plan().is_err());
+    }
+
+    /// Headless frames in every phase draw without panicking; a run ends
+    /// by closing, a failure waits for undo or keep.
+    #[test]
+    fn phases_draw_and_finish() {
+        let ctx = egui::Context::default();
+        let pal = Palette::for_visuals(&ctx.style().visuals);
+        let presets = [RenamePreset {
+            name: "p".into(),
+            rules: Rules::default(),
+        }];
+        let mut w = window(&["a.txt", "b.txt"]);
+        w.rules.name_mask = "x".into();
+        for phase in [
+            Phase::Edit,
+            Phase::Running,
+            Phase::Failed {
+                message: "실패".into(),
+                can_undo: true,
+            },
+            Phase::Failed {
+                message: "실패".into(),
+                can_undo: false,
+            },
+            Phase::Undoing,
+        ] {
+            w.phase = phase;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    assert_eq!(w.body(ui, &pal, &presets, Some(3)), None);
+                });
+            });
+        }
+        let mut empty = window(&[]);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                empty.body(ui, &pal, &[], Some(1));
+            });
+        });
+        w.phase = Phase::Running;
+        // Nothing renamed before the failure: no undo offered (it would
+        // take back an earlier run).
+        w.finished(Some("실패".into()), 0);
+        assert!(matches!(
+            w.phase,
+            Phase::Failed {
+                can_undo: false,
+                ..
+            }
+        ));
+        w.finished(Some("실패".into()), 2);
+        assert!(matches!(w.phase, Phase::Failed { can_undo: true, .. }));
+        w.finished(None, 2);
+        assert!(w.close);
+    }
+}
