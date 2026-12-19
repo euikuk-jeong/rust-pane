@@ -60,25 +60,25 @@ pub fn same_folder(paths: &[PathBuf]) -> bool {
     }
 }
 
+/// Gets what the shell menu ended with (on the shell menu's thread).
+pub type Done = Box<dyn FnOnce(io::Result<Picked>) + Send>;
+
 /// Windows: shows Explorer's menu for `paths` (all in one folder) at
 /// `at`, a point in the client area of `window` in physical pixels, and
 /// runs the choice. `extended`: the menu of `Shift+right click` (more
-/// verbs). Blocks until the menu closes (the shell runs its own message
-/// loop). Call on the UI thread. Other systems: `Unsupported`.
-pub fn shell_menu(
-    window: isize,
-    paths: &[PathBuf],
-    at: (i32, i32),
-    extended: bool,
-) -> io::Result<Picked> {
+/// verbs). Returns at once: the menu runs on its own thread (with its own
+/// hidden window and message loop, so the shell's modal menu loop never
+/// runs inside the app's frame), and `done` gets the outcome there.
+/// Other systems: `done` gets `Unsupported` at once.
+pub fn shell_menu(window: isize, paths: Vec<PathBuf>, at: (i32, i32), extended: bool, done: Done) {
     #[cfg(windows)]
     {
-        win::shell_menu(window, paths, at, extended)
+        win::shell_menu(window, paths, at, extended, done)
     }
     #[cfg(not(windows))]
     {
         let _ = (window, paths, at, extended);
-        Err(io::ErrorKind::Unsupported.into())
+        done(Err(io::ErrorKind::Unsupported.into()))
     }
 }
 
@@ -205,48 +205,177 @@ mod mac {
 
 #[cfg(windows)]
 mod win {
+    //! The shell menu runs on one long-lived thread of its own: an STA
+    //! with a hidden helper window that owns the menu and a message loop.
+    //! The app's window and its event loop are never touched: no window
+    //! subclass, no modal menu loop inside the app's frame (E2E D1: the
+    //! release build died after such a menu, `0xc000041d`). The thread
+    //! lives as long as the process, so shell work that outlives the menu
+    //! (zip, property sheets) keeps its apartment and message loop.
+
+    use std::cell::RefCell;
     use std::io;
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+    use std::sync::mpsc::{Sender, channel};
 
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::Graphics::Gdi::ClientToScreen;
-    use windows::Win32::System::Com::{
-        COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
-    };
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
+        CMF_CANRENAME,
         CMF_EXTENDEDVERBS,
         CMF_NORMAL,
         CMIC_MASK_PTINVOKE,
         CMINVOKECOMMANDINFO,
         CMINVOKECOMMANDINFOEX,
-        DefSubclassProc,
         GCS_VERBW,
         IContextMenu,
         IContextMenu2,
         IContextMenu3,
         ILFindLastID,
         IShellFolder,
-        RemoveWindowSubclass,
         // `CMIC_MASK_UNICODE` has the same value; the crate has only this name.
         SEE_MASK_UNICODE as CMIC_MASK_UNICODE,
         SHBindToParent,
         SHParseDisplayName,
-        SetWindowSubclass,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreatePopupMenu, DestroyMenu, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-        TrackPopupMenuEx, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
+        CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
+        GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW,
+        RegisterClassW, SW_SHOWNORMAL, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+        TrackPopupMenuEx, TranslateMessage, WM_APP, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM,
+        WM_MENUCHAR, WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
     };
-    use windows::core::{Interface, PCSTR, PCWSTR, PSTR};
+    use windows::core::{Interface, PCSTR, PCWSTR, PSTR, w};
 
-    use super::Picked;
+    use super::{Done, Picked};
 
     /// Command ids the shell may use: `FIRST..=LAST`.
     const FIRST: u32 = 1;
     const LAST: u32 = 0x7FFF;
-    const SUBCLASS_ID: usize = 0x5250_4D4E; // "RPMN"
+    /// Thread message: requests are waiting in the channel.
+    const WM_REQUEST: u32 = WM_APP + 1;
+
+    struct Request {
+        owner: isize,
+        paths: Vec<PathBuf>,
+        at: (i32, i32),
+        extended: bool,
+        done: Done,
+    }
+
+    struct MenuThread {
+        tx: Sender<Request>,
+        id: u32,
+    }
+
+    static THREAD: OnceLock<Result<MenuThread, String>> = OnceLock::new();
+
+    thread_local! {
+        /// The menu that is up (on the menu thread), for its owner-drawn
+        /// submenus.
+        static CURRENT: RefCell<Option<Handler>> = const { RefCell::new(None) };
+    }
+
+    pub fn shell_menu(
+        owner: isize,
+        paths: Vec<PathBuf>,
+        at: (i32, i32),
+        extended: bool,
+        done: Done,
+    ) {
+        let thread = match THREAD.get_or_init(start) {
+            Ok(t) => t,
+            Err(e) => return done(Err(io::Error::other(e.clone()))),
+        };
+        let req = Request {
+            owner,
+            paths,
+            at,
+            extended,
+            done,
+        };
+        if let Err(back) = thread.tx.send(req) {
+            return (back.0.done)(Err(io::Error::other("메뉴 스레드가 끝났습니다")));
+        }
+        // On failure the request waits for the thread's next message.
+        let _ = unsafe { PostThreadMessageW(thread.id, WM_REQUEST, WPARAM(0), LPARAM(0)) };
+    }
+
+    fn start() -> Result<MenuThread, String> {
+        let (tx, rx) = channel::<Request>();
+        let (id_tx, id_rx) = channel::<Result<u32, String>>();
+        std::thread::Builder::new()
+            .name("shell-menu".into())
+            .spawn(move || {
+                // Never uninitialized: the thread lasts as long as the app.
+                let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+                let mut msg = MSG::default();
+                // Makes the thread's message queue before its id is used.
+                let _ = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE) };
+                let helper = match helper_window() {
+                    Ok(h) => h,
+                    Err(e) => {
+                        let _ = id_tx.send(Err(e.message()));
+                        return;
+                    }
+                };
+                let _ = id_tx.send(Ok(unsafe { GetCurrentThreadId() }));
+                while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+                    if msg.message == WM_REQUEST {
+                        while let Ok(req) = rx.try_recv() {
+                            let out = show(helper, req.owner, &req.paths, req.at, req.extended);
+                            (req.done)(out);
+                        }
+                        continue;
+                    }
+                    unsafe {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let id = id_rx.recv().map_err(|e| e.to_string())??;
+        Ok(MenuThread { tx, id })
+    }
+
+    /// An invisible window that owns the menu (it must be the foreground
+    /// window while the menu is up, as for tray icon menus).
+    fn helper_window() -> windows::core::Result<HWND> {
+        let instance = unsafe { GetModuleHandleW(None) }?;
+        let class = w!("RustPaneShellMenu");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(helper_proc),
+            hInstance: instance.into(),
+            lpszClassName: class,
+            ..Default::default()
+        };
+        if unsafe { RegisterClassW(&wc) } == 0 {
+            return Err(windows::core::Error::from_thread());
+        }
+        unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class,
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )
+        }
+    }
 
     /// Absolute item id lists, freed on drop.
     struct Pidls(Vec<*mut ITEMIDLIST>);
@@ -259,18 +388,6 @@ mod win {
         }
     }
 
-    /// Balances a successful `CoInitializeEx` (also `S_FALSE`: already
-    /// initialized on this thread, still counted).
-    struct Com(bool);
-
-    impl Drop for Com {
-        fn drop(&mut self) {
-            if self.0 {
-                unsafe { CoUninitialize() };
-            }
-        }
-    }
-
     /// The menu's owner-drawn submenus ("Open with", "Send to") are drawn
     /// by the shell: it needs these window messages while the menu is up.
     struct Handler {
@@ -278,32 +395,43 @@ mod win {
         menu2: Option<IContextMenu2>,
     }
 
-    unsafe extern "system" fn subclass_proc(
+    /// Window procedure of the helper window (menu thread only).
+    unsafe extern "system" fn helper_proc(
         hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
-        _id: usize,
-        data: usize,
     ) -> LRESULT {
-        let handler = unsafe { &*(data as *const Handler) };
         if matches!(
             msg,
             WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR
         ) {
-            if let Some(m3) = &handler.menu3 {
-                let mut result = LRESULT(0);
-                if unsafe { m3.HandleMenuMsg2(msg, wparam, lparam, Some(&mut result)) }.is_ok() {
-                    return result;
+            // `try_borrow`: never panic inside a window procedure.
+            let handled = CURRENT.with(|c| {
+                let current = c.try_borrow().ok()?;
+                let handler = current.as_ref()?;
+                if let Some(m3) = &handler.menu3 {
+                    let mut result = LRESULT(0);
+                    unsafe { m3.HandleMenuMsg2(msg, wparam, lparam, Some(&mut result)) }
+                        .ok()
+                        .map(|_| result)
+                } else if let Some(m2) = &handler.menu2 {
+                    if msg == WM_MENUCHAR {
+                        return None;
+                    }
+                    unsafe { m2.HandleMenuMsg(msg, wparam, lparam) }
+                        .ok()
+                        // INITMENUPOPUP: 0; DRAWITEM/MEASUREITEM: TRUE.
+                        .map(|_| LRESULT((msg != WM_INITMENUPOPUP) as isize))
+                } else {
+                    None
                 }
-            } else if let Some(m2) = &handler.menu2 {
-                if msg != WM_MENUCHAR && unsafe { m2.HandleMenuMsg(msg, wparam, lparam) }.is_ok() {
-                    // INITMENUPOPUP: 0; DRAWITEM/MEASUREITEM: TRUE.
-                    return LRESULT((msg != WM_INITMENUPOPUP) as isize);
-                }
+            });
+            if let Some(result) = handled {
+                return result;
             }
         }
-        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
     fn wide(path: &Path) -> Vec<u16> {
@@ -314,8 +442,12 @@ mod win {
         io::Error::other(e.message())
     }
 
-    pub fn shell_menu(
-        window: isize,
+    /// Shows the menu (on the menu thread), owned by `helper`, at `at` in
+    /// the client area of the app window `owner`, and runs the choice.
+    /// The app window gets the foreground back afterwards.
+    fn show(
+        helper: HWND,
+        owner: isize,
         paths: &[PathBuf],
         at: (i32, i32),
         extended: bool,
@@ -323,9 +455,20 @@ mod win {
         if paths.is_empty() {
             return Ok(Picked::Nothing);
         }
-        let hwnd = HWND(window as *mut _);
-        let _com = Com(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
+        let owner = HWND(owner as *mut _);
+        let picked = menu_for(helper, owner, paths, at, extended);
+        // Back to the app (a dialog the command opened comes up on top).
+        let _ = unsafe { SetForegroundWindow(owner) };
+        picked
+    }
 
+    fn menu_for(
+        helper: HWND,
+        owner: HWND,
+        paths: &[PathBuf],
+        at: (i32, i32),
+        extended: bool,
+    ) -> io::Result<Picked> {
         let mut pidls = Pidls(Vec::with_capacity(paths.len()));
         for p in paths {
             let mut pidl = std::ptr::null_mut();
@@ -340,11 +483,13 @@ mod win {
             .map(|p| unsafe { ILFindLastID(*p) } as *const _)
             .collect();
         let menu: IContextMenu =
-            unsafe { folder.GetUIObjectOf(hwnd, &children, None) }.map_err(err)?;
+            unsafe { folder.GetUIObjectOf(helper, &children, None) }.map_err(err)?;
 
         let hmenu = unsafe { CreatePopupMenu() }.map_err(err)?;
         let picked = (|| {
-            let mut flags = CMF_NORMAL;
+            // `CMF_CANRENAME`: the shell adds "이름 바꾸기" only with it
+            // (E2E D2).
+            let mut flags = CMF_NORMAL | CMF_CANRENAME;
             if extended {
                 flags |= CMF_EXTENDEDVERBS;
             }
@@ -353,42 +498,39 @@ mod win {
                 .map_err(err)?;
 
             let mut pt = POINT { x: at.0, y: at.1 };
-            let _ = unsafe { ClientToScreen(hwnd, &mut pt) };
+            let _ = unsafe { ClientToScreen(owner, &mut pt) };
 
-            let handler = Handler {
-                menu3: menu.cast().ok(),
-                menu2: menu.cast().ok(),
-            };
-            let subclassed = unsafe {
-                SetWindowSubclass(
-                    hwnd,
-                    Some(subclass_proc),
-                    SUBCLASS_ID,
-                    &handler as *const _ as usize,
-                )
-            }
-            .as_bool();
+            CURRENT.with(|c| {
+                *c.borrow_mut() = Some(Handler {
+                    menu3: menu.cast().ok(),
+                    menu2: menu.cast().ok(),
+                })
+            });
+            // The owner of a menu must be the foreground window, or the
+            // menu does not close when clicking elsewhere.
+            let _ = unsafe { SetForegroundWindow(helper) };
             let cmd = unsafe {
                 TrackPopupMenuEx(
                     hmenu,
                     (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
                     pt.x,
                     pt.y,
-                    hwnd,
+                    helper,
                     None,
                 )
             }
             .0 as u32;
-            if subclassed {
-                let _ = unsafe { RemoveWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID) };
-            }
+            // Documented follow-up of a menu on a background window.
+            let _ = unsafe { PostMessageW(Some(helper), WM_NULL, WPARAM(0), LPARAM(0)) };
+            CURRENT.with(|c| *c.borrow_mut() = None);
             if cmd < FIRST {
                 return Ok(Picked::Nothing);
             }
             let offset = (cmd - FIRST) as usize;
 
             // "rename" needs Explorer's view: the app renames instead.
-            let mut verb = [0u16; 64];
+            // MAX_PATH: some handlers ignore the size they are given.
+            let mut verb = [0u16; 260];
             let got = unsafe {
                 menu.GetCommandString(
                     offset,
@@ -408,7 +550,9 @@ mod win {
             let info = CMINVOKECOMMANDINFOEX {
                 cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
                 fMask: CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE,
-                hwnd,
+                // Dialogs of the command (delete confirmation) belong to
+                // the menu thread, not the app's window.
+                hwnd: helper,
                 // MAKEINTRESOURCE: the command offset as a pointer.
                 lpVerb: PCSTR(offset as *const u8),
                 lpVerbW: PCWSTR(offset as *const u16),

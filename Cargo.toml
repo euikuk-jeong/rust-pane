@@ -88,7 +88,7 @@ windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 # the tree via eframe/winit. Alternative: `GetActiveWindow` (wrong when a
 # preview window is active).
 raw-window-handle = "0.6"
-windows = { version = "0.62", features = ["Win32_Graphics_Gdi", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 # Real temp directories for file system tests. Alternative: manual dirs in
