@@ -10,4 +10,5 @@ pub mod name;
 pub mod ops;
 pub mod path_input;
 pub mod preview;
+pub mod search;
 pub mod sort;

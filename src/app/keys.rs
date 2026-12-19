@@ -104,6 +104,8 @@ pub enum Action {
     /// `Ctrl+M` (physical Ctrl on both OS): rename the selection (or
     /// cursor entry) by rules in a window.
     MultiRename,
+    /// `Alt+F7`, `Cmd/Ctrl+F`: the file search window.
+    Search,
 }
 
 /// egui-winit turns the clipboard shortcuts into these events instead of
@@ -319,6 +321,8 @@ pub fn action_for(key: Key, physical: Option<Key>, m: Modifiers, is_mac: bool) -
         Key::F6 if shift => Some(Rename),
         Key::F2 if none => Some(Rename),
         Key::F7 if none => Some(NewFolder),
+        Key::F7 if alt => Some(Search),
+        Key::F if cmd => Some(Search),
         Key::N if cmd_shift => Some(NewFolder),
         Key::J if cmd => Some(Jobs),
         Key::F8 | Key::Delete if none => Some(Trash),
@@ -426,6 +430,11 @@ mod tests {
             act(Key::M, Modifiers::CTRL, true),
             Some(Action::MultiRename)
         );
+        for mac in [false, true] {
+            assert_eq!(act(Key::F7, ALT, mac), Some(Action::Search));
+            assert_eq!(act(Key::F, cmd(mac), mac), Some(Action::Search));
+            assert_eq!(act(Key::F, NONE, mac), None, "letters are quick search");
+        }
         assert_eq!(act(Key::M, cmd(true), true), None);
         assert_eq!(act(Key::M, Modifiers::CTRL | SHIFT, true), None);
         // mac: `Ctrl` alone sets no `command`; `Cmd+Tab` is the OS app switcher.
