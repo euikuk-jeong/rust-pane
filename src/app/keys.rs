@@ -86,6 +86,11 @@ pub enum Action {
     PrevTab,
     /// win `Ctrl+↑`, mac `Cmd+Enter`: the cursor folder in a new tab.
     OpenInNewTab,
+    /// `Shift+F10`: the right-click menu, next to the cursor row.
+    ContextMenu,
+    /// win `Alt+Enter`, mac `Cmd+I`: properties of the selection (or
+    /// cursor entry).
+    Properties,
 }
 
 /// egui-winit turns the clipboard shortcuts into these events instead of
@@ -295,6 +300,10 @@ pub fn action_for(key: Key, physical: Option<Key>, m: Modifiers, is_mac: bool) -
         Key::Backspace if is_mac && cmd => Some(Trash),
         Key::Backspace if is_mac && only(m, true, false, true) => Some(DeleteForever),
         Key::Enter if only(m, false, true, true) => Some(FolderSize),
+        Key::Enter if !is_mac && alt => Some(Properties),
+        Key::I if is_mac && cmd => Some(Properties),
+        // No menu (Apps) key: egui-winit drops it.
+        Key::F10 if shift => Some(ContextMenu),
         Key::H if !is_mac && cmd => Some(ToggleHidden),
         _ if is_mac && cmd_shift && physical == Some(Key::Period) => Some(ToggleHidden),
         _ => None,
@@ -544,6 +553,23 @@ mod tests {
                 Some(Action::Sort(SortKey::Size))
             );
         }
+    }
+
+    #[test]
+    fn menu_and_properties_keys() {
+        for mac in [false, true] {
+            assert_eq!(act(Key::F10, SHIFT, mac), Some(Action::ContextMenu));
+            assert_eq!(act(Key::F10, NONE, mac), None);
+        }
+        assert_eq!(act(Key::Enter, ALT, false), Some(Action::Properties));
+        assert_eq!(act(Key::I, cmd(true), true), Some(Action::Properties));
+        assert_eq!(act(Key::Enter, ALT, true), None);
+        assert_eq!(act(Key::I, cmd(false), false), None);
+        // Alt+Shift+Enter stays the folder size.
+        assert_eq!(
+            act(Key::Enter, ALT | SHIFT, false),
+            Some(Action::FolderSize)
+        );
     }
 
     #[test]

@@ -6,6 +6,7 @@
 //! drives never freeze the window.
 
 mod clipboard;
+mod context_menu;
 mod dialogs;
 mod elide;
 mod fonts;
@@ -18,6 +19,7 @@ mod layout;
 mod loader;
 pub mod pane;
 mod path_bar;
+mod properties;
 mod quick_search;
 mod rename;
 mod saver;
@@ -50,9 +52,10 @@ use crate::filesystem::ops::size::{FolderSize, folder_size};
 use crate::filesystem::ops::transfer::{Answer, Choice, Kind, Policy};
 use crate::filesystem::ops::{self, OpError};
 use crate::filesystem::path_input::{self, Resolved};
-use crate::filesystem::{format, listing, name};
+use crate::filesystem::{self, format, listing, name};
 use crate::platform;
 use clipboard::FileClip;
+use context_menu::{Command, ContextMenu, Facts, MenuEvent, Target as MenuTarget};
 use dialogs::{
     CloseTabAsk, Confirm, ConflictOutcome, DeleteConfirm, NewFolder, Outcome, PanelAction,
     TrashFailed,
@@ -64,6 +67,7 @@ use layers::Layer;
 use loader::{Loader, Target};
 use pane::{Lock, Pane, TabState};
 use path_bar::{PathBarEvent, PathEdit};
+use properties::Properties;
 use quick_search::QuickSearch;
 use rename::RenameEdit;
 use saver::Saver;
@@ -147,6 +151,12 @@ pub struct RustPaneApp {
     delete: Option<DeleteConfirm>,
     /// "Close the locked tab?"
     close_tab_ask: Option<CloseTabAsk>,
+    /// Right-click (or `Shift+F10`) menu of a pane's list.
+    context_menu: Option<ContextMenu>,
+    /// Properties window.
+    properties: Option<Properties>,
+    /// Cursor row on screen per pane, from the last frame.
+    cursor_rect: [Option<egui::Rect>; 2],
     /// Asked after a trash job, when no other dialog or edit is open.
     trash_failed: Option<TrashFailed>,
     /// Later failures while one question is on screen, asked after it.
@@ -265,6 +275,9 @@ impl RustPaneApp {
             conflict_apply_rest: false,
             delete: None,
             close_tab_ask: None,
+            context_menu: None,
+            properties: None,
+            cursor_rect: [None, None],
             trash_failed: None,
             trash_failed_next: VecDeque::new(),
             clipboard: None,
@@ -888,6 +901,18 @@ impl RustPaneApp {
                     }
                 }
             }
+            JobResult::Properties {
+                generation,
+                info,
+                total,
+            } => {
+                if let Some(p) = self.properties.as_mut() {
+                    if p.generation == generation {
+                        p.info = info;
+                        p.total = total;
+                    }
+                }
+            }
         }
     }
 
@@ -1275,9 +1300,10 @@ impl RustPaneApp {
                 || self.new_folder.is_some()
                 || self.delete.is_some()
                 || self.close_tab_ask.is_some()
+                || self.properties.is_some()
                 || self.trash_failed.as_ref().is_some_and(|t| !t.just_opened)
                 || (self.conflict_open && self.tasks.waiting().is_some()),
-            menu: egui::Popup::is_any_open(ctx),
+            menu: egui::Popup::is_any_open(ctx) || self.context_menu.is_some(),
             recent_popup: self.recent_popup.is_some(),
             path_completions: self
                 .path_edit
@@ -1543,6 +1569,8 @@ impl RustPaneApp {
             Action::NextTab => self.cycle_tab(ctx, p, true),
             Action::PrevTab => self.cycle_tab(ctx, p, false),
             Action::OpenInNewTab => self.open_in_new_tab(ctx, p),
+            Action::ContextMenu => self.open_menu_from_keyboard(p),
+            Action::Properties => self.properties_of_selection(ctx, p),
             Action::RecentList => {
                 let items: Vec<_> = self.panes[p]
                     .history
@@ -1785,6 +1813,7 @@ impl RustPaneApp {
         self.page_rows[p] = out.page_rows;
         self.path_bar_rect[p] = out.path_bar_rect;
         self.list_rect[p] = out.list_rect;
+        self.cursor_rect[p] = out.cursor_rect;
         if let Some(columns) = out.columns {
             self.columns = columns;
         }
@@ -1839,8 +1868,199 @@ impl RustPaneApp {
                 self.new_tab(ctx, p, path);
             }
         }
+        if let Some((row, pos)) = out.context_menu {
+            self.open_context_menu(p, row, pos, false);
+        }
         // Last: they may switch the tab the events above were about.
         self.apply_tab_events(ctx, p, out.tab_events);
+    }
+
+    /// Opens the list menu of pane `p` (already active). `row`: the row
+    /// right-clicked (or the cursor row, from the keyboard); `None` for
+    /// empty space. A selected row targets the whole selection; another
+    /// row gets the cursor and is the only target (the selection stays).
+    fn open_context_menu(&mut self, p: usize, row: Option<usize>, pos: egui::Pos2, keyboard: bool) {
+        self.recent_popup = None;
+        let can_paste = self.clipboard.is_some();
+        let tab = self.panes[p].tab_mut();
+        // From the keyboard the menu acts like the shortcuts: on the
+        // selection, else the cursor entry (review finding: it took the
+        // unselected cursor row only). The row rule is for a right click.
+        let names = if keyboard {
+            Some(tab.operation_names()).filter(|n| !n.is_empty())
+        } else {
+            tab.menu_target(row)
+        };
+        let target = match names {
+            Some(names) => MenuTarget::Items(names),
+            None => MenuTarget::Folder,
+        };
+        let cursor_name = tab.cursor_name();
+        let facts = match &target {
+            MenuTarget::Items(names) => Facts {
+                count: names.len(),
+                folders: tab.folder_count(names),
+                can_paste,
+            },
+            MenuTarget::Folder => Facts {
+                can_paste,
+                ..Facts::default()
+            },
+        };
+        let mut menu = ContextMenu::new(p, target, facts, pos, keyboard);
+        menu.cursor_name = cursor_name;
+        self.context_menu = Some(menu);
+    }
+
+    /// `Shift+F10`: the menu next to the cursor row (the folder menu on
+    /// `..`), or at the top of the list if the row is not on screen.
+    fn open_menu_from_keyboard(&mut self, p: usize) {
+        let cursor = self.panes[p].tab().cursor();
+        let pos = match self.cursor_rect[p] {
+            Some(r) => egui::pos2(r.left() + 40.0, r.bottom()),
+            None => self.list_rect[p].left_top() + egui::vec2(40.0, 0.0),
+        };
+        self.open_context_menu(p, Some(cursor), pos, true);
+    }
+
+    /// Menu keys are consumed: an `Enter` that runs "휴지통으로" must not
+    /// also press the button of the dialog it opens in the same frame.
+    fn handle_menu_keys(&mut self, ctx: &egui::Context) {
+        use egui::Key;
+        let keys = [
+            Key::ArrowDown,
+            Key::ArrowUp,
+            Key::Home,
+            Key::End,
+            Key::Enter,
+            Key::Space,
+            Key::Escape,
+        ];
+        for key in keys {
+            if !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)) {
+                continue;
+            }
+            let Some(menu) = self.context_menu.as_mut() else {
+                return;
+            };
+            match menu.key(key) {
+                Some(MenuEvent::Run(cmd)) => self.run_menu_command(ctx, cmd),
+                Some(MenuEvent::Close) => self.context_menu = None,
+                None => {}
+            }
+        }
+    }
+
+    fn context_menu_ui(&mut self, ctx: &egui::Context, pal: &Palette) {
+        let Some(menu) = self.context_menu.as_mut() else {
+            return;
+        };
+        match context_menu::ui(ctx, menu, pal, IS_MAC, self.show_hidden) {
+            Some(MenuEvent::Run(cmd)) => self.run_menu_command(ctx, cmd),
+            Some(MenuEvent::Close) => self.context_menu = None,
+            None => {}
+        }
+    }
+
+    /// Runs a menu command on the menu's target, then closes the menu.
+    fn run_menu_command(&mut self, ctx: &egui::Context, cmd: Command) {
+        let Some(menu) = self.context_menu.take() else {
+            return;
+        };
+        let p = menu.pane;
+        self.set_active(p);
+        match cmd {
+            Command::CopyFolderPath => {
+                self.apply_path_event(ctx, p, PathBarEvent::CopyPath);
+                return;
+            }
+            Command::FolderProperties => {
+                let folder = self.panes[p].tab().path.clone();
+                self.open_properties(ctx, folder, Vec::new(), 0);
+                return;
+            }
+            _ => {}
+        }
+        let Some(action) = cmd.action() else {
+            return;
+        };
+        let names = match menu.target {
+            MenuTarget::Items(names) => Some(names),
+            MenuTarget::Folder => None,
+        };
+        // Open, rename and new tab act on the cursor entry: put the cursor
+        // on the menu's single target (or, for several, back where it was
+        // when the menu opened). A refresh may have moved it meanwhile.
+        let on_cursor = matches!(cmd, Command::Open | Command::Rename | Command::OpenInNewTab);
+        if on_cursor {
+            let cursor_to = match names.as_deref() {
+                Some([one]) => Some(one),
+                _ => menu.cursor_name.as_ref(),
+            };
+            let tab = self.panes[p].tab_mut();
+            let back = cursor_to.is_some_and(|n| tab.put_cursor_on(n));
+            if !back {
+                self.notice = Some(Notice {
+                    text: "메뉴를 연 항목이 목록에 없습니다".into(),
+                    error: true,
+                });
+                return;
+            }
+        }
+        self.panes[p].tab_mut().menu_names = names;
+        self.apply_action(ctx, action);
+        // The tab may have changed (new tab, folder opened): clear on all.
+        for tab in self.panes[p].tabs.iter_mut() {
+            tab.menu_names = None;
+        }
+    }
+
+    /// Properties of the active pane's selection (or cursor entry); the
+    /// folder itself on `..`.
+    fn properties_of_selection(&mut self, ctx: &egui::Context, p: usize) {
+        let tab = self.panes[p].tab();
+        let names = tab.operation_names();
+        let folders = tab.folder_count(&names);
+        let folder = tab.path.clone();
+        self.open_properties(ctx, folder, names, folders);
+    }
+
+    fn open_properties(
+        &mut self,
+        ctx: &egui::Context,
+        folder: PathBuf,
+        names: Vec<OsString>,
+        folders: usize,
+    ) {
+        let generation = self.jobs.next_generation();
+        let props = Properties::new(folder, names, folders, generation);
+        let paths = props.paths();
+        let single = props.single();
+        let cancel = props.cancel.clone();
+        self.properties = Some(props);
+        let started = self.jobs.spawn(ctx, move || {
+            let info = single.then(|| filesystem::info::info(&paths[0]));
+            let total = ops::size::total_size(&paths, &cancel);
+            JobResult::Properties {
+                generation,
+                info,
+                total,
+            }
+        });
+        if !started {
+            if let Some(p) = self.properties.as_mut() {
+                p.info = Some(Err(std::io::Error::other("작업을 시작하지 못했습니다")));
+            }
+        }
+    }
+
+    fn properties_ui(&mut self, ctx: &egui::Context, pal: &Palette) {
+        let Some(p) = self.properties.as_mut() else {
+            return;
+        };
+        if properties::ui(ctx, p, pal, platform::SIZE_UNIT_BASE) {
+            self.properties = None;
+        }
     }
 
     fn apply_path_event(&mut self, ctx: &egui::Context, p: usize, event: PathBarEvent) {
@@ -2362,6 +2582,7 @@ impl eframe::App for RustPaneApp {
                 self.handle_popup_keys(ctx, &events);
             }
             Layer::RecentPopup => {}
+            Layer::Menu if self.context_menu.is_some() => self.handle_menu_keys(ctx),
             layer if layer.widget_owned() => {}
             _ => self.handle_input(ctx, clip),
         }
@@ -2391,6 +2612,8 @@ impl eframe::App for RustPaneApp {
         self.drop_os_files(ctx);
         self.drag_tooltip(ctx);
         self.recent_popup_ui(ctx, &pal);
+        self.context_menu_ui(ctx, &pal);
+        self.properties_ui(ctx, &pal);
         self.pattern_dialog_ui(ctx);
         self.confirm_dialog(ctx, &pal);
         self.new_folder_dialog(ctx, &pal);

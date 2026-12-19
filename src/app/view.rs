@@ -3,8 +3,8 @@
 //! free apart from scrolling.
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Id, Modifiers, Rect, Sense, Stroke, StrokeKind,
-    TextFormat, TextStyle, Ui, Vec2, text::LayoutJob,
+    self, Align2, Color32, CornerRadius, FontId, Id, Modifiers, Pos2, Rect, Sense, Stroke,
+    StrokeKind, TextFormat, TextStyle, Ui, Vec2, text::LayoutJob,
 };
 
 use std::collections::HashSet;
@@ -46,6 +46,11 @@ pub struct PaneOutput {
     pub dropped: Option<DragFiles>,
     /// Middle click on a row: a folder opens in a new tab.
     pub middle_clicked_row: Option<usize>,
+    /// Right click in the list: on a row (`Some`) or empty space, and
+    /// where the pointer was.
+    pub context_menu: Option<(Option<usize>, Pos2)>,
+    /// The cursor row on screen, if drawn (`Shift+F10` menu opens there).
+    pub cursor_rect: Option<Rect>,
     pub tab_events: Vec<TabEvent>,
 }
 
@@ -81,6 +86,8 @@ impl Default for PaneOutput {
             rename: None,
             dropped: None,
             middle_clicked_row: None,
+            context_menu: None,
+            cursor_rect: None,
             tab_events: Vec::new(),
         }
     }
@@ -322,6 +329,10 @@ fn list(
     if bg.clicked() {
         out.clicked_empty = true;
         out.interacted = true;
+    } else if bg.secondary_clicked() {
+        let pos = bg.interact_pointer_pos().unwrap_or(area.left_top());
+        out.context_menu = Some((None, pos));
+        out.interacted = true;
     }
 
     let memo_id = id.with("scroll");
@@ -358,6 +369,10 @@ fn list(
             } else if resp.middle_clicked() {
                 out.middle_clicked_row = Some(index);
                 out.interacted = true;
+            } else if resp.secondary_clicked() {
+                let pos = resp.interact_pointer_pos().unwrap_or(rect.left_bottom());
+                out.context_menu = Some((Some(index), pos));
+                out.interacted = true;
             } else if resp.clicked() {
                 let mods = ui.input(|i| i.modifiers);
                 out.clicked_row = Some((index, mods));
@@ -378,6 +393,9 @@ fn list(
                 resp.dnd_set_drag_payload(DragFiles { from: id, paths });
             }
             let is_cursor = index == tab.cursor();
+            if is_cursor {
+                out.cursor_rect = Some(rect);
+            }
             let selected = matches!(row, Row::Entry(e) if tab.is_selected(e));
             let dimmed =
                 matches!((row, cut_names), (Row::Entry(e), Some(c)) if c.contains(&e.name));
