@@ -140,7 +140,9 @@ fn one_tab(
     events: &mut Vec<TabEvent>,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::CLICK | Sense::DRAG);
-    let hovered = resp.hovered();
+    // Not `hovered()`: that turns false while the pointer is on this tab's
+    // own `×`, which would then hide the `×` before it can be clicked.
+    let hovered = resp.contains_pointer();
     let fill = if is_active {
         pal.header_bg
     } else if hovered {

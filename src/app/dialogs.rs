@@ -57,9 +57,12 @@ pub struct Confirm {
     /// `Enter` came before the check of this text was done: decide when
     /// it is. Typing after `Enter` makes it lapse.
     run_for: Option<String>,
-    /// The check found the folder missing after `Enter`: the run button
-    /// takes the focus (the next `Enter` makes it and runs).
+    /// The folder is missing and `Enter` came from elsewhere than the run
+    /// button: the run button takes the focus (the next `Enter` makes it
+    /// and runs).
     focus_run: bool,
+    /// The run button had the focus last frame: `Enter` is a press of it.
+    run_focused: bool,
 }
 
 impl Confirm {
@@ -80,6 +83,7 @@ impl Confirm {
             shown: None,
             run_for: None,
             focus_run: false,
+            run_focused: false,
         }
     }
 
@@ -137,13 +141,22 @@ impl Confirm {
 
     /// `Enter` or the run button, after this frame's typing. True if it
     /// runs now; until the text is checked it waits ([`Self::check_done`]).
-    pub fn request_run(&mut self) -> bool {
+    /// A missing folder is made only by the run button (`on_run`: clicked,
+    /// or `Enter` while it has the focus). `Enter` elsewhere stops once
+    /// and moves the focus there: typed or pasted text with `Enter` right
+    /// after it would otherwise make a folder before the hint shows (a
+    /// local check is done within a frame; Windows E2E D6).
+    pub fn request_run(&mut self, on_run: bool) -> bool {
         match self.fresh() {
             None => {
                 self.run_for = Some(self.target.clone());
                 false
             }
             Some(Dest::NotFolder) => false,
+            Some(Dest::Missing { .. }) if !on_run => {
+                self.focus_run = true;
+                false
+            }
             Some(_) => true,
         }
     }
@@ -202,7 +215,7 @@ pub fn confirm_ui(ctx: &egui::Context, c: &mut Confirm, pal: &Palette) -> Outcom
         if std::mem::take(&mut c.just_opened) {
             path_bar::focus_select_all(ui.ctx(), &output, field_id, &c.target);
         }
-        if enter && c.request_run() {
+        if enter && c.request_run(c.run_focused) {
             outcome = Outcome::Run;
         }
         let missing = match &c.shown {
@@ -244,9 +257,10 @@ pub fn confirm_ui(ctx: &egui::Context, c: &mut Confirm, pal: &Palette) -> Outcom
             if std::mem::take(&mut c.focus_run) {
                 run.request_focus();
             }
-            if run.clicked() && c.request_run() {
+            if run.clicked() && c.request_run(true) {
                 outcome = Outcome::Run;
             }
+            c.run_focused = run.has_focus();
             if ui.button("취소").clicked() {
                 outcome = Outcome::Cancel;
             }
@@ -697,18 +711,21 @@ mod tests {
         assert!(c.create());
     }
 
+    /// `(dest, field Enter runs, run button runs, create)`.
     #[test]
     fn enter_after_check_runs_or_blocks() {
-        for (dest, runs, create) in [
-            (Dest::Folder, true, false),
-            (Dest::Unknown, true, false),
-            (missing(), true, true),
-            (Dest::NotFolder, false, false),
+        for (dest, field, button, create) in [
+            (Dest::Folder, true, true, false),
+            (Dest::Unknown, true, true, false),
+            (missing(), false, true, true),
+            (Dest::NotFolder, false, false, false),
         ] {
             let mut c = confirm();
             c.start_check(1);
             assert!(!c.check_done(1, dest.clone()));
-            assert_eq!(c.request_run(), runs, "{dest:?}");
+            assert_eq!(c.request_run(false), field, "{dest:?}");
+            assert_eq!(c.focus_run, dest == missing(), "{dest:?}");
+            assert_eq!(c.request_run(true), button, "{dest:?}");
             assert_eq!(c.create(), create, "{dest:?}");
         }
     }
@@ -719,22 +736,22 @@ mod tests {
     fn enter_before_check_waits() {
         let mut c = confirm();
         c.start_check(1);
-        assert!(!c.request_run());
+        assert!(!c.request_run(false));
         assert!(c.check_done(1, Dest::Folder));
 
         let mut c = confirm();
         c.start_check(1);
-        assert!(!c.request_run());
+        assert!(!c.request_run(false));
         assert!(!c.check_done(1, missing()));
         assert!(c.focus_run);
-        assert!(c.request_run());
+        assert!(c.request_run(true));
         assert!(c.create());
 
         let mut c = confirm();
         c.start_check(1);
-        assert!(!c.request_run());
+        assert!(!c.request_run(false));
         assert!(!c.check_done(1, Dest::NotFolder));
-        assert!(!c.request_run());
+        assert!(!c.request_run(false));
     }
 
     /// Typing after `Enter` makes the wait lapse (the `Enter` was for the
@@ -743,7 +760,7 @@ mod tests {
     fn typing_after_enter_drops_the_wait() {
         let mut c = confirm();
         c.start_check(1);
-        assert!(!c.request_run());
+        assert!(!c.request_run(false));
         c.target.push('x');
         assert!(!c.check_done(7, Dest::Folder));
         assert_eq!(c.shown, None);
@@ -751,7 +768,7 @@ mod tests {
         assert!(!c.waiting());
         c.start_check(2);
         assert!(!c.check_done(2, Dest::Folder), "nobody pressed Enter");
-        assert!(c.request_run());
+        assert!(c.request_run(false));
     }
 
     /// Text changed in the same frame as `Enter` (or while the old check
@@ -766,7 +783,7 @@ mod tests {
         assert_eq!(c.shown, Some(missing()));
         assert!(!c.create());
         assert!(!c.blocked());
-        assert!(!c.request_run());
+        assert!(!c.request_run(false));
         assert!(c.waiting());
         assert!(c.needs_check());
         c.start_check(2);
@@ -781,13 +798,13 @@ mod tests {
         let mut c = confirm();
         c.start_check(1);
         c.target.push('x');
-        assert!(!c.request_run());
+        assert!(!c.request_run(false));
         assert!(!c.check_done(1, Dest::Folder));
         assert!(c.waiting());
         c.start_check(2);
         assert!(!c.check_done(2, missing()));
         assert!(c.focus_run);
-        assert!(c.request_run());
+        assert!(c.request_run(true));
         assert!(c.create());
     }
 }

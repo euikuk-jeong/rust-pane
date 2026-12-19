@@ -2587,6 +2587,13 @@ mod tests {
         frame(vec![]);
         let out = frame(click(second, egui::PointerButton::Middle));
         assert_eq!(out, vec![TabEvent::Close(1)]);
+        // `×` of the inactive tab: shown on hover, then clicked. The tab
+        // must stay "hovered" while the pointer is on its `×`.
+        let cross = egui::pos2(8.0 + 200.0 + 2.0 + 200.0 - 6.0 - 8.0, 18.0);
+        frame(vec![egui::Event::PointerMoved(cross)]);
+        frame(vec![]);
+        let out = frame(click(cross, egui::PointerButton::Primary));
+        assert_eq!(out, vec![TabEvent::Close(1)]);
         frame(vec![]);
         let plus = egui::pos2(1000.0 - 8.0 - 12.0, 18.0);
         let out = frame(click(plus, egui::PointerButton::Primary));
@@ -2744,6 +2751,19 @@ mod tests {
         assert_eq!(frame(&mut c, typed), dialogs::Outcome::Open);
         assert_eq!(c.target, "2", "the field had all text selected");
         assert!(c.needs_check() && !c.create());
+
+        // Windows E2E D6: pasted text, its check done before the next
+        // frame, then `Enter` in the field. The user may not have seen the
+        // hint: it stops and focuses the run button; the next `Enter` runs.
+        let mut c = Confirm::new(Kind::Copy, vec![PathBuf::from("/a/x")], None, "/b".into());
+        assert_eq!(frame(&mut c, vec![]), dialogs::Outcome::Open);
+        c.start_check(1);
+        let first = PathBuf::from("/b/new");
+        assert!(!c.check_done(1, dest::Dest::Missing { first }));
+        assert_eq!(frame(&mut c, vec![enter()]), dialogs::Outcome::Open);
+        assert_eq!(frame(&mut c, vec![]), dialogs::Outcome::Open);
+        assert_eq!(frame(&mut c, vec![enter()]), dialogs::Outcome::Run);
+        assert!(c.create());
 
         let mut c = Confirm::new(Kind::Move, vec![PathBuf::from("/a/x")], None, "/b".into());
         c.start_check(1);

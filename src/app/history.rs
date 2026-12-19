@@ -31,7 +31,7 @@ impl History {
 
     /// `Alt+←`: the path to go to, if any. `current` moves to forward.
     pub fn back(&mut self, current: &Path) -> Option<PathBuf> {
-        let target = self.back.pop()?;
+        let target = pop_other(&mut self.back, current)?;
         push_capped(&mut self.forward, current.to_path_buf());
         self.remember(&target);
         Some(target)
@@ -39,7 +39,7 @@ impl History {
 
     /// `Alt+→`: the reverse of [`Self::back`].
     pub fn forward(&mut self, current: &Path) -> Option<PathBuf> {
-        let target = self.forward.pop()?;
+        let target = pop_other(&mut self.forward, current)?;
         push_capped(&mut self.back, current.to_path_buf());
         self.remember(&target);
         Some(target)
@@ -91,6 +91,18 @@ impl History {
     }
 }
 
+/// Pops the newest entry that is not `current`. Tabs share the history, so
+/// entries equal to the folder on screen can be on top; going "back" to
+/// them would do nothing, so they are dropped.
+fn pop_other(stack: &mut Vec<PathBuf>, current: &Path) -> Option<PathBuf> {
+    while let Some(path) = stack.pop() {
+        if path != current {
+            return Some(path);
+        }
+    }
+    None
+}
+
 fn push_capped(stack: &mut Vec<PathBuf>, path: PathBuf) {
     if stack.last() == Some(&path) {
         return;
@@ -107,6 +119,23 @@ mod tests {
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
+    }
+
+    /// Tabs share the history, so the top of a stack can be the folder the
+    /// active tab already shows (a locked tab sent `/locked → /` to a new
+    /// tab, then the user came back to it). That entry is skipped.
+    #[test]
+    fn back_and_forward_skip_the_current_folder() {
+        let mut h = History::default();
+        h.visit(&p("/tabs"), &p("/locked"));
+        h.visit(&p("/locked"), &p("/tabs"));
+        assert_eq!(h.back(&p("/locked")), Some(p("/tabs")));
+
+        let mut h = History::default();
+        h.visit(&p("/a"), &p("/b"));
+        assert_eq!(h.back(&p("/b")), Some(p("/a")));
+        // Another tab already shows `/b`.
+        assert_eq!(h.forward(&p("/b")), None);
     }
 
     #[test]
