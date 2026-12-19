@@ -441,6 +441,17 @@ mod tests {
             fs::write(r.join(p), c).unwrap();
         }
         fs::write(r.join("sub/deep/big.bin"), b"ab\0cd world").unwrap();
+        // Windows hides by attribute, not by a leading dot.
+        #[cfg(windows)]
+        for p in [".hid", ".x.rs"] {
+            let ok = std::process::Command::new("attrib")
+                .arg("+h")
+                .arg(r.join(p))
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+        }
         t
     }
 
@@ -502,17 +513,15 @@ mod tests {
         let mut q = query(t.path(), "");
         q.kind = KindFilter::Folders;
         assert_eq!(run(q.clone()), ["sub", "sub/deep"]);
-        if cfg!(unix) {
-            q.hidden = true;
-            assert_eq!(run(q), [".hid", "sub", "sub/deep"]);
-            let mut q = query(t.path(), "*.rs");
-            q.hidden = true;
-            // A folder's own entries first, then its subfolders.
-            assert_eq!(
-                run(q),
-                [".x.rs", "a.rs", ".hid/e.rs", "sub/c.rs", "sub/deep/d.rs"]
-            );
-        }
+        q.hidden = true;
+        assert_eq!(run(q), [".hid", "sub", "sub/deep"]);
+        let mut q = query(t.path(), "*.rs");
+        q.hidden = true;
+        // A folder's own entries first, then its subfolders.
+        assert_eq!(
+            run(q),
+            [".x.rs", "a.rs", ".hid/e.rs", "sub/c.rs", "sub/deep/d.rs"]
+        );
     }
 
     #[test]
