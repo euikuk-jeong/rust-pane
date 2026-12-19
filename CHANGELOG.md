@@ -7,6 +7,36 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-19
+
+Windows 실기기 E2E 검증에서 찾은 문제를 고치고 화면을 다듬었습니다.
+아래 수정은 Windows 11에서 확인했습니다. macOS 실기기 확인은 아직입니다.
+
+### 변경
+
+- **새 화면**: OS UI 글꼴(Windows Segoe UI, macOS SF), 둥근 카드형 pane,
+  활성 pane 강조 테두리, 줄무늬 행, 둥근 커서, 새 폴더·파일 아이콘.
+- 휴지통이 모두 실패한 작업은 "완료" 대신 "실패: N개 항목"으로 표시합니다.
+  휴지통 실패 질문에 답한 항목은 작업 패널과 실패 개수에서 빠집니다.
+
+### 수정
+
+- **데이터 보호**: 휴지통이 없는 드라이브(네트워크·일부 이동식)에서
+  휴지통 삭제가 묻지 않고 영구 삭제되던 문제. 이제 휴지통 실패로 처리해
+  영구 삭제할지 묻습니다(Windows).
+- 삭제 확인창에서 `Enter`가 기본 버튼(휴지통 = 실행, 영구 삭제 = 취소)을
+  누르지 않던 문제.
+- 읽기 전용 속성이 있는 빈 폴더를 영구 삭제·볼륨 간 이동 후 지우지 못하던
+  문제(Windows).
+- 작업 패널에서 줄바꿈된 실패 이유의 둘째 줄이 잘리던 문제.
+- `F2`로 NFD 이름(macOS·결합 악센트)을 고치면 고치지 않은 부분까지 NFC로
+  바뀌던 문제. 이제 바꾼 부분만 바뀝니다.
+- `%TEMP%`처럼 8.3 짧은 이름(`EKJEON~1`)이 든 경로로 가면 사이드바 홈이
+  강조되지 않고 이력에 같은 폴더가 두 번 남던 문제. 경로를 긴 이름으로
+  바꿔 씁니다(Windows).
+- `Alt+D`에 없는 경로를 넣은 뒤 정상 이동·`Esc`를 해도 상태바 오류 문구가
+  남던 문제.
+
 ## [0.1.0] - 2026-12-16
 
 첫 공개 버전. Windows·macOS 듀얼 패널 파일 관리자의 기본 파일 관리.
@@ -38,5 +68,6 @@
 - 앱에서 탐색기·Finder로 끌어 내보내기, 우클릭 메뉴, 탭, 미리보기는 다음
   버전에서.
 
-[Unreleased]: https://github.com/euikuk-jeong/rust-pane/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/euikuk-jeong/rust-pane/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/euikuk-jeong/rust-pane/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/euikuk-jeong/rust-pane/releases/tag/v0.1.0
