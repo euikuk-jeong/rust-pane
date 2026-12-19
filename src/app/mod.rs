@@ -60,6 +60,7 @@ use crate::filesystem::ops::{self, OpError};
 use crate::filesystem::path_input::{self, Resolved};
 use crate::filesystem::{self, format, listing, name};
 use crate::platform;
+use crate::platform::shell::Picked;
 use clipboard::FileClip;
 use context_menu::{Command, ContextMenu, Facts, MenuEvent, Target as MenuTarget};
 use dialogs::{
@@ -86,6 +87,8 @@ use theme::Palette;
 use view::{DragFiles, PaneOutput, RenameEvent};
 
 const IS_MAC: bool = cfg!(target_os = "macos");
+/// Second re-read after a Windows shell menu command.
+const SHELL_REFRESH_DELAY: Duration = Duration::from_millis(1500);
 const IS_WINDOWS: bool = cfg!(windows);
 /// Path bar suggestions shown at most.
 const MAX_COMPLETIONS: usize = 50;
@@ -167,6 +170,11 @@ pub struct RustPaneApp {
     close_tab_ask: Option<CloseTabAsk>,
     /// Right-click (or `Shift+F10`) menu of a pane's list.
     context_menu: Option<ContextMenu>,
+    /// The main window's Windows `HWND`, for the shell menu (set every
+    /// frame; `None` on other systems).
+    hwnd: Option<isize>,
+    /// When to re-read both panes after a Windows shell menu command.
+    shell_refresh_at: Option<Instant>,
     /// Properties window.
     properties: Option<Properties>,
     /// `F3` windows, each its own OS window.
@@ -320,6 +328,8 @@ impl RustPaneApp {
             delete: None,
             close_tab_ask: None,
             context_menu: None,
+            hwnd: None,
+            shell_refresh_at: None,
             properties: None,
             previews: Vec::new(),
             external_ask: None,
@@ -1689,7 +1699,7 @@ impl RustPaneApp {
             Action::NextTab => self.cycle_tab(ctx, p, true),
             Action::PrevTab => self.cycle_tab(ctx, p, false),
             Action::OpenInNewTab => self.open_in_new_tab(ctx, p),
-            Action::ContextMenu => self.open_menu_from_keyboard(p),
+            Action::ContextMenu => self.open_menu_from_keyboard(ctx, p),
             Action::Properties => self.properties_of_selection(ctx, p),
             Action::View(mode) => {
                 tab.view = mode;
@@ -2019,7 +2029,7 @@ impl RustPaneApp {
             }
         }
         if let Some((row, pos)) = out.context_menu {
-            self.open_context_menu(p, row, pos, false);
+            self.open_context_menu(ctx, p, row, pos, false);
         }
         // Last: they may switch the tab the events above were about.
         self.apply_tab_events(ctx, p, out.tab_events);
@@ -2029,7 +2039,14 @@ impl RustPaneApp {
     /// right-clicked (or the cursor row, from the keyboard); `None` for
     /// empty space. A selected row targets the whole selection; another
     /// row gets the cursor and is the only target (the selection stays).
-    fn open_context_menu(&mut self, p: usize, row: Option<usize>, pos: egui::Pos2, keyboard: bool) {
+    fn open_context_menu(
+        &mut self,
+        ctx: &egui::Context,
+        p: usize,
+        row: Option<usize>,
+        pos: egui::Pos2,
+        keyboard: bool,
+    ) {
         self.recent_popup = None;
         let can_paste = self.clipboard.is_some();
         let tab = self.panes[p].tab_mut();
@@ -2051,26 +2068,144 @@ impl RustPaneApp {
                 count: names.len(),
                 folders: tab.folder_count(names),
                 can_paste,
+                shell: platform::shell::KIND,
+                same_folder: platform::shell::same_folder(&tab.paths_of(names)),
             },
             MenuTarget::Folder => Facts {
                 can_paste,
                 ..Facts::default()
             },
         };
+        // Windows `Shift+right click` on items: straight to Explorer's
+        // menu (its extended verbs too), as in Explorer.
+        let shift = !keyboard && ctx.input(|i| i.modifiers.shift);
+        if let MenuTarget::Items(names) = &target {
+            if shift && facts.shell == platform::shell::Kind::Windows {
+                if facts.same_folder {
+                    self.show_shell_menu(ctx, p, names.clone(), pos, true);
+                    return;
+                }
+                self.notice = Some(Notice {
+                    text: "Windows 메뉴는 같은 폴더의 항목만 열 수 있습니다".into(),
+                    error: true,
+                });
+            }
+        }
         let mut menu = ContextMenu::new(p, target, facts, pos, keyboard);
         menu.cursor_name = cursor_name;
         self.context_menu = Some(menu);
     }
 
+    /// Windows: Explorer's menu for `names` of pane `p` at `pos` (in
+    /// points, window coordinates). Blocks while it is up. A command that
+    /// ran may have changed both panes' folders: both are re-read.
+    fn show_shell_menu(
+        &mut self,
+        ctx: &egui::Context,
+        p: usize,
+        names: Vec<OsString>,
+        pos: egui::Pos2,
+        extended: bool,
+    ) {
+        let Some(hwnd) = self.hwnd else {
+            return;
+        };
+        let paths = self.panes[p].tab().paths_of(&names);
+        let ppp = ctx.pixels_per_point();
+        let at = ((pos.x * ppp).round() as i32, (pos.y * ppp).round() as i32);
+        match platform::shell::shell_menu(hwnd, &paths, at, extended) {
+            Ok(Picked::Nothing) => {}
+            Ok(Picked::Ran) => {
+                for q in 0..2 {
+                    self.refresh(ctx, q);
+                }
+                // The shell may finish later (delete, zip run on its own
+                // threads): read again once more.
+                self.shell_refresh_at = Some(Instant::now() + SHELL_REFRESH_DELAY);
+            }
+            Ok(Picked::Rename) => {
+                // One item: inline rename; several: the multi rename window.
+                let tab = self.panes[p].tab_mut();
+                let action = match names.as_slice() {
+                    [one] if tab.put_cursor_on(one) => Action::Rename,
+                    [_] => return,
+                    _ => Action::MultiRename,
+                };
+                tab.menu_names = Some(names);
+                self.apply_action(ctx, action);
+                for tab in self.panes[p].tabs.iter_mut() {
+                    tab.menu_names = None;
+                }
+            }
+            Err(e) => {
+                self.notice = Some(Notice {
+                    text: format!("Windows 메뉴를 열 수 없습니다: {e}"),
+                    error: true,
+                });
+            }
+        }
+    }
+
+    /// One thing the menu reported (mouse or keys).
+    fn on_menu_event(&mut self, ctx: &egui::Context, event: MenuEvent) {
+        match event {
+            MenuEvent::Run(cmd) => self.run_menu_command(ctx, cmd),
+            MenuEvent::Close => self.context_menu = None,
+            MenuEvent::OpenSub { keyboard } => {
+                let Some(menu) = self.context_menu.as_mut() else {
+                    return;
+                };
+                let tab = self.panes[menu.pane].tab();
+                let apps = match &menu.target {
+                    MenuTarget::Items(names) => tab
+                        .file_paths(names)
+                        .first()
+                        .map(|f| platform::shell::apps_for(f))
+                        .unwrap_or_default(),
+                    MenuTarget::Folder => Vec::new(),
+                };
+                menu.sub = Some(context_menu::SubMenu::new(apps, keyboard));
+            }
+            MenuEvent::OpenWithApp(i) => {
+                let Some(menu) = self.context_menu.take() else {
+                    return;
+                };
+                let MenuTarget::Items(names) = &menu.target else {
+                    return;
+                };
+                let files = self.panes[menu.pane].tab().file_paths(names);
+                let app = match menu.sub.as_ref().and_then(|s| s.apps.get(i)) {
+                    Some(a) => a.path.clone(),
+                    // "다른 앱…": the OS file dialog, in the apps folder.
+                    None => match rfd::FileDialog::new()
+                        .set_title("다음으로 열기")
+                        .set_directory("/Applications")
+                        .add_filter("앱", &["app"])
+                        .pick_file()
+                    {
+                        Some(app) => app,
+                        None => return,
+                    },
+                };
+                if let Err(e) = platform::shell::open_with(&app, &files) {
+                    self.notice = Some(Notice {
+                        text: format!("열 수 없습니다: {e}"),
+                        error: true,
+                    });
+                }
+            }
+        }
+    }
+
     /// `Shift+F10`: the menu next to the cursor row (the folder menu on
     /// `..`), or at the top of the list if the row is not on screen.
-    fn open_menu_from_keyboard(&mut self, p: usize) {
+    fn open_menu_from_keyboard(&mut self, ctx: &egui::Context, p: usize) {
         let cursor = self.panes[p].tab().cursor();
         let pos = match self.cursor_rect[p] {
             Some(r) => egui::pos2(r.left() + 40.0, r.bottom()),
             None => self.list_rect[p].left_top() + egui::vec2(40.0, 0.0),
         };
-        self.open_context_menu(p, Some(cursor), pos, true);
+        self.open_context_menu(ctx, p, Some(cursor), pos, true);
     }
 
     /// Menu keys are consumed: an `Enter` that runs "휴지통으로" must not
@@ -2080,6 +2215,8 @@ impl RustPaneApp {
         let keys = [
             Key::ArrowDown,
             Key::ArrowUp,
+            Key::ArrowLeft,
+            Key::ArrowRight,
             Key::Home,
             Key::End,
             Key::Enter,
@@ -2093,10 +2230,8 @@ impl RustPaneApp {
             let Some(menu) = self.context_menu.as_mut() else {
                 return;
             };
-            match menu.key(key) {
-                Some(MenuEvent::Run(cmd)) => self.run_menu_command(ctx, cmd),
-                Some(MenuEvent::Close) => self.context_menu = None,
-                None => {}
+            if let Some(event) = menu.key(key) {
+                self.on_menu_event(ctx, event);
             }
         }
     }
@@ -2109,10 +2244,8 @@ impl RustPaneApp {
             hidden_shown: self.show_hidden,
             view: self.panes[menu.pane].tab().view,
         };
-        match context_menu::ui(ctx, menu, pal, IS_MAC, checks) {
-            Some(MenuEvent::Run(cmd)) => self.run_menu_command(ctx, cmd),
-            Some(MenuEvent::Close) => self.context_menu = None,
-            None => {}
+        if let Some(event) = context_menu::ui(ctx, menu, pal, IS_MAC, checks) {
+            self.on_menu_event(ctx, event);
         }
     }
 
@@ -2131,6 +2264,24 @@ impl RustPaneApp {
             Command::FolderProperties => {
                 let folder = self.panes[p].tab().path.clone();
                 self.open_properties(ctx, folder, Vec::new(), 0);
+                return;
+            }
+            Command::ShellMenu => {
+                if let MenuTarget::Items(names) = menu.target {
+                    self.show_shell_menu(ctx, p, names, menu.pos, false);
+                }
+                return;
+            }
+            Command::RevealInFinder => {
+                if let MenuTarget::Items(names) = &menu.target {
+                    let paths = self.panes[p].tab().paths_of(names);
+                    if let Err(e) = platform::shell::reveal(&paths) {
+                        self.notice = Some(Notice {
+                            text: format!("Finder에서 열 수 없습니다: {e}"),
+                            error: true,
+                        });
+                    }
+                }
                 return;
             }
             _ => {}
@@ -3181,8 +3332,26 @@ fn start_dir() -> PathBuf {
         .unwrap_or_else(|| Path::new(std::path::MAIN_SEPARATOR_STR).to_path_buf())
 }
 
+/// The main window's `HWND` (Windows only: the shell menu needs an owner).
+fn window_handle(frame: &eframe::Frame) -> Option<isize> {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        match frame.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+            _ => None,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = frame;
+        None
+    }
+}
+
 impl eframe::App for RustPaneApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.hwnd = window_handle(frame);
         self.receive_background(ctx);
         self.thumbs.poll(ctx);
         release_stray_focus(ctx);
@@ -3228,6 +3397,17 @@ impl eframe::App for RustPaneApp {
         }
         if let Some(wait) = self.quick_search.tick(Instant::now()) {
             ctx.request_repaint_after(wait);
+        }
+        if let Some(at) = self.shell_refresh_at {
+            let now = Instant::now();
+            if now >= at {
+                self.shell_refresh_at = None;
+                for p in 0..2 {
+                    self.refresh(ctx, p);
+                }
+            } else {
+                ctx.request_repaint_after(at - now);
+            }
         }
 
         let pal = Palette::for_visuals(&ctx.style().visuals);

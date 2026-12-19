@@ -65,6 +65,12 @@ rfd = "0.17"
 # Already in the tree (std, eframe). Alternative: `nix` (a larger wrapper
 # for one call).
 libc = "0.2"
+# Right-click menu: "Finder에서 보기" and "다음으로 열기" (NSWorkspace,
+# Launch Services). Already in the tree (arboard, rfd). Alternative:
+# `open -R` (one file at a time, no app list).
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSFileManager", "NSString", "NSURL"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 trash = { version = "~5.2", default-features = false, features = ["chrono"] }
@@ -75,6 +81,14 @@ trash = { version = "~5.2", default-features = false, features = ["chrono"] }
 # Alternative: probe `A:\`..`Z:\` with `fs::metadata` (can hang per drive).
 # 0.61 is already in the tree via winit's dependencies.
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+# Right-click menu: Explorer's own menu (`IContextMenu`, COM). 0.62 is
+# already in the tree via `trash`. Alternative: `windows-sys` (raw COM
+# vtables by hand: much more unsafe code).
+# The main window's HWND from eframe (the shell menu's owner). Already in
+# the tree via eframe/winit. Alternative: `GetActiveWindow` (wrong when a
+# preview window is active).
+raw-window-handle = "0.6"
+windows = { version = "0.62", features = ["Win32_Graphics_Gdi", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 # Real temp directories for file system tests. Alternative: manual dirs in
