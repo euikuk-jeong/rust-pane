@@ -2224,17 +2224,19 @@ impl RustPaneApp {
     /// matter). A file already open brings its window to the front.
     fn open_preview(&mut self, ctx: &egui::Context, p: usize) {
         let tab = self.panes[p].tab();
-        let Some(entry) = tab.cursor_entry() else {
-            return;
+        let file = match tab.cursor_row() {
+            Some(pane::Row::Entry(e)) if !e.is_dir() => e,
+            // `..` is a folder too.
+            Some(_) => {
+                self.notice = Some(Notice {
+                    text: "폴더는 미리볼 수 없습니다".into(),
+                    error: false,
+                });
+                return;
+            }
+            None => return,
         };
-        if entry.is_dir() {
-            self.notice = Some(Notice {
-                text: "폴더는 미리볼 수 없습니다".into(),
-                error: false,
-            });
-            return;
-        }
-        let path = tab.path.join(&entry.name);
+        let path = tab.path.join(&file.name);
         self.preview_path(ctx, path);
     }
 

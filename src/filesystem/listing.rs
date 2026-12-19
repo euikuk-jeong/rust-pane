@@ -5,6 +5,7 @@
 //! cannot read are counted in [`Listing::skipped`], and entries whose
 //! metadata it cannot read keep their name with unknown size and date.
 
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
@@ -47,11 +48,19 @@ impl Entry {
     }
 
     /// File name without the extension. Directories keep the full name.
-    pub fn stem(&self) -> &OsStr {
-        if self.is_dir() {
-            return &self.name;
+    /// A relative path name (search results list, `deep\three.rs`) keeps
+    /// its folders: only the extension goes.
+    pub fn stem(&self) -> Cow<'_, OsStr> {
+        let path = Path::new(&self.name);
+        if self.is_dir() || path.extension().is_none() {
+            return Cow::Borrowed(&self.name);
         }
-        Path::new(&self.name).file_stem().unwrap_or(&self.name)
+        match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => {
+                Cow::Owned(path.with_extension("").into_os_string())
+            }
+            _ => Cow::Borrowed(path.file_stem().unwrap_or(&self.name)),
+        }
     }
 }
 
@@ -376,15 +385,43 @@ mod tests {
         };
         let f = entry("archive.tar.gz", EntryKind::File);
         assert_eq!(f.extension(), Some(OsStr::new("gz")));
-        assert_eq!(f.stem(), "archive.tar");
+        assert_eq!(&*f.stem(), "archive.tar");
         let dot = entry(".bashrc", EntryKind::File);
         assert_eq!(dot.extension(), None);
-        assert_eq!(dot.stem(), ".bashrc");
+        assert_eq!(&*dot.stem(), ".bashrc");
         let plain = entry("Makefile", EntryKind::File);
         assert_eq!(plain.extension(), None);
+        assert_eq!(&*plain.stem(), "Makefile");
         let d = entry("my.folder", EntryKind::Dir);
         assert_eq!(d.extension(), None);
-        assert_eq!(d.stem(), "my.folder");
+        assert_eq!(&*d.stem(), "my.folder");
+    }
+
+    /// Search results list names are relative paths: the folders stay in
+    /// the name column (Windows E2E S7).
+    #[test]
+    fn stem_of_relative_path_keeps_folders() {
+        let entry = |name: &str, kind| Entry {
+            name: Path::new(name).as_os_str().to_owned(),
+            kind,
+            is_symlink: false,
+            hidden: false,
+            size: None,
+            modified: None,
+        };
+        let sep = std::path::MAIN_SEPARATOR;
+        let nested = entry(&format!("deep{sep}deeper{sep}four.rs"), EntryKind::File);
+        assert_eq!(nested.extension(), Some(OsStr::new("rs")));
+        assert_eq!(
+            &*nested.stem(),
+            OsStr::new(&format!("deep{sep}deeper{sep}four"))
+        );
+        let dotfile = entry(&format!("deep{sep}.hidden"), EntryKind::File);
+        assert_eq!(&*dotfile.stem(), OsStr::new(&format!("deep{sep}.hidden")));
+        let multi = entry(&format!("a.b{sep}x.tar.gz"), EntryKind::File);
+        assert_eq!(&*multi.stem(), OsStr::new(&format!("a.b{sep}x.tar")));
+        let dir = entry(&format!("deep{sep}sub.d"), EntryKind::Dir);
+        assert_eq!(&*dir.stem(), OsStr::new(&format!("deep{sep}sub.d")));
     }
 
     #[test]

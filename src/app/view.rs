@@ -1280,7 +1280,7 @@ fn cells(e: &Entry, size_base: u64) -> (String, String, String, String) {
         None => String::new(),
     };
     let date = e.modified.map(format::modified).unwrap_or_default();
-    (name::display(e.stem()), ext, size, date)
+    (name::display(&e.stem()), ext, size, date)
 }
 
 /// Simple vector shapes instead of emoji icons: tabbed folder (darker
