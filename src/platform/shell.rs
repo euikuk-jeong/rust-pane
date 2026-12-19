@@ -221,7 +221,7 @@ mod win {
     use std::sync::mpsc::{Sender, channel};
 
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -246,10 +246,11 @@ mod win {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-        GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW,
-        RegisterClassW, SW_SHOWNORMAL, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-        TrackPopupMenuEx, TranslateMessage, WM_APP, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM,
-        WM_MENUCHAR, WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+        GetCursorPos, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW,
+        PostThreadMessageW, RegisterClassW, SW_SHOWNORMAL, SetForegroundWindow, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_DRAWITEM, WM_INITMENUPOPUP,
+        WM_MEASUREITEM, WM_MENUCHAR, WM_MOUSEMOVE, WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+        WindowFromPoint,
     };
     use windows::core::{Interface, PCSTR, PCWSTR, PSTR, w};
 
@@ -459,7 +460,30 @@ mod win {
         let picked = menu_for(helper, owner, paths, at, extended);
         // Back to the app (a dialog the command opened comes up on top).
         let _ = unsafe { SetForegroundWindow(owner) };
+        nudge_pointer(owner);
         picked
+    }
+
+    /// The menu took the mouse, so the app got "cursor left" and egui
+    /// forgot where the pointer is; it ignores clicks until the mouse moves
+    /// (E2E N2). Two mouse moves (1 px off, then the real spot) give it
+    /// the position back: one at the same spot is dropped by winit as a
+    /// spurious move. Only when the cursor is over the app window.
+    fn nudge_pointer(owner: HWND) {
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() || unsafe { WindowFromPoint(pt) } != owner {
+            return;
+        }
+        if !unsafe { ScreenToClient(owner, &mut pt) }.as_bool() {
+            return;
+        }
+        // MAKELPARAM: x low word, y high word (16-bit each, signed).
+        let lparam =
+            |x: i32, y: i32| LPARAM((((y as u16 as u32) << 16) | x as u16 as u32) as isize);
+        let off = if pt.x > 0 { pt.x - 1 } else { pt.x + 1 };
+        for x in [off, pt.x] {
+            let _ = unsafe { PostMessageW(Some(owner), WM_MOUSEMOVE, WPARAM(0), lparam(x, pt.y)) };
+        }
     }
 
     fn menu_for(
