@@ -83,6 +83,10 @@ pub struct TabState {
     /// over refreshes (shown and sorted as the folder's size), dropped
     /// when the pane goes to another folder.
     folder_sizes: HashMap<OsString, u64>,
+    /// While a right-click menu command runs: what it acts on, in place of
+    /// the selection (an unselected row was right-clicked; the selection
+    /// stays but is not the target).
+    pub menu_names: Option<Vec<OsString>>,
 }
 
 impl TabState {
@@ -105,6 +109,7 @@ impl TabState {
             scroll_to_cursor: true,
             moves: 0,
             folder_sizes: HashMap::new(),
+            menu_names: None,
         }
     }
 
@@ -297,6 +302,18 @@ impl TabState {
             .map(|p| p + offset)
     }
 
+    /// Puts the cursor on entry `name`. False if it is not listed (gone,
+    /// or hidden by the hidden-files setting).
+    pub fn put_cursor_on(&mut self, name: &OsString) -> bool {
+        match self.row_of(name) {
+            Some(row) => {
+                self.set_cursor(row);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// `..` row shown when the path has a parent (not at a root).
     pub fn has_parent_row(&self) -> bool {
         self.path.parent().is_some()
@@ -481,6 +498,9 @@ impl TabState {
     /// What a file operation acts on: the selection in list order, else the
     /// cursor entry. Empty on `..` or an empty list.
     pub fn operation_names(&self) -> Vec<OsString> {
+        if let Some(names) = &self.menu_names {
+            return names.clone();
+        }
         if self.selection.is_empty() {
             return self
                 .cursor_entry()
@@ -494,6 +514,31 @@ impl TabState {
             .filter(|n| self.selection.contains(*n))
             .cloned()
             .collect()
+    }
+
+    /// Right click (or `Shift+F10`) on `row`: what the menu acts on. A
+    /// selected row: the whole selection. Another entry: the cursor goes
+    /// there and it is the only target; the selection stays. `..`, empty
+    /// space or no row: `None` (the folder menu).
+    pub fn menu_target(&mut self, row: Option<usize>) -> Option<Vec<OsString>> {
+        let (name, selected) = match self.row(row?)? {
+            Row::Entry(e) => (e.name.clone(), self.is_selected(e)),
+            Row::Parent => return None,
+        };
+        self.set_cursor(row?);
+        if selected {
+            Some(self.operation_names())
+        } else {
+            Some(vec![name])
+        }
+    }
+
+    /// How many of `names` are folders (links to folders count).
+    pub fn folder_count(&self, names: &[OsString]) -> usize {
+        names
+            .iter()
+            .filter(|n| self.entries.iter().any(|e| &e.name == *n && e.is_dir()))
+            .count()
     }
 
     pub fn deselect(&mut self, names: &[OsString]) {
@@ -986,6 +1031,48 @@ mod tests {
         assert_eq!(tab.operation_names(), names(&["docs", "b.txt"]));
         tab.deselect(&names(&["docs"]));
         assert_eq!(tab.operation_names(), names(&["b.txt"]));
+    }
+
+    /// Rows: `..`, docs, a.txt, b.txt. Selection: docs, b.txt.
+    #[test]
+    fn menu_target_rules() {
+        let mut tab = loaded(false);
+        tab.set_cursor(1);
+        tab.toggle_cursor();
+        tab.set_cursor(3);
+        tab.toggle_cursor();
+        // A selected row: the whole selection; the cursor moves there.
+        tab.set_cursor(0);
+        assert_eq!(tab.menu_target(Some(3)), Some(names(&["docs", "b.txt"])));
+        assert_eq!(tab.cursor(), 3);
+        // An unselected row: that row only, the selection stays.
+        assert_eq!(tab.menu_target(Some(2)), Some(names(&["a.txt"])));
+        assert_eq!(tab.cursor(), 2);
+        assert_eq!(tab.selection_len(), 2);
+        // `..`, empty space, past the end: the folder menu.
+        assert_eq!(tab.menu_target(Some(0)), None);
+        assert_eq!(tab.menu_target(None), None);
+        assert_eq!(tab.menu_target(Some(9)), None);
+        assert_eq!(tab.cursor(), 2, "the cursor stays for the folder menu");
+        assert_eq!(tab.folder_count(&names(&["docs", "a.txt", "gone"])), 1);
+        // A command on the cursor puts it back on the menu's row first.
+        assert!(tab.put_cursor_on(&"docs".into()));
+        assert_eq!(tab.cursor(), 1);
+        assert!(!tab.put_cursor_on(&"gone".into()));
+        assert_eq!(tab.cursor(), 1);
+    }
+
+    /// A menu command acts on its target, not on the selection.
+    #[test]
+    fn menu_names_replace_the_selection() {
+        let mut tab = loaded(false);
+        tab.set_cursor(1);
+        tab.toggle_cursor();
+        tab.menu_names = Some(names(&["a.txt"]));
+        assert_eq!(tab.operation_names(), names(&["a.txt"]));
+        assert_eq!(tab.folder_targets(), Vec::<OsString>::new());
+        tab.menu_names = None;
+        assert_eq!(tab.operation_names(), names(&["docs"]));
     }
 
     #[test]

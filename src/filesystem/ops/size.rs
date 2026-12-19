@@ -2,7 +2,7 @@
 //! followed.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -21,6 +21,34 @@ pub struct FolderSize {
 pub fn folder_size(path: &Path, cancel: &AtomicBool) -> Option<FolderSize> {
     let mut size = FolderSize::default();
     add(path, cancel, &mut size).then_some(size)
+}
+
+/// Total of several entries (properties of a selection): files count as
+/// themselves, folders with everything inside. A link given here is
+/// followed (a link to a folder counts as that folder, as the list shows
+/// it); links inside are not, so a loop cannot run forever. A broken link
+/// counts as a file of its own size. `None` when `cancel` was set.
+pub fn total_size(paths: &[PathBuf], cancel: &AtomicBool) -> Option<FolderSize> {
+    let mut size = FolderSize::default();
+    for path in paths {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let Ok(meta) = fs::metadata(path).or_else(|_| fs::symlink_metadata(path)) else {
+            size.unreadable += 1;
+            continue;
+        };
+        if meta.is_dir() {
+            size.folders += 1;
+            if !add(path, cancel, &mut size) {
+                return None;
+            }
+        } else {
+            size.files += 1;
+            size.bytes += meta.len();
+        }
+    }
+    Some(size)
 }
 
 /// False when cancelled.
@@ -89,10 +117,60 @@ mod tests {
     }
 
     #[test]
+    fn total_of_files_and_folders() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir_all(dir.path().join("a/b")).unwrap();
+        fs::write(dir.path().join("a/b/z"), vec![0u8; 30]).unwrap();
+        fs::write(dir.path().join("x"), vec![0u8; 10]).unwrap();
+        let paths = [
+            dir.path().join("a"),
+            dir.path().join("x"),
+            dir.path().join("gone"),
+        ];
+        let no = AtomicBool::new(false);
+        assert_eq!(
+            total_size(&paths, &no),
+            Some(FolderSize {
+                bytes: 40,
+                files: 2,
+                folders: 2,
+                unreadable: 1
+            })
+        );
+        assert_eq!(total_size(&[], &no), Some(FolderSize::default()));
+        assert_eq!(total_size(&paths, &AtomicBool::new(true)), None);
+    }
+
+    #[test]
     fn cancel_gives_none() {
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join("x"), "x").unwrap();
         assert_eq!(folder_size(dir.path(), &AtomicBool::new(true)), None);
+    }
+
+    /// Review finding: a link to a folder counted as one small file. Given
+    /// directly it is followed; a broken one is a file; links inside a
+    /// followed folder are not followed.
+    #[cfg(unix)]
+    #[test]
+    fn total_follows_given_links_only() {
+        let dir = TempDir::new().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir_all(real.join("in")).unwrap();
+        fs::write(real.join("in/f"), vec![0u8; 100]).unwrap();
+        std::os::unix::fs::symlink(&real, real.join("loop")).unwrap();
+        let link = dir.path().join("to-real");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let broken = dir.path().join("broken");
+        std::os::unix::fs::symlink(dir.path().join("gone"), &broken).unwrap();
+        let no = AtomicBool::new(false);
+
+        let t = total_size(std::slice::from_ref(&link), &no).unwrap();
+        // real (top) + in; files: f and the inner link `loop`.
+        assert_eq!((t.folders, t.files, t.unreadable), (2, 2, 0));
+        assert!(t.bytes >= 100);
+        let t = total_size(&[broken], &no).unwrap();
+        assert_eq!((t.folders, t.files, t.unreadable), (0, 1, 0));
     }
 
     /// A link loop (folder link to its parent) is counted once, not followed.

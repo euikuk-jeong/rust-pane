@@ -12,6 +12,7 @@ use std::thread;
 
 use eframe::egui;
 
+use crate::filesystem::info::Info;
 use crate::filesystem::ops::OpError;
 use crate::filesystem::ops::dest::Dest;
 use crate::filesystem::ops::size::FolderSize;
@@ -57,6 +58,13 @@ pub enum JobResult {
     },
     /// What the confirm dialog's target folder is (D2).
     DestChecked { generation: u64, dest: Dest },
+    /// Properties window: details of one item (`None` for several), and
+    /// the total size (`None` if cancelled).
+    Properties {
+        generation: u64,
+        info: Option<std::io::Result<Info>>,
+        total: Option<FolderSize>,
+    },
 }
 
 pub struct Jobs {
