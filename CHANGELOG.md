@@ -7,6 +7,12 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-19
+
+M3(생산성)의 첫 기능인 pane별 탭과, 복사·이동 대상 폴더 확인을 더했습니다.
+Windows 11 실기기 E2E에서 찾은 문제(PR #21)까지 고쳤고, 그 수정의 실기기
+재확인과 macOS 실기기 확인은 아직입니다.
+
 ### 추가
 
 - **pane별 탭**: `Cmd/Ctrl+T` 새 탭, `Cmd/Ctrl+W` 닫기, `Ctrl+Tab`/
@@ -86,6 +92,7 @@ Windows 실기기 E2E 검증에서 찾은 문제를 고치고 화면을 다듬�
 - 앱에서 탐색기·Finder로 끌어 내보내기, 우클릭 메뉴, 탭, 미리보기는 다음
   버전에서.
 
-[Unreleased]: https://github.com/euikuk-jeong/rust-pane/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/euikuk-jeong/rust-pane/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/euikuk-jeong/rust-pane/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/euikuk-jeong/rust-pane/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/euikuk-jeong/rust-pane/releases/tag/v0.1.0
