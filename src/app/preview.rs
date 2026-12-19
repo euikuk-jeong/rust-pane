@@ -447,7 +447,8 @@ impl PreviewWindow {
             if bar.not_found {
                 ui.label(RichText::new("없음").color(pal.error_fg));
             }
-            let close = ui.button("✕").on_hover_text("닫기 (Esc)").clicked();
+            // `×` (U+00D7): every UI font has it; `✕` showed as a box.
+            let close = ui.button("×").on_hover_text("닫기 (Esc)").clicked();
             if close || (resp.lost_focus() && esc) {
                 self.find = None;
             }

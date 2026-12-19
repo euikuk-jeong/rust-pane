@@ -501,6 +501,12 @@ impl SearchWindow {
             cell_text(ui, cell, label, &font, pal.weak_fg, false);
             x += w;
         }
+        // Under the header: after the scroll area there is no room left.
+        if self.hits.is_empty() && matches!(self.state, State::Done(_)) {
+            ui.add_space(6.0);
+            ui.weak("찾은 항목이 없습니다");
+            return None;
+        }
         let mut event = None;
         let scroll_to = std::mem::take(&mut self.scroll_to_cursor)
             .then_some(self.cursor)
@@ -566,9 +572,6 @@ impl SearchWindow {
         });
         ui.ctx()
             .data_mut(|d| d.insert_temp(ui.id().with("search-offset"), out.state.offset.y));
-        if self.hits.is_empty() && matches!(self.state, State::Done(_)) {
-            ui.weak("찾은 항목이 없습니다");
-        }
         event
     }
 }
