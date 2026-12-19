@@ -40,6 +40,17 @@ open = "5.4.5"
 # `.trashinfo` file needs its `DeletionDate`.
 # Alternative: own OS API code (objc2 deps on macOS, more code).
 trash = { version = "~5.2", default-features = false, features = ["coinit_apartmentthreaded"] }
+# F3 image preview (later thumbnails): PNG, JPEG, GIF first frame, BMP,
+# WebP. Already in the tree via arboard (egui-winit). Alternatives:
+# per-format crates (`png`, `zune-jpeg`: more glue), OS decoders (WIC,
+# ImageIO: two code paths).
+image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
+# F3 text preview: decode UTF-16/CP949 and other legacy encodings.
+# `0.8.35`: newer needs Rust 1.88. Alternative: `encoding` (unmaintained).
+encoding_rs = "0.8.35"
+# Guess the encoding of text without a BOM (Firefox's detector, built on
+# encoding_rs). Alternative: `chardet` port (slower, less accurate on CJK).
+chardetng = "1.0.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 trash = { version = "~5.2", default-features = false, features = ["chrono"] }

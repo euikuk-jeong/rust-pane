@@ -65,6 +65,11 @@ pub enum JobResult {
         info: Option<std::io::Result<Info>>,
         total: Option<FolderSize>,
     },
+    /// `F3`: the file read for preview window `id`.
+    Preview {
+        id: u64,
+        result: std::io::Result<super::preview::Loaded>,
+    },
 }
 
 pub struct Jobs {

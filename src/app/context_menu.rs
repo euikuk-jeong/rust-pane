@@ -5,7 +5,7 @@
 //! its shortcut.
 //!
 //! The Windows shell menu and Finder items come later; features not built
-//! yet (F3, F4, views) are left out until they exist.
+//! yet (views) are left out until they exist.
 
 use std::ffi::OsString;
 
@@ -18,6 +18,8 @@ use super::theme::Palette;
 pub enum Command {
     Open,
     OpenInNewTab,
+    Preview,
+    OpenExternal,
     CopyTo,
     MoveTo,
     ClipCopy,
@@ -43,6 +45,8 @@ impl Command {
         match self {
             Command::Open => "열기",
             Command::OpenInNewTab => "새 탭에서 열기",
+            Command::Preview => "미리보기",
+            Command::OpenExternal => "외부 앱으로 열기",
             Command::CopyTo => "상대 pane으로 복사…",
             Command::MoveTo => "상대 pane으로 이동…",
             Command::ClipCopy => "복사",
@@ -74,6 +78,8 @@ impl Command {
             Command::Open => "Enter",
             Command::OpenInNewTab if is_mac => "{C}+Enter",
             Command::OpenInNewTab => "{C}+↑",
+            Command::Preview => "F3",
+            Command::OpenExternal => "F4",
             Command::CopyTo => "F5",
             Command::MoveTo => "F6",
             Command::ClipCopy => "{C}+C",
@@ -102,6 +108,8 @@ impl Command {
         Some(match self {
             Command::Open => Action::Enter,
             Command::OpenInNewTab => Action::OpenInNewTab,
+            Command::Preview => Action::Preview,
+            Command::OpenExternal => Action::OpenExternal,
             Command::CopyTo => Action::CopyFiles,
             Command::MoveTo => Action::MoveFiles,
             Command::ClipCopy => Action::ClipCopy,
@@ -159,6 +167,12 @@ pub fn lines(target: &Target, f: Facts) -> Vec<Line> {
             v.push(Item(Open));
             if f.count == 1 && f.folders == 1 {
                 v.push(Item(OpenInNewTab));
+            }
+            if f.count == 1 && f.folders == 0 {
+                v.push(Item(Preview));
+            }
+            if f.folders < f.count {
+                v.push(Item(OpenExternal));
             }
             v.extend([Separator, Item(CopyTo), Item(MoveTo)]);
             v.extend([Separator, Item(ClipCopy), Item(ClipCut)]);
@@ -388,6 +402,8 @@ mod tests {
             items(&lines(&t, facts(1, 0))),
             vec![
                 Open,
+                Preview,
+                OpenExternal,
                 CopyTo,
                 MoveTo,
                 ClipCopy,
@@ -417,6 +433,13 @@ mod tests {
         assert!(!got.contains(&Rename));
         assert!(!got.contains(&OpenInNewTab));
         assert!(got.contains(&FolderSize));
+        // Folders only: nothing to preview or hand to an app.
+        assert!(!got.contains(&Preview));
+        assert!(!got.contains(&OpenExternal));
+        // Files among them: F4 takes the files, F3 only one file.
+        let got = items(&lines(&t, facts(3, 1)));
+        assert!(got.contains(&OpenExternal));
+        assert!(!got.contains(&Preview));
     }
 
     #[test]
@@ -446,8 +469,11 @@ mod tests {
         let mut m = ContextMenu::new(0, t, facts(1, 0), Pos2::ZERO, true);
         assert_eq!(m.highlighted(), Some(Open));
         assert_eq!(m.key(Key::ArrowDown), None);
+        assert_eq!(m.highlighted(), Some(Preview));
+        m.key(Key::ArrowDown);
+        m.key(Key::ArrowDown);
         assert_eq!(m.highlighted(), Some(CopyTo), "separator skipped");
-        assert_eq!(m.key(Key::ArrowUp), None);
+        assert_eq!(m.key(Key::Home), None);
         assert_eq!(m.key(Key::ArrowUp), None);
         assert_eq!(m.highlighted(), Some(Properties), "wrapped to the end");
         assert_eq!(m.key(Key::Home), None);

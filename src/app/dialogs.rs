@@ -9,6 +9,7 @@ use eframe::egui::{self, Id, Key, Modifiers, RichText};
 use super::path_bar;
 use super::tasks::{self, PaneStamp, Tasks};
 use super::theme::Palette;
+use crate::filesystem::external::Launch;
 use crate::filesystem::ops::delete::Mode;
 use crate::filesystem::ops::dest::Dest;
 use crate::filesystem::ops::queue::JobId;
@@ -423,6 +424,53 @@ pub fn close_tab_ui(ctx: &egui::Context, a: &mut CloseTabAsk) -> Outcome {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let run = ui.button("닫기");
+            let cancel = ui.button("취소");
+            if first {
+                run.request_focus();
+            }
+            if run.clicked() {
+                outcome = Outcome::Run;
+            }
+            if cancel.clicked() {
+                outcome = Outcome::Cancel;
+            }
+        });
+    });
+    if outcome == Outcome::Open && modal.should_close() {
+        outcome = Outcome::Cancel;
+    }
+    outcome
+}
+
+/// `F4` on many files: start the apps?
+#[derive(Debug, Clone)]
+pub struct ExternalAsk {
+    pub launches: Vec<Launch>,
+    pub files: usize,
+    pub just_opened: bool,
+}
+
+/// The open button has the focus: Enter opens (the user pressed `F4`).
+pub fn external_ui(ctx: &egui::Context, a: &mut ExternalAsk) -> Outcome {
+    let mut outcome = Outcome::Open;
+    let first = std::mem::take(&mut a.just_opened);
+    let defaults = a
+        .launches
+        .iter()
+        .filter(|l| matches!(l, Launch::Default(_)))
+        .count();
+    let modal = egui::Modal::new(Id::new("external-dialog")).show(ctx, |ui| {
+        ui.set_width(360.0);
+        ui.heading("여러 파일을 열까요?");
+        ui.label(format!("파일 {}개를 외부 앱으로 엽니다.", a.files));
+        if defaults > 0 {
+            ui.label(format!(
+                "기본 앱으로 여는 파일 {defaults}개는 하나씩 따로 열립니다."
+            ));
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let run = ui.button("열기");
             let cancel = ui.button("취소");
             if first {
                 run.request_focus();

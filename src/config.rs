@@ -68,6 +68,53 @@ pub struct Settings {
     pub window: Option<WindowGeometry>,
     /// Left, then right. Missing entries start at the home folder.
     pub panes: Vec<PaneSettings>,
+    /// `F4` apps, edited by hand (no settings screen yet). Left out of
+    /// the M4 export (device-specific program paths).
+    pub external_apps: ExternalApps,
+}
+
+/// `F4`: which program opens which files.
+///
+/// ```toml
+/// [external_apps]
+/// default = { program = "C:/Program Files/Notepad++/notepad++.exe" }
+///
+/// [[external_apps.apps]]
+/// extensions = ["jpg", "png"]
+/// program = "C:/Program Files/IrfanView/i_view64.exe"
+/// args = ["%P"]
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExternalApps {
+    /// For files no entry of `apps` takes; unset: the OS default app.
+    pub default: Option<ExternalApp>,
+    /// The first entry listing a file's extension opens it.
+    pub apps: Vec<ExternalApp>,
+}
+
+/// A program and its arguments. In `args`, `%P` stands for the file
+/// paths: an argument that is exactly `%P` becomes one argument per file,
+/// one containing `%P` is repeated per file with the path put in. With no
+/// `%P` the paths go last. A macOS `.app` runs as `open -a <app> <files>`
+/// (`args` not used). An entry without `program` is ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExternalApp {
+    /// Without the dot, case ignored (`jpg`, `JPG`, `.jpg` all match).
+    pub extensions: Vec<String>,
+    pub program: PathBuf,
+    pub args: Vec<String>,
+}
+
+impl Default for ExternalApp {
+    fn default() -> Self {
+        Self {
+            extensions: Vec::new(),
+            program: PathBuf::new(),
+            args: vec!["%P".into()],
+        }
+    }
 }
 
 impl Default for Settings {
@@ -87,6 +134,7 @@ impl Default for Settings {
             columns: ColumnWidths::default(),
             window: None,
             panes: Vec::new(),
+            external_apps: ExternalApps::default(),
         }
     }
 }
@@ -258,7 +306,14 @@ pub struct Parsed {
     pub settings: Settings,
     /// Top-level keys the current version does not know, sorted.
     pub unknown_keys: Vec<String>,
+    /// Hand-edited sections that did not parse and were left out (their
+    /// defaults apply). A typo there must not reset every setting.
+    pub invalid_keys: Vec<String>,
 }
+
+/// Section only edited by hand: checked on its own, so a mistake in it
+/// drops that section instead of the whole file.
+const EXTERNAL_APPS: &str = "external_apps";
 
 #[derive(Debug)]
 pub enum ConfigError {
@@ -290,7 +345,15 @@ pub fn default_path() -> Option<PathBuf> {
 }
 
 pub fn parse(text: &str) -> Result<Parsed, ConfigError> {
-    let table: toml::Table = toml::from_str(text).map_err(ConfigError::Parse)?;
+    let mut table: toml::Table = toml::from_str(text).map_err(ConfigError::Parse)?;
+    let mut invalid_keys = Vec::new();
+    let bad = table
+        .get(EXTERNAL_APPS)
+        .is_some_and(|v| ExternalApps::deserialize(v.clone()).is_err());
+    if bad {
+        table.remove(EXTERNAL_APPS);
+        invalid_keys.push(EXTERNAL_APPS.to_string());
+    }
     let known = known_keys();
     let mut unknown_keys: Vec<String> = table
         .keys()
@@ -304,6 +367,7 @@ pub fn parse(text: &str) -> Result<Parsed, ConfigError> {
     Ok(Parsed {
         settings,
         unknown_keys,
+        invalid_keys,
     })
 }
 
@@ -339,6 +403,8 @@ pub fn save(path: &Path, settings: &Settings) -> io::Result<()> {
 pub struct Startup {
     pub settings: Settings,
     pub unknown_keys: Vec<String>,
+    /// See [`Parsed::invalid_keys`].
+    pub invalid_keys: Vec<String>,
     /// Set when the file was broken and moved aside to this path.
     pub moved_broken_to: Option<PathBuf>,
     /// Problem to show in the status bar, if any.
@@ -354,6 +420,7 @@ pub fn load_at_startup(path: &Path) -> Startup {
     let defaults = |warning: Option<String>, moved: Option<PathBuf>| Startup {
         settings: Settings::default(),
         unknown_keys: Vec::new(),
+        invalid_keys: Vec::new(),
         moved_broken_to: moved,
         warning,
     };
@@ -361,6 +428,7 @@ pub fn load_at_startup(path: &Path) -> Startup {
         Ok(Some(parsed)) => Startup {
             settings: parsed.settings,
             unknown_keys: parsed.unknown_keys,
+            invalid_keys: parsed.invalid_keys,
             moved_broken_to: None,
             warning: None,
         },
@@ -478,6 +546,17 @@ mod tests {
                 },
                 PaneSettings::default(),
             ],
+            external_apps: ExternalApps {
+                default: Some(ExternalApp {
+                    program: PathBuf::from("/usr/bin/editor"),
+                    ..ExternalApp::default()
+                }),
+                apps: vec![ExternalApp {
+                    extensions: vec!["jpg".into(), "PNG".into()],
+                    program: PathBuf::from("/opt/뷰어/view"),
+                    args: vec!["--file=%P".into(), "-r".into()],
+                }],
+            },
             ..Settings::default()
         }
     }
@@ -488,6 +567,47 @@ mod tests {
         let parsed = parse(&to_toml(&s)).unwrap();
         assert_eq!(parsed.settings, s);
         assert!(parsed.unknown_keys.is_empty());
+    }
+
+    #[test]
+    fn external_apps_by_hand() {
+        let text = "[external_apps]\n\
+                    default = { program = \"/bin/ed\" }\n\n\
+                    [[external_apps.apps]]\n\
+                    extensions = [\"txt\"]\n\
+                    program = \"/bin/vi\"\n\
+                    args = [\"-R\"]\n\n\
+                    [[external_apps.apps]]\n\
+                    extensions = [\"md\"]\n";
+        let parsed = parse(text).unwrap();
+        assert!(parsed.unknown_keys.is_empty());
+        let apps = parsed.settings.external_apps;
+        let default = apps.default.unwrap();
+        assert_eq!(default.program, PathBuf::from("/bin/ed"));
+        // Missing `args` means the paths, a missing program is empty.
+        assert_eq!(default.args, ["%P"]);
+        assert_eq!(apps.apps[0].args, ["-R"]);
+        assert_eq!(apps.apps[1].program, PathBuf::new());
+    }
+
+    #[test]
+    fn bad_external_apps_drop_only_that_section() {
+        let text = "theme = \"dark\"\n\n[external_apps]\n\
+                    [[external_apps.apps]]\n\
+                    extensions = \"jpg\"\n\
+                    program = \"/bin/view\"\n";
+        let parsed = parse(text).unwrap();
+        assert_eq!(parsed.settings.theme, Theme::Dark);
+        assert_eq!(parsed.settings.external_apps, ExternalApps::default());
+        assert_eq!(parsed.invalid_keys, ["external_apps"]);
+        assert!(parsed.unknown_keys.is_empty());
+        // At startup the file stays where it is (not moved aside).
+        let (_dir, path) = temp_config();
+        fs::write(&path, text).unwrap();
+        let st = load_at_startup(&path);
+        assert!(st.moved_broken_to.is_none());
+        assert_eq!(st.invalid_keys, ["external_apps"]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
     }
 
     #[test]
