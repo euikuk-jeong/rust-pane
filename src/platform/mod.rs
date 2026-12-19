@@ -56,6 +56,14 @@ pub fn same_entry(a: &Path, b: &Path) -> bool {
     imp::same_entry(a, b)
 }
 
+/// Whether `path` is on a network drive (thumbnails stay off there by
+/// default). Windows: UNC paths and mapped network drives. macOS and
+/// Linux: always `false` for now. May wait on the network: call it off
+/// the UI thread.
+pub fn is_network_drive(path: &Path) -> bool {
+    imp::is_network_drive(path)
+}
+
 /// Removes a file or a link. Windows refuses to delete a read-only file,
 /// so the attribute is cleared and the delete retried once.
 pub fn remove_file(path: &Path) -> io::Result<()> {
@@ -122,6 +130,29 @@ mod imp {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
+
+    /// macOS: the volume lacks `MNT_LOCAL` (SMB, NFS, AFP, WebDAV...).
+    /// Unknown (no such path) counts as local. May wait on a dead share:
+    /// call off the UI thread.
+    #[cfg(target_os = "macos")]
+    pub fn is_network_drive(path: &Path) -> bool {
+        let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `c_path` is NUL-terminated and outlives the call;
+        // `stats` is a plain C struct the call fills in.
+        let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(c_path.as_ptr(), &mut stats) } != 0 {
+            return false;
+        }
+        stats.f_flags & libc::MNT_LOCAL as u32 == 0
+    }
+
+    /// Linux (development only): not told apart.
+    #[cfg(not(target_os = "macos"))]
+    pub fn is_network_drive(_path: &Path) -> bool {
+        false
+    }
 
     /// No short names on Unix.
     pub fn long_path(path: &Path) -> PathBuf {
@@ -208,6 +239,21 @@ mod imp {
             }
             buf.resize(n, 0);
         }
+    }
+
+    /// A UNC path (`\\server\share`) or a mapped network drive. May wait
+    /// on the network: call it off the UI thread.
+    pub fn is_network_drive(path: &Path) -> bool {
+        // winbase.h
+        const DRIVE_REMOTE: u32 = 4;
+        let s = path.as_os_str().to_string_lossy();
+        let unc = s.starts_with(r"\\") && !s.starts_with(r"\\?\") && !s.starts_with(r"\\.\");
+        unc || volume_root(path).is_some_and(|root| {
+            // SAFETY: `root` is a NUL-terminated UTF-16 string.
+            let kind =
+                unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) };
+            kind == DRIVE_REMOTE
+        })
     }
 
     /// Whether the volume of `path` has a Recycle Bin. Only fixed drives
@@ -426,6 +472,21 @@ mod tests {
         assert!(!imp::has_recycle_bin(Path::new(
             r"\\rust-pane-no-such-host\share\file.txt"
         )));
+    }
+
+    #[test]
+    fn local_folder_is_not_network() {
+        let dir = TempDir::new().unwrap();
+        assert!(!is_network_drive(dir.path()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unc_path_is_network() {
+        assert!(is_network_drive(Path::new(
+            r"\\rust-pane-no-such-host\share\a.jpg"
+        )));
+        assert!(!is_network_drive(Path::new(r"\\?\C:\Windows")));
     }
 
     /// Refused before the shell runs, so a network file stays on disk.

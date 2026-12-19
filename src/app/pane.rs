@@ -11,7 +11,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::grid::{self, Steps};
 use super::history::History;
+use super::keys::Move;
+use crate::config::ViewMode;
 use crate::filesystem::listing::{Entry, Listing};
 use crate::filesystem::matcher::{self, PatternSet};
 use crate::filesystem::name;
@@ -61,6 +64,8 @@ pub struct TabState {
     pub path: PathBuf,
     pub sort: SortOrder,
     pub lock: Lock,
+    /// Details, list or thumbnails; saved with the tab.
+    pub view: ViewMode,
     pub load: LoadState,
     /// Id of the newest listing request; older results are dropped.
     pub generation: u64,
@@ -98,6 +103,7 @@ impl TabState {
             path,
             sort: SortOrder::default(),
             lock: Lock::None,
+            view: ViewMode::Details,
             load: LoadState::Loading,
             generation: 0,
             skipped: 0,
@@ -401,6 +407,23 @@ impl TabState {
     pub fn toggle_row(&mut self, row: usize) {
         self.set_cursor(row);
         self.toggle_cursor();
+    }
+
+    /// A cursor key in the current view (`steps` from the last frame);
+    /// `extend` (`Shift`) selects the rows passed.
+    pub fn move_by(&mut self, to: Move, extend: bool, steps: Steps) {
+        let target = grid::target(self.cursor(), self.row_count(), to, steps);
+        // `←/→` that go nowhere (details view, first or last list column)
+        // do nothing: `Shift` must not select the cursor row.
+        let sideways = matches!(to, Move::Left | Move::Right);
+        if sideways && target == self.cursor() {
+            return;
+        }
+        if extend {
+            self.extend_to(target);
+        } else {
+            self.set_cursor(target);
+        }
     }
 
     /// `Shift+arrow` / `Shift+click`: add rows from the cursor to `row`
@@ -791,6 +814,31 @@ mod tests {
         tab.set_cursor(3);
         tab.extend_to(3);
         assert_eq!(tab.selection_len(), 3);
+    }
+
+    /// `Shift+←/→` with nowhere to go selects nothing; with a column to
+    /// go to it selects the rows passed.
+    #[test]
+    fn sideways_move_nowhere_selects_nothing() {
+        let mut tab = loaded(false);
+        tab.set_cursor(2);
+        let details = Steps::default();
+        tab.move_by(Move::Right, true, details);
+        tab.move_by(Move::Left, true, details);
+        assert_eq!((tab.selection_len(), tab.cursor()), (0, 2));
+        // List view, 2 rows per column: cursor in the last column.
+        let list = Steps {
+            vertical: 1,
+            horizontal: Some(2),
+            page: 2,
+        };
+        tab.move_by(Move::Right, true, list);
+        assert_eq!((tab.selection_len(), tab.cursor()), (0, 2));
+        tab.move_by(Move::Left, true, list);
+        assert_eq!((tab.selection_len(), tab.cursor()), (2, 0));
+        // Up/Down keep selecting the cursor row at the ends, as before.
+        tab.move_by(Move::Up, true, list);
+        assert_eq!(tab.cursor(), 0);
     }
 
     #[test]

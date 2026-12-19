@@ -23,6 +23,8 @@ impl Pane {
     pub fn open_tab(&mut self, path: PathBuf, sort: SortOrder) -> usize {
         let mut tab = TabState::new(path);
         tab.sort = sort;
+        // Same view as the tab it opens from.
+        tab.view = self.tab().view;
         let at = self.active + 1;
         self.tabs.insert(at, tab);
         self.active = at;

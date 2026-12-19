@@ -2532,6 +2532,7 @@ dependencies = [
  "eframe",
  "encoding_rs",
  "image",
+ "libc",
  "open",
  "serde",
  "tempfile",

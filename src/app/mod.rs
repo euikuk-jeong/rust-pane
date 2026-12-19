@@ -10,6 +10,7 @@ mod context_menu;
 mod dialogs;
 mod elide;
 mod fonts;
+mod grid;
 mod help;
 mod history;
 mod jobs;
@@ -30,6 +31,7 @@ mod tab_bar;
 mod tabs;
 mod tasks;
 mod theme;
+mod thumbs;
 mod view;
 
 use std::collections::{HashSet, VecDeque};
@@ -64,7 +66,7 @@ use dialogs::{
 };
 use history::History;
 use jobs::{JobResult, Jobs};
-use keys::{Action, Move};
+use keys::Action;
 use layers::Layer;
 use loader::{Loader, Target};
 use pane::{Lock, Pane, TabState};
@@ -125,8 +127,14 @@ pub struct RustPaneApp {
     show_hidden: bool,
     loader: Loader,
     jobs: Jobs,
-    /// Rows per page per pane, from the last frame's layout.
-    page_rows: [usize; 2],
+    /// How the arrow and page keys move per pane, from the last frame's
+    /// layout (rows, list columns, thumbnail grid).
+    steps: [grid::Steps; 2],
+    /// Thumbnails of both panes' thumbnail views.
+    thumbs: thumbs::Thumbs,
+    /// Thumbnail side in points (settings).
+    thumbnail_size: f32,
+    thumbnails_on_network: bool,
     path_edit: [Option<PathEdit>; 2],
     path_bar_rect: [egui::Rect; 2],
     list_rect: [egui::Rect; 2],
@@ -269,7 +277,10 @@ impl RustPaneApp {
             show_hidden: s.show_hidden,
             loader: Loader::new(home.clone()),
             jobs: Jobs::new(),
-            page_rows: [1, 1],
+            steps: [grid::Steps::default(); 2],
+            thumbs: thumbs::Thumbs::new(s.thumbnails_on_network),
+            thumbnail_size: s.thumbnail_size,
+            thumbnails_on_network: s.thumbnails_on_network,
             path_edit: [None, None],
             path_bar_rect: [egui::Rect::NOTHING; 2],
             list_rect: [egui::Rect::NOTHING; 2],
@@ -344,6 +355,8 @@ impl RustPaneApp {
             sidebar_width: self.sidebar_width,
             split: self.split,
             active_pane: self.active,
+            thumbnail_size: self.thumbnail_size,
+            thumbnails_on_network: self.thumbnails_on_network,
             favorites: self.favorites.clone(),
             columns: self.columns,
             window: self.window,
@@ -1535,27 +1548,12 @@ impl RustPaneApp {
 
     fn apply_action(&mut self, ctx: &egui::Context, action: Action) {
         let p = self.active;
-        let page = self.page_rows[p] as isize;
+        let steps = self.steps[p];
         let show_hidden = self.show_hidden;
         let tab = self.panes[p].tab_mut();
         match action {
             Action::Move { to, extend } => {
-                let cur = tab.cursor() as isize;
-                let last = tab.row_count().saturating_sub(1) as isize;
-                let target = match to {
-                    Move::Up => cur - 1,
-                    Move::Down => cur + 1,
-                    Move::PageUp => cur - page,
-                    Move::PageDown => cur + page,
-                    Move::Home => 0,
-                    Move::End => last,
-                }
-                .clamp(0, last.max(0)) as usize;
-                if extend {
-                    tab.extend_to(target);
-                } else {
-                    tab.set_cursor(target);
-                }
+                tab.move_by(to, extend, steps);
             }
             Action::Enter => self.enter(ctx, p),
             Action::Parent => {
@@ -1600,6 +1598,10 @@ impl RustPaneApp {
             Action::OpenInNewTab => self.open_in_new_tab(ctx, p),
             Action::ContextMenu => self.open_menu_from_keyboard(p),
             Action::Properties => self.properties_of_selection(ctx, p),
+            Action::View(mode) => {
+                tab.view = mode;
+                tab.scroll_to_cursor = true;
+            }
             Action::Preview => self.open_preview(ctx, p),
             Action::OpenExternal => self.open_external(ctx, p),
             Action::RecentList => {
@@ -1841,7 +1843,11 @@ impl RustPaneApp {
     }
 
     fn apply_pane_output(&mut self, ctx: &egui::Context, p: usize, out: PaneOutput) {
-        self.page_rows[p] = out.page_rows;
+        self.steps[p] = out.steps;
+        if let Some(z) = out.thumbnail_zoom {
+            let (lo, hi) = config::THUMBNAIL_SIZE_RANGE;
+            self.thumbnail_size = (self.thumbnail_size * z).clamp(lo, hi);
+        }
         self.path_bar_rect[p] = out.path_bar_rect;
         self.list_rect[p] = out.list_rect;
         self.cursor_rect[p] = out.cursor_rect;
@@ -1986,7 +1992,11 @@ impl RustPaneApp {
         let Some(menu) = self.context_menu.as_mut() else {
             return;
         };
-        match context_menu::ui(ctx, menu, pal, IS_MAC, self.show_hidden) {
+        let checks = context_menu::Checks {
+            hidden_shown: self.show_hidden,
+            view: self.panes[menu.pane].tab().view,
+        };
+        match context_menu::ui(ctx, menu, pal, IS_MAC, checks) {
             Some(MenuEvent::Run(cmd)) => self.run_menu_command(ctx, cmd),
             Some(MenuEvent::Close) => self.context_menu = None,
             None => {}
@@ -2508,6 +2518,8 @@ impl RustPaneApp {
                     .as_ref()
                     .and_then(|c| c.cut_names_in(&tab.path));
                 let columns = self.columns;
+                let thumbs = &mut self.thumbs;
+                let thumbnail_size = self.thumbnail_size;
                 let out = ui
                     .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                         // Content wider than the pane must not cover the
@@ -2515,8 +2527,13 @@ impl RustPaneApp {
                         // (1pt spare for the 2pt active border.)
                         ui.set_clip_rect(rect.expand(1.0).intersect(ui.clip_rect()));
                         let drives = drives.as_deref();
+                        let look = view::PaneLook {
+                            columns,
+                            active,
+                            thumbnail_size,
+                        };
                         view::pane_ui(
-                            ui, id, tab, tabs, edit, rename, cut, drives, columns, active, pal,
+                            ui, id, tab, tabs, edit, rename, cut, drives, thumbs, look, pal,
                         )
                     })
                     .inner;
@@ -2616,6 +2633,7 @@ fn restore_pane(saved: Option<&PaneSettings>, start: &Path) -> Pane {
         .map(|t| {
             let mut tab = TabState::new(folder(&t.path).unwrap_or_else(|| start.to_path_buf()));
             tab.sort = t.sort;
+            tab.view = t.view;
             tab.lock = match (t.lock, folder(&t.lock_path)) {
                 (TabLock::Fixed, _) => Lock::Fixed,
                 (TabLock::Free, Some(home)) => Lock::Free { home },
@@ -2648,6 +2666,7 @@ fn tab_settings(t: &TabState) -> TabSettings {
         sort: t.sort,
         lock,
         lock_path,
+        view: t.view,
     }
 }
 
@@ -2686,6 +2705,7 @@ fn start_dir() -> PathBuf {
 impl eframe::App for RustPaneApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive_background(ctx);
+        self.thumbs.poll(ctx);
         release_stray_focus(ctx);
 
         // External changes: re-read both panes when the window comes back.
@@ -2750,6 +2770,8 @@ impl eframe::App for RustPaneApp {
             self.apply_panel_actions(actions);
         }
         self.main_area(ctx, &pal);
+        // What the thumbnail views asked for this frame becomes the queue.
+        self.thumbs.end_frame(ctx);
         self.drop_os_files(ctx);
         self.drag_tooltip(ctx);
         self.recent_popup_ui(ctx, &pal);
