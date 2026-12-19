@@ -10,6 +10,7 @@ fn main() -> eframe::Result {
         None => config::Startup {
             settings: config::Settings::default(),
             unknown_keys: Vec::new(),
+            invalid_keys: Vec::new(),
             moved_broken_to: None,
             warning: Some("설정 폴더를 찾을 수 없어 설정을 저장하지 않습니다".into()),
         },

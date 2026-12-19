@@ -91,6 +91,10 @@ pub enum Action {
     /// win `Alt+Enter`, mac `Cmd+I`: properties of the selection (or
     /// cursor entry).
     Properties,
+    /// `F3`: preview the cursor file in its own window.
+    Preview,
+    /// `F4`: open the selection (or cursor file) in its external app.
+    OpenExternal,
 }
 
 /// egui-winit turns the clipboard shortcuts into these events instead of
@@ -125,7 +129,11 @@ impl Action {
     pub fn once_per_press(self) -> bool {
         matches!(
             self,
-            Action::Trash | Action::DeleteForever | Action::ClipPaste | Action::FolderSize
+            Action::Trash
+                | Action::DeleteForever
+                | Action::ClipPaste
+                | Action::FolderSize
+                | Action::OpenExternal
         )
     }
 }
@@ -288,6 +296,8 @@ pub fn action_for(key: Key, physical: Option<Key>, m: Modifiers, is_mac: bool) -
         Key::F6 if cmd => Some(Sort(SortKey::Size)),
         Key::R if cmd => Some(Refresh),
         Key::F1 if none => Some(Help),
+        Key::F3 if none => Some(Preview),
+        Key::F4 if none => Some(OpenExternal),
         Key::F5 if none => Some(CopyFiles),
         Key::F6 if none => Some(MoveFiles),
         Key::F6 if shift => Some(Rename),
@@ -570,6 +580,21 @@ mod tests {
             act(Key::Enter, ALT | SHIFT, false),
             Some(Action::FolderSize)
         );
+    }
+
+    #[test]
+    fn preview_and_external_keys() {
+        for mac in [false, true] {
+            assert_eq!(act(Key::F3, NONE, mac), Some(Action::Preview));
+            assert_eq!(act(Key::F4, NONE, mac), Some(Action::OpenExternal));
+            assert_eq!(act(Key::F3, SHIFT, mac), None);
+            assert_eq!(act(Key::F4, ALT, mac), None);
+            // Cmd/Ctrl+F3/F4 stay sort keys.
+            assert_eq!(
+                act(Key::F3, cmd(mac), mac),
+                Some(Action::Sort(SortKey::Name))
+            );
+        }
     }
 
     #[test]

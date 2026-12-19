@@ -541,6 +541,16 @@ impl TabState {
             .count()
     }
 
+    /// Full paths of the entries in `names` that are files (not folders),
+    /// in the order of `names`.
+    pub fn file_paths(&self, names: &[OsString]) -> Vec<PathBuf> {
+        names
+            .iter()
+            .filter(|n| self.entries.iter().any(|e| &e.name == *n && !e.is_dir()))
+            .map(|n| self.path.join(n))
+            .collect()
+    }
+
     pub fn deselect(&mut self, names: &[OsString]) {
         for n in names {
             self.selection.remove(n);
@@ -1015,6 +1025,18 @@ mod tests {
 
     fn names(v: &[&str]) -> Vec<OsString> {
         v.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn file_paths_skip_folders_and_unknown_names() {
+        let tab = loaded(false);
+        assert_eq!(
+            tab.file_paths(&names(&["b.txt", "docs", "gone", "a.txt"])),
+            [
+                PathBuf::from("/home/u/b.txt"),
+                PathBuf::from("/home/u/a.txt")
+            ]
+        );
     }
 
     #[test]

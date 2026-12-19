@@ -47,6 +47,8 @@ Press `F1` in the app for the full list.
 | `Enter` / `Backspace` | Open / parent folder |
 | `Space`, `Insert`, `Shift+↑/↓` | Select |
 | Typing letters | Quick search (Korean initial consonants too) |
+| `F3` | Preview text or image in its own window |
+| `F4` | Open in an external app (see below) |
 | `F5` / `F6` | Copy / move to the other pane |
 | `F2` | Rename in place |
 | `F7` | New folder |
@@ -54,6 +56,29 @@ Press `F1` in the app for the full list.
 | `Cmd/Ctrl+C`, `X`, `V` | Copy, cut, paste files (inside the app) |
 | `Alt+Shift+Enter` | Folder size |
 | `Alt+D` | Edit the path |
+
+### External apps (`F4`)
+
+`F4` opens the selected files in the OS default app. To pick apps by
+extension, edit `config.toml` (Windows `%APPDATA%\rust-pane`, macOS
+`~/Library/Application Support/rust-pane`) while the app is closed:
+
+```toml
+[external_apps]
+# For every extension not listed below (leave out for the OS default app).
+default = { program = "C:/Program Files/Notepad++/notepad++.exe" }
+
+[[external_apps.apps]]
+extensions = ["jpg", "png"]
+program = "C:/Program Files/IrfanView/i_view64.exe"
+args = ["%P"]
+```
+
+`%P` is the file paths: an argument that is exactly `%P` becomes one
+argument per file, and an argument containing `%P` is repeated for each file.
+Without `%P`, the paths go last. Files that use the same app open in one start.
+On macOS a `.app` program runs as `open -a <app> <files>`. Give the full path
+of the program: on Windows a `.cmd` or `.bat` file is not found by name.
 
 ## Build from source
 

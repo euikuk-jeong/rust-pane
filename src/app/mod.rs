@@ -19,6 +19,7 @@ mod layout;
 mod loader;
 pub mod pane;
 mod path_bar;
+mod preview;
 mod properties;
 mod quick_search;
 mod rename;
@@ -44,6 +45,7 @@ use eframe::egui;
 use crate::config::{
     self, ColumnWidths, PaneSettings, Settings, TabLock, TabSettings, Theme, WindowGeometry,
 };
+use crate::filesystem::external::{self, Launch};
 use crate::filesystem::matcher::PatternSet;
 use crate::filesystem::ops::delete::Mode;
 use crate::filesystem::ops::dest;
@@ -57,8 +59,8 @@ use crate::platform;
 use clipboard::FileClip;
 use context_menu::{Command, ContextMenu, Facts, MenuEvent, Target as MenuTarget};
 use dialogs::{
-    CloseTabAsk, Confirm, ConflictOutcome, DeleteConfirm, NewFolder, Outcome, PanelAction,
-    TrashFailed,
+    CloseTabAsk, Confirm, ConflictOutcome, DeleteConfirm, ExternalAsk, NewFolder, Outcome,
+    PanelAction, TrashFailed,
 };
 use history::History;
 use jobs::{JobResult, Jobs};
@@ -85,6 +87,8 @@ const IS_WINDOWS: bool = cfg!(windows);
 const MAX_COMPLETIONS: usize = 50;
 /// How often changed settings are written while running (also on exit).
 const SAVE_INTERVAL: Duration = Duration::from_secs(2);
+/// `F4` on more files than this asks first.
+const EXTERNAL_ASK_OVER: usize = 20;
 
 /// `Alt+↓` popup for one pane.
 struct RecentPopup {
@@ -155,6 +159,10 @@ pub struct RustPaneApp {
     context_menu: Option<ContextMenu>,
     /// Properties window.
     properties: Option<Properties>,
+    /// `F3` windows, each its own OS window.
+    previews: Vec<preview::PreviewWindow>,
+    /// `F4` on many files, waiting for an answer.
+    external_ask: Option<ExternalAsk>,
     /// Cursor row on screen per pane, from the last frame.
     cursor_rect: [Option<egui::Rect>; 2],
     /// Asked after a trash job, when no other dialog or edit is open.
@@ -180,6 +188,8 @@ pub struct RustPaneApp {
     favorites: Vec<PathBuf>,
     /// Last normal (not maximized) window size and position.
     window: Option<WindowGeometry>,
+    /// `F4` apps from the settings file, written back unchanged.
+    external_apps: config::ExternalApps,
     /// `None`: do not write (no config folder, or a file we must not
     /// overwrite: unreadable, or from a newer version).
     saver: Option<Saver>,
@@ -208,10 +218,18 @@ impl RustPaneApp {
         }
         theme::install_style(ctx);
         // Never overwrite a file we could not read, or one with keys we do
-        // not know (newer version, hand edits): saving would drop them.
+        // not know or could not parse (newer version, hand edits): saving
+        // would drop them.
         let unreadable = startup.warning.is_some() && startup.moved_broken_to.is_none();
-        let foreign =
-            !startup.unknown_keys.is_empty() || startup.settings.version > config::CURRENT_VERSION;
+        let foreign = !startup.unknown_keys.is_empty()
+            || !startup.invalid_keys.is_empty()
+            || startup.settings.version > config::CURRENT_VERSION;
+        if !startup.invalid_keys.is_empty() {
+            warnings.push(format!(
+                "설정 파일의 다음 항목은 형식이 잘못되어 무시합니다: {}",
+                startup.invalid_keys.join(", ")
+            ));
+        }
         if let Some(w) = &startup.warning {
             warnings.push(w.clone());
         }
@@ -220,7 +238,7 @@ impl RustPaneApp {
                 "설정 파일에 알 수 없는 항목이 있습니다: {}",
                 startup.unknown_keys.join(", ")
             ));
-        } else if foreign {
+        } else if startup.settings.version > config::CURRENT_VERSION {
             warnings.push("새 버전의 설정 파일입니다".into());
         }
         if unreadable || foreign {
@@ -277,6 +295,8 @@ impl RustPaneApp {
             close_tab_ask: None,
             context_menu: None,
             properties: None,
+            previews: Vec::new(),
+            external_ask: None,
             cursor_rect: [None, None],
             trash_failed: None,
             trash_failed_next: VecDeque::new(),
@@ -293,6 +313,7 @@ impl RustPaneApp {
             zoom: s.zoom,
             favorites: s.favorites.clone(),
             window: s.window,
+            external_apps: s.external_apps.clone(),
             saver,
             last_saved: Some(s),
             last_save_check: Instant::now(),
@@ -326,6 +347,7 @@ impl RustPaneApp {
             favorites: self.favorites.clone(),
             columns: self.columns,
             window: self.window,
+            external_apps: self.external_apps.clone(),
             panes: self
                 .panes
                 .iter()
@@ -913,6 +935,12 @@ impl RustPaneApp {
                     }
                 }
             }
+            // Dropped if the window was closed meanwhile.
+            JobResult::Preview { id, result } => {
+                if let Some(w) = self.previews.iter_mut().find(|w| w.id == id) {
+                    w.set_loaded(ctx, result);
+                }
+            }
         }
     }
 
@@ -1301,6 +1329,7 @@ impl RustPaneApp {
                 || self.delete.is_some()
                 || self.close_tab_ask.is_some()
                 || self.properties.is_some()
+                || self.external_ask.is_some()
                 || self.trash_failed.as_ref().is_some_and(|t| !t.just_opened)
                 || (self.conflict_open && self.tasks.waiting().is_some()),
             menu: egui::Popup::is_any_open(ctx) || self.context_menu.is_some(),
@@ -1571,6 +1600,8 @@ impl RustPaneApp {
             Action::OpenInNewTab => self.open_in_new_tab(ctx, p),
             Action::ContextMenu => self.open_menu_from_keyboard(p),
             Action::Properties => self.properties_of_selection(ctx, p),
+            Action::Preview => self.open_preview(ctx, p),
+            Action::OpenExternal => self.open_external(ctx, p),
             Action::RecentList => {
                 let items: Vec<_> = self.panes[p]
                     .history
@@ -1991,7 +2022,10 @@ impl RustPaneApp {
         // Open, rename and new tab act on the cursor entry: put the cursor
         // on the menu's single target (or, for several, back where it was
         // when the menu opened). A refresh may have moved it meanwhile.
-        let on_cursor = matches!(cmd, Command::Open | Command::Rename | Command::OpenInNewTab);
+        let on_cursor = matches!(
+            cmd,
+            Command::Open | Command::Rename | Command::OpenInNewTab | Command::Preview
+        );
         if on_cursor {
             let cursor_to = match names.as_deref() {
                 Some([one]) => Some(one),
@@ -2060,6 +2094,113 @@ impl RustPaneApp {
         };
         if properties::ui(ctx, p, pal, platform::SIZE_UNIT_BASE) {
             self.properties = None;
+        }
+    }
+
+    /// `F3`: the cursor file in a preview window (the selection does not
+    /// matter). A file already open brings its window to the front.
+    fn open_preview(&mut self, ctx: &egui::Context, p: usize) {
+        let tab = self.panes[p].tab();
+        let Some(entry) = tab.cursor_entry() else {
+            return;
+        };
+        if entry.is_dir() {
+            self.notice = Some(Notice {
+                text: "폴더는 미리볼 수 없습니다".into(),
+                error: false,
+            });
+            return;
+        }
+        let path = tab.path.join(&entry.name);
+        if let Some(w) = self.previews.iter_mut().find(|w| w.path == path) {
+            w.focus = true;
+            return;
+        }
+        let id = self.jobs.next_generation();
+        let max_side = ctx
+            .input(|i| i.max_texture_side)
+            .min(preview::MAX_IMAGE_SIDE) as u32;
+        let mut window = preview::PreviewWindow::new(id, path.clone());
+        let started = self.jobs.spawn(ctx, move || JobResult::Preview {
+            id,
+            result: filesystem::preview::load(&path, max_side).map(preview::Loaded::from_content),
+        });
+        if !started {
+            window.set_loaded(
+                ctx,
+                Err(std::io::Error::other("작업을 시작하지 못했습니다")),
+            );
+        }
+        self.previews.push(window);
+    }
+
+    /// `F4`: the files of the selection (else the cursor file) in their
+    /// external apps. Folders are skipped; many files ask first.
+    fn open_external(&mut self, ctx: &egui::Context, p: usize) {
+        let tab = self.panes[p].tab();
+        let names = tab.operation_names();
+        if names.is_empty() {
+            return;
+        }
+        let files = tab.file_paths(&names);
+        let skipped = names.len() - files.len();
+        if files.is_empty() {
+            self.notice = Some(Notice {
+                text: "폴더는 외부 앱으로 열 수 없습니다".into(),
+                error: false,
+            });
+            return;
+        }
+        if skipped > 0 {
+            self.notice = Some(Notice {
+                text: format!("폴더 {skipped}개는 건너뛰었습니다"),
+                error: false,
+            });
+        }
+        let launches = external::plan(&files, &self.external_apps, IS_MAC);
+        if files.len() > EXTERNAL_ASK_OVER {
+            self.external_ask = Some(ExternalAsk {
+                launches,
+                files: files.len(),
+                just_opened: true,
+            });
+        } else {
+            self.launch(ctx, launches);
+        }
+    }
+
+    /// Starts the apps off the UI thread; failures become notices.
+    fn launch(&self, ctx: &egui::Context, launches: Vec<Launch>) {
+        let tx = self.notice_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            for launch in &launches {
+                let Err(e) = external::run(launch) else {
+                    continue;
+                };
+                let what = match launch {
+                    Launch::Default(path) => path.file_name(),
+                    Launch::Run { program, .. } => program.file_name(),
+                };
+                let what = what.map(name::display).unwrap_or_default();
+                let _ = tx.send(format!("외부 앱을 실행하지 못했습니다: {what} ({e})"));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn external_dialog(&mut self, ctx: &egui::Context) {
+        let Some(ask) = self.external_ask.as_mut() else {
+            return;
+        };
+        match dialogs::external_ui(ctx, ask) {
+            Outcome::Open => {}
+            Outcome::Cancel => self.external_ask = None,
+            Outcome::Run => {
+                if let Some(ask) = self.external_ask.take() {
+                    self.launch(ctx, ask.launches);
+                }
+            }
         }
     }
 
@@ -2619,11 +2760,16 @@ impl eframe::App for RustPaneApp {
         self.new_folder_dialog(ctx, &pal);
         self.delete_dialog(ctx, &pal);
         self.close_tab_dialog(ctx);
+        self.external_dialog(ctx);
         self.conflict_dialog(ctx, &pal);
         self.trash_failed_dialog(ctx, &pal);
         if self.help_open && help::show(ctx, IS_MAC, &pal) {
             self.help_open = false;
         }
+        for w in &mut self.previews {
+            w.show(ctx, &pal);
+        }
+        self.previews.retain(|w| !w.close);
 
         self.track_window(ctx);
         self.save_settings();
