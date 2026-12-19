@@ -56,6 +56,7 @@ Press `F1` in the app for the full list.
 | `Cmd/Ctrl+C`, `X`, `V` | Copy, cut, paste files (inside the app) |
 | `Alt+Shift+Enter` | Folder size |
 | `Alt+D` | Edit the path |
+| `Cmd/Ctrl+1`, `2`, `3` | Details, list, thumbnail view (per tab) |
 
 ### External apps (`F4`)
 

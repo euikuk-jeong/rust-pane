@@ -23,6 +23,7 @@ pub fn sections(is_mac: bool) -> Vec<Section> {
             title: "이동",
             rows: vec![
                 (k("↑ ↓ PgUp PgDn Home End"), "커서 이동"),
+                (k("← →"), "목록: 옆 열로 · 썸네일: 옆 항목으로"),
                 (k("Enter / 더블클릭"), "폴더 열기 · 파일을 기본 앱으로"),
                 (k("Backspace / {A}+↑"), "상위 폴더"),
                 (k("Tab / Shift+Tab"), "다른 pane으로"),
@@ -117,6 +118,8 @@ pub fn sections(is_mac: bool) -> Vec<Section> {
             rows: vec![
                 (k("문자 입력"), "빠른 검색(초성 가능), ↑/↓ 다음 일치"),
                 (k("{C}+F3 F4 F5 F6"), "이름 · 확장자 · 수정일 · 크기 정렬"),
+                (k("{C}+1 / 2 / 3"), "자세히 · 목록 · 썸네일 보기 (탭마다)"),
+                (k("{C}+휠"), "썸네일 크기"),
                 (
                     if is_mac { k("{C}+Shift+.") } else { k("{C}+H") },
                     "숨김 파일 표시",

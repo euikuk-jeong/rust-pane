@@ -8,8 +8,9 @@ use std::path::Path;
 
 use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
 use encoding_rs::Encoding;
-use image::ImageReader;
 use image::imageops::FilterType;
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageReader};
 
 /// Text past this many bytes is left out (the window says so).
 pub const TEXT_LIMIT: usize = 10 * 1024 * 1024;
@@ -79,15 +80,48 @@ pub fn is_image_name(path: &Path) -> bool {
         .is_some_and(|e| IMAGE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
-fn load_image(path: &Path, max_side: u32) -> io::Result<Image> {
-    let img = ImageReader::open(path)?
+/// Decodes `path` upright: EXIF orientation applied (phone photos are
+/// often stored sideways). Width and height are those of the upright image.
+fn open_image(path: &Path) -> io::Result<DynamicImage> {
+    let bad = |e| io::Error::new(io::ErrorKind::InvalidData, e);
+    let mut decoder = ImageReader::open(path)?
         .with_guessed_format()?
-        .decode()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        .into_decoder()
+        .map_err(bad)?;
+    // A broken EXIF block only loses the rotation, not the picture.
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder).map_err(bad)?;
+    img.apply_orientation(orientation);
+    Ok(img)
+}
+
+fn load_image(path: &Path, max_side: u32) -> io::Result<Image> {
+    let img = open_image(path)?;
     let (width, height) = (img.width(), img.height());
     let max_side = max_side.max(1);
     let img = if width > max_side || height > max_side {
         img.resize(max_side, max_side, FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = img.into_rgba8();
+    Ok(Image {
+        width,
+        height,
+        pixels_size: [rgba.width() as usize, rgba.height() as usize],
+        rgba: rgba.into_raw(),
+    })
+}
+
+/// A small picture of the image at `path`, at most `max_side` pixels on
+/// a side (never enlarged), for the thumbnail view. Faster but rougher
+/// scaling than [`load`].
+pub fn thumbnail(path: &Path, max_side: u32) -> io::Result<Image> {
+    let img = open_image(path)?;
+    let (width, height) = (img.width(), img.height());
+    let max_side = max_side.max(1);
+    let img = if width > max_side || height > max_side {
+        img.thumbnail(max_side, max_side)
     } else {
         img
     };
@@ -265,6 +299,56 @@ mod tests {
                 assert_eq!(i.pixels_size, [20, 5]);
                 assert_eq!(i.rgba.len(), 20 * 5 * 4);
             }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn thumbnail_keeps_shape_and_never_enlarges() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("t.png");
+        write_png(&path, 300, 150);
+        let t = thumbnail(&path, 100).unwrap();
+        assert_eq!((t.width, t.height), (300, 150));
+        assert_eq!(t.pixels_size, [100, 50]);
+        let small = dir.path().join("s.png");
+        write_png(&small, 10, 20);
+        assert_eq!(thumbnail(&small, 100).unwrap().pixels_size, [10, 20]);
+        let bad = dir.path().join("bad.png");
+        fs::write(&bad, b"x").unwrap();
+        assert!(thumbnail(&bad, 100).is_err());
+        assert_eq!(
+            thumbnail(&dir.path().join("none.png"), 100)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    /// A phone photo stored sideways (EXIF Orientation 6 = turn 90°
+    /// clockwise) comes out upright in both the preview and the thumbnail.
+    #[test]
+    fn exif_orientation_is_applied() {
+        use image::ImageEncoder;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("phone.png");
+        let img = image::RgbaImage::from_pixel(40, 20, image::Rgba([9, 9, 9, 255]));
+        let mut bytes = Vec::new();
+        let mut enc = image::codecs::png::PngEncoder::new(&mut bytes);
+        // Big-endian TIFF header, one IFD entry: 0x0112 SHORT 1 = 6.
+        let exif = [
+            b'M', b'M', 0, 42, 0, 0, 0, 8, 0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0,
+            0,
+        ];
+        enc.set_exif_metadata(exif.to_vec()).unwrap();
+        enc.write_image(&img, 40, 20, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        fs::write(&path, bytes).unwrap();
+        let t = thumbnail(&path, 100).unwrap();
+        assert_eq!((t.width, t.height), (20, 40));
+        assert_eq!(t.pixels_size, [20, 40]);
+        match load(&path, 4096).unwrap() {
+            Content::Image(i) => assert_eq!((i.width, i.height), (20, 40)),
             other => panic!("{other:?}"),
         }
     }

@@ -13,6 +13,7 @@ use eframe::egui::{self, Key, Pos2, Sense, Vec2};
 
 use super::keys::Action;
 use super::theme::Palette;
+use crate::config::ViewMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
@@ -36,6 +37,8 @@ pub enum Command {
     NewTab,
     Refresh,
     ToggleHidden,
+    /// Details, list or thumbnails for the tab (checked: the current one).
+    View(ViewMode),
     CopyFolderPath,
     FolderProperties,
 }
@@ -63,6 +66,9 @@ impl Command {
             Command::NewTab => "새 탭",
             Command::Refresh => "새로고침",
             Command::ToggleHidden => "숨김 파일 표시",
+            Command::View(ViewMode::Details) => "자세히",
+            Command::View(ViewMode::List) => "목록",
+            Command::View(ViewMode::Thumbnails) => "썸네일",
             Command::CopyFolderPath => "현재 폴더 경로 복사",
         }
     }
@@ -98,6 +104,9 @@ impl Command {
             Command::Refresh => "{C}+R",
             Command::ToggleHidden if is_mac => "{C}+Shift+.",
             Command::ToggleHidden => "{C}+H",
+            Command::View(ViewMode::Details) => "{C}+1",
+            Command::View(ViewMode::List) => "{C}+2",
+            Command::View(ViewMode::Thumbnails) => "{C}+3",
             Command::CopyFolderPath => "",
         };
         s.replace("{C}", c).replace("{A}", a)
@@ -126,6 +135,7 @@ impl Command {
             Command::NewTab => Action::NewTab,
             Command::Refresh => Action::Refresh,
             Command::ToggleHidden => Action::ToggleHidden,
+            Command::View(v) => Action::View(v),
             Command::CopyFolderPath | Command::FolderProperties => return None,
         })
     }
@@ -194,6 +204,12 @@ pub fn lines(target: &Target, f: Facts) -> Vec<Line> {
             }
             v.extend([Separator, Item(NewTab), Item(Refresh)]);
             v.extend([Separator, Item(ToggleHidden)]);
+            v.extend([
+                Separator,
+                Item(View(ViewMode::Details)),
+                Item(View(ViewMode::List)),
+                Item(View(ViewMode::Thumbnails)),
+            ]);
             v.extend([Separator, Item(CopyFolderPath), Item(FolderProperties)]);
         }
     }
@@ -295,13 +311,31 @@ impl ContextMenu {
     }
 }
 
-/// Draws the menu. `hidden_shown` checks "숨김 파일 표시".
+/// What the check marks show: "숨김 파일 표시" and the tab's view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Checks {
+    pub hidden_shown: bool,
+    pub view: ViewMode,
+}
+
+impl Checks {
+    /// `Some(checked)` for items with a check mark.
+    fn of(self, cmd: Command) -> Option<bool> {
+        match cmd {
+            Command::ToggleHidden => Some(self.hidden_shown),
+            Command::View(v) => Some(self.view == v),
+            _ => None,
+        }
+    }
+}
+
+/// Draws the menu.
 pub fn ui(
     ctx: &egui::Context,
     menu: &mut ContextMenu,
     pal: &Palette,
     is_mac: bool,
-    hidden_shown: bool,
+    checks: Checks,
 ) -> Option<MenuEvent> {
     let mut event = None;
     let font = egui::TextStyle::Body.resolve(&ctx.style());
@@ -337,8 +371,8 @@ pub fn ui(
                             .rect_filled(rect, egui::CornerRadius::same(4), pal.cursor_bg);
                     }
                     let mut label = cmd.label().to_owned();
-                    if cmd == Command::ToggleHidden {
-                        label = format!("{} {label}", if hidden_shown { "✔" } else { "  " });
+                    if let Some(on) = checks.of(cmd) {
+                        label = format!("{} {label}", if on { "✔" } else { "  " });
                     }
                     let painter = ui.painter();
                     painter.text(
@@ -452,6 +486,9 @@ mod tests {
                 NewTab,
                 Refresh,
                 ToggleHidden,
+                View(ViewMode::Details),
+                View(ViewMode::List),
+                View(ViewMode::Thumbnails),
                 CopyFolderPath,
                 FolderProperties
             ]
@@ -517,7 +554,11 @@ mod tests {
         let frame = |m: &mut ContextMenu, events| {
             let mut out = None;
             let _ = ctx.run(input(events), |ctx| {
-                out = ui(ctx, m, &pal, false, false);
+                let checks = Checks {
+                    hidden_shown: false,
+                    view: ViewMode::Details,
+                };
+                out = ui(ctx, m, &pal, false, checks);
             });
             out
         };

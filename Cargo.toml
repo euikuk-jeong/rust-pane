@@ -52,6 +52,12 @@ encoding_rs = "0.8.35"
 # encoding_rs). Alternative: `chardet` port (slower, less accurate on CJK).
 chardetng = "1.0.0"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# `statfs` `MNT_LOCAL`: no thumbnails on network volumes by default.
+# Already in the tree (std, eframe). Alternative: `nix` (a larger wrapper
+# for one call).
+libc = "0.2"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 trash = { version = "~5.2", default-features = false, features = ["chrono"] }
 

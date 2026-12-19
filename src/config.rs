@@ -38,6 +38,8 @@ pub const SIDEBAR_WIDTH_RANGE: (f32, f32) = (160.0, 320.0);
 pub const SPLIT_RANGE: (f32, f32) = (0.15, 0.85);
 /// Width range of a draggable list column (extension, size, modified).
 pub const COLUMN_WIDTH_RANGE: (f32, f32) = (32.0, 400.0);
+/// Thumbnail side in points (`Cmd/Ctrl+wheel` in the thumbnail view).
+pub const THUMBNAIL_SIZE_RANGE: (f32, f32) = (64.0, 256.0);
 
 /// Settings file contents. Paths are stored as UTF-8 strings: a path that
 /// is not valid UTF-8 is left out when saving (see [`Settings::storable`]).
@@ -61,6 +63,11 @@ pub struct Settings {
     pub split: f32,
     /// 0 left, 1 right.
     pub active_pane: usize,
+    /// Thumbnail side in points, shared by every thumbnail view.
+    pub thumbnail_size: f32,
+    /// Make thumbnails on network drives (reads whole image files over
+    /// the network). Only Windows tells network drives apart so far.
+    pub thumbnails_on_network: bool,
     pub favorites: Vec<PathBuf>,
     // Tables last: TOML puts plain values of a table before its sub-tables.
     /// Shared by both panes; the name column takes the rest.
@@ -130,6 +137,8 @@ impl Default for Settings {
             sidebar_width: 200.0,
             split: 0.5,
             active_pane: 0,
+            thumbnail_size: 128.0,
+            thumbnails_on_network: false,
             favorites: Vec::new(),
             columns: ColumnWidths::default(),
             window: None,
@@ -211,6 +220,20 @@ pub struct TabSettings {
     pub lock: TabLock,
     /// Folder of a free lock (the tab's name, where double click goes).
     pub lock_path: Option<PathBuf>,
+    pub view: ViewMode,
+}
+
+/// How a tab shows its folder (`Cmd/Ctrl+1/2/3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ViewMode {
+    /// Rows with name, extension, size, date columns.
+    #[default]
+    Details,
+    /// Names only, flowing in columns.
+    List,
+    /// A grid of pictures (images) and icons.
+    Thumbnails,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -232,6 +255,7 @@ impl Settings {
         self.zoom = clamp_or(self.zoom, ZOOM_RANGE, d.zoom);
         self.sidebar_width = clamp_or(self.sidebar_width, SIDEBAR_WIDTH_RANGE, d.sidebar_width);
         self.split = clamp_or(self.split, SPLIT_RANGE, d.split);
+        self.thumbnail_size = clamp_or(self.thumbnail_size, THUMBNAIL_SIZE_RANGE, d.thumbnail_size);
         if self.active_pane > 1 {
             self.active_pane = 0;
         }
@@ -502,6 +526,8 @@ mod tests {
             sidebar_width: 240.0,
             split: 0.4,
             active_pane: 1,
+            thumbnail_size: 200.0,
+            thumbnails_on_network: true,
             favorites: vec![PathBuf::from("/home/u/작업"), PathBuf::from("/tmp")],
             columns: ColumnWidths {
                 extension: 50.0,
@@ -532,6 +558,7 @@ mod tests {
                             sort: SortOrder::default(),
                             lock: TabLock::Free,
                             lock_path: Some(PathBuf::from("/work")),
+                            view: ViewMode::Thumbnails,
                         },
                         TabSettings {
                             path: Some(PathBuf::from("/home/u/漢字")),
@@ -541,6 +568,7 @@ mod tests {
                             },
                             lock: TabLock::Fixed,
                             lock_path: None,
+                            view: ViewMode::List,
                         },
                     ],
                 },

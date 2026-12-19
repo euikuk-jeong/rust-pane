@@ -8,6 +8,7 @@ use std::collections::HashSet;
 
 use eframe::egui::{Event, Key, Modifiers};
 
+use crate::config::ViewMode;
 use crate::filesystem::sort::SortKey;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +19,9 @@ pub enum Move {
     PageDown,
     Home,
     End,
+    /// List: a column left; thumbnails: one item.
+    Left,
+    Right,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +99,8 @@ pub enum Action {
     Preview,
     /// `F4`: open the selection (or cursor file) in its external app.
     OpenExternal,
+    /// `Cmd/Ctrl+1/2/3`: details, list, thumbnails for this tab.
+    View(ViewMode),
 }
 
 /// egui-winit turns the clipboard shortcuts into these events instead of
@@ -269,6 +275,11 @@ pub fn action_for(key: Key, physical: Option<Key>, m: Modifiers, is_mac: bool) -
         Key::ArrowDown => mv(self::Move::Down),
         Key::ArrowLeft if alt => Some(Back),
         Key::ArrowRight if alt => Some(Forward),
+        Key::ArrowLeft => mv(self::Move::Left),
+        Key::ArrowRight => mv(self::Move::Right),
+        Key::Num1 if cmd => Some(View(ViewMode::Details)),
+        Key::Num2 if cmd => Some(View(ViewMode::List)),
+        Key::Num3 if cmd => Some(View(ViewMode::Thumbnails)),
         _ if is_mac && cmd && is(Key::OpenBracket) => Some(Back),
         _ if is_mac && cmd && is(Key::CloseBracket) => Some(Forward),
         Key::D if alt => Some(EditPath),
@@ -504,7 +515,39 @@ mod tests {
             Some(Action::Back)
         );
         assert_eq!(act(Key::OpenBracket, cmd(false), false), None);
-        assert_eq!(act(Key::ArrowLeft, NONE, false), None);
+        // Plain arrows move the cursor (columns in the list view).
+        assert_eq!(
+            act(Key::ArrowLeft, NONE, false),
+            Some(Action::Move {
+                to: Move::Left,
+                extend: false
+            })
+        );
+        assert_eq!(
+            act(Key::ArrowRight, SHIFT, true),
+            Some(Action::Move {
+                to: Move::Right,
+                extend: true
+            })
+        );
+    }
+
+    #[test]
+    fn view_keys() {
+        for mac in [false, true] {
+            let c = cmd(mac);
+            assert_eq!(
+                act(Key::Num1, c, mac),
+                Some(Action::View(ViewMode::Details))
+            );
+            assert_eq!(act(Key::Num2, c, mac), Some(Action::View(ViewMode::List)));
+            assert_eq!(
+                act(Key::Num3, c, mac),
+                Some(Action::View(ViewMode::Thumbnails))
+            );
+            // Plain digits are quick search.
+            assert_eq!(act(Key::Num1, NONE, mac), None);
+        }
     }
 
     #[test]
