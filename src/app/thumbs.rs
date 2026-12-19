@@ -10,6 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::SystemTime;
@@ -71,7 +72,8 @@ struct Queue {
 struct Shared {
     queue: Mutex<Queue>,
     ready: Condvar,
-    on_network: bool,
+    /// Changed by a settings import while workers run.
+    on_network: AtomicBool,
 }
 
 pub struct Thumbs {
@@ -97,7 +99,7 @@ impl Thumbs {
             shared: Arc::new(Shared {
                 queue: Mutex::new(Queue::default()),
                 ready: Condvar::new(),
-                on_network,
+                on_network: AtomicBool::new(on_network),
             }),
             tx,
             rx,
@@ -106,6 +108,14 @@ impl Thumbs {
             bytes: 0,
             workers: 0,
             budget: BUDGET,
+        }
+    }
+
+    /// Settings import. Turning it on tries failed thumbnails again
+    /// (network ones failed on purpose).
+    pub fn set_on_network(&mut self, on: bool) {
+        if self.shared.on_network.swap(on, Ordering::Relaxed) != on {
+            self.slots.retain(|_, s| !matches!(s, Slot::Failed));
         }
     }
 
@@ -236,7 +246,9 @@ fn work(shared: &Shared, tx: &Sender<(Key, io::Result<Image>)>, ctx: &egui::Cont
             q.busy.insert(key.clone());
             key
         };
-        let result = if !shared.on_network && platform::is_network_drive(&key.path) {
+        let result = if !shared.on_network.load(Ordering::Relaxed)
+            && platform::is_network_drive(&key.path)
+        {
             Err(io::Error::other("network drive"))
         } else {
             preview::thumbnail(&key.path, PIXELS)

@@ -444,11 +444,107 @@ pub fn save(path: &Path, settings: &Settings) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    write_atomic(path, &to_toml(settings))
+}
+
+fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     let tmp = sibling(path, ".tmp");
-    fs::write(&tmp, to_toml(settings))?;
+    fs::write(&tmp, text)?;
     fs::rename(&tmp, path).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })
+}
+
+/// Top-level keys left out of an export, and kept from the running app on
+/// import: they belong to one device (window place, last folders, tabs
+/// and history, active pane, `F4` program paths).
+const DEVICE_KEYS: [&str; 4] = ["window", "panes", "active_pane", EXTERNAL_APPS];
+
+/// `settings` without [`DEVICE_KEYS`], as an export file holds it.
+pub fn export_toml(settings: &Settings) -> String {
+    let mut table =
+        toml::Table::try_from(settings.storable()).expect("storable settings always serialize");
+    for key in DEVICE_KEYS {
+        table.remove(key);
+    }
+    toml::to_string(&table).expect("a TOML table always serializes")
+}
+
+/// Writes [`export_toml`] to `path` (atomic, like [`save`]).
+pub fn export(path: &Path, settings: &Settings) -> io::Result<()> {
+    write_atomic(path, &export_toml(settings))
+}
+
+/// A settings file read for import, ready to apply.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Import {
+    /// The file's settings over `current`'s device keys. Keys the file
+    /// leaves out take their defaults: import replaces, it does not merge.
+    pub settings: Settings,
+    /// Keys this version does not know, ignored.
+    pub unknown_keys: Vec<String>,
+    /// Sections that did not parse, left at their defaults.
+    pub invalid_keys: Vec<String>,
+    /// Written by a newer version of the app.
+    pub newer_version: bool,
+}
+
+#[derive(Debug)]
+pub enum ImportError {
+    Read(io::Error),
+    /// Not valid TOML, or a known key with a wrong value.
+    Parse(toml::de::Error),
+    /// Valid TOML without any settings key (another app's file): taking
+    /// it would reset every setting.
+    NotSettings,
+}
+
+/// Reads `path` for import over `current` (the running app's settings).
+pub fn read_import(path: &Path, current: &Settings) -> Result<Import, ImportError> {
+    let text = fs::read_to_string(path).map_err(ImportError::Read)?;
+    let table: toml::Table = toml::from_str(&text).map_err(ImportError::Parse)?;
+    let known = known_keys();
+    let is_preference = |k: &String| k != "version" && !DEVICE_KEYS.contains(&k.as_str());
+    if !table.keys().any(|k| is_preference(k) && known.contains(k)) {
+        return Err(ImportError::NotSettings);
+    }
+    let parsed = parse(&text).map_err(|e| match e {
+        ConfigError::Parse(e) => ImportError::Parse(e),
+        ConfigError::Io(e) => ImportError::Read(e),
+    })?;
+    let mut settings = parsed.settings;
+    let newer_version = settings.version > CURRENT_VERSION;
+    settings.version = CURRENT_VERSION;
+    settings.window = current.window;
+    settings.panes = current.panes.clone();
+    settings.active_pane = current.active_pane;
+    settings.external_apps = current.external_apps.clone();
+    Ok(Import {
+        settings,
+        unknown_keys: parsed.unknown_keys,
+        invalid_keys: parsed
+            .invalid_keys
+            .into_iter()
+            .filter(|k| is_preference(k))
+            .collect(),
+        newer_version,
+    })
+}
+
+/// Where [`backup`] copies `path` to.
+pub fn backup_path(path: &Path) -> PathBuf {
+    sibling(path, ".bak")
+}
+
+/// Copies the settings file to [`backup_path`] before an import, over an
+/// older backup. `Ok(None)`: there is no file yet, nothing to keep.
+pub fn backup(path: &Path) -> io::Result<Option<PathBuf>> {
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let target = backup_path(path);
+    fs::copy(path, &target)?;
+    Ok(Some(target))
 }
 
 /// What happened while loading settings at startup.
@@ -942,6 +1038,175 @@ mod tests {
         assert!(st.moved_broken_to.is_none());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(path.exists());
+    }
+
+    #[test]
+    fn export_leaves_out_device_keys() {
+        let text = export_toml(&full_sample());
+        let table: toml::Table = toml::from_str(&text).unwrap();
+        for key in DEVICE_KEYS {
+            assert!(!table.contains_key(key), "{key} exported");
+        }
+        assert_eq!(table["theme"].as_str(), Some("dark"));
+        assert!(table.contains_key("favorites"));
+        assert!(table.contains_key("multi_rename"));
+        assert!(table.contains_key("columns"));
+    }
+
+    /// Export on one device, import on another: preferences come over,
+    /// the other device keeps its window, folders, active pane and apps.
+    #[test]
+    fn export_then_import_keeps_device_keys() {
+        let (dir, _) = temp_config();
+        let file = dir.path().join("내보내기 設定.toml");
+        let source = full_sample();
+        export(&file, &source).unwrap();
+
+        let other = Settings {
+            window: Some(WindowGeometry::default()),
+            panes: vec![PaneSettings {
+                path: Some(PathBuf::from("/other")),
+                ..PaneSettings::default()
+            }],
+            active_pane: 0,
+            external_apps: ExternalApps {
+                default: Some(ExternalApp {
+                    program: PathBuf::from("/other/app"),
+                    ..ExternalApp::default()
+                }),
+                apps: Vec::new(),
+            },
+            ..Settings::default()
+        };
+        let got = read_import(&file, &other).unwrap();
+
+        let expected = Settings {
+            window: other.window,
+            panes: other.panes.clone(),
+            active_pane: other.active_pane,
+            external_apps: other.external_apps.clone(),
+            ..source
+        };
+        assert_eq!(got.settings, expected);
+        assert!(got.unknown_keys.is_empty());
+        assert!(got.invalid_keys.is_empty());
+        assert!(!got.newer_version);
+        assert!(!sibling(&file, ".tmp").exists());
+    }
+
+    /// Import replaces: keys the file leaves out go back to defaults.
+    #[test]
+    fn import_resets_missing_keys() {
+        let (_dir, path) = temp_config();
+        fs::write(&path, "show_hidden = true\n").unwrap();
+        let current = Settings {
+            theme: Theme::Dark,
+            favorites: vec![PathBuf::from("/x")],
+            ..Settings::default()
+        };
+        let s = read_import(&path, &current).unwrap().settings;
+        assert!(s.show_hidden);
+        assert_eq!(s.theme, Theme::System);
+        assert!(s.favorites.is_empty());
+    }
+
+    /// A whole `config.toml` from another device imports too; its window,
+    /// folders and apps are not taken.
+    #[test]
+    fn import_of_full_config_ignores_its_device_keys() {
+        let (_dir, path) = temp_config();
+        save(&path, &full_sample()).unwrap();
+        let current = Settings::default();
+        let s = read_import(&path, &current).unwrap().settings;
+        assert_eq!(s.theme, Theme::Dark);
+        assert_eq!(s.window, None);
+        assert!(s.panes.is_empty());
+        assert_eq!(s.active_pane, 0);
+        assert_eq!(s.external_apps, ExternalApps::default());
+    }
+
+    #[test]
+    fn import_newer_file_warns_and_keeps_known_keys() {
+        let (_dir, path) = temp_config();
+        let text = "version = 99\ntheme = \"light\"\nfuture = 1\n\n\
+                    [multi_rename]\npresets = \"x\"\n\n\
+                    [external_apps]\napps = 3\n";
+        fs::write(&path, text).unwrap();
+        let got = read_import(&path, &Settings::default()).unwrap();
+        assert!(got.newer_version);
+        assert_eq!(got.settings.version, CURRENT_VERSION);
+        assert_eq!(got.settings.theme, Theme::Light);
+        assert_eq!(got.unknown_keys, ["future"]);
+        // `external_apps` is not imported, so its mistake is not reported.
+        assert_eq!(got.invalid_keys, ["multi_rename"]);
+    }
+
+    #[test]
+    fn import_refuses_broken_and_foreign_files() {
+        let (dir, path) = temp_config();
+        fs::write(&path, "theme = [unterminated\n").unwrap();
+        let current = Settings::default();
+        assert!(matches!(
+            read_import(&path, &current),
+            Err(ImportError::Parse(_))
+        ));
+        fs::write(&path, "theme = \"purple\"\n").unwrap();
+        assert!(matches!(
+            read_import(&path, &current),
+            Err(ImportError::Parse(_))
+        ));
+        // Another app's TOML, an empty file, or device keys only.
+        for text in [
+            "[package]\nname = \"x\"\n",
+            "",
+            "version = 1\n",
+            "[window]\nwidth = 900.0\n",
+        ] {
+            fs::write(&path, text).unwrap();
+            assert!(
+                matches!(read_import(&path, &current), Err(ImportError::NotSettings)),
+                "{text:?}"
+            );
+        }
+        assert!(matches!(
+            read_import(&dir.path().join("없음.toml"), &current),
+            Err(ImportError::Read(_))
+        ));
+    }
+
+    #[test]
+    fn backup_copies_and_replaces_older_backup() {
+        let (_dir, path) = temp_config();
+        assert_eq!(backup(&path).unwrap(), None);
+        assert!(!backup_path(&path).exists());
+
+        fs::write(&path, "theme = \"dark\"\n").unwrap();
+        fs::write(backup_path(&path), "old").unwrap();
+        let target = backup(&path).unwrap().unwrap();
+        assert_eq!(target, backup_path(&path));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "theme = \"dark\"\n");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "theme = \"dark\"\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_of_unreadable_file_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, path) = temp_config();
+        fs::write(&path, "x = 1\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&path).is_ok() {
+            return; // root
+        }
+        assert!(backup(&path).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn export_to_missing_folder_fails() {
+        let (dir, _) = temp_config();
+        let file = dir.path().join("없는 폴더").join("s.toml");
+        assert!(export(&file, &Settings::default()).is_err());
     }
 
     #[test]

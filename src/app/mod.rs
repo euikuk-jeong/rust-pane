@@ -63,8 +63,8 @@ use crate::platform;
 use clipboard::FileClip;
 use context_menu::{Command, ContextMenu, Facts, MenuEvent, Target as MenuTarget};
 use dialogs::{
-    CloseTabAsk, Confirm, ConflictOutcome, DeleteConfirm, ExternalAsk, NewFolder, Outcome,
-    PanelAction, TrashFailed,
+    CloseTabAsk, Confirm, ConflictOutcome, DeleteConfirm, ExternalAsk, ImportAsk, NewFolder,
+    Outcome, PanelAction, TrashFailed,
 };
 use history::History;
 use jobs::{JobResult, Jobs};
@@ -173,6 +173,8 @@ pub struct RustPaneApp {
     previews: Vec<preview::PreviewWindow>,
     /// `F4` on many files, waiting for an answer.
     external_ask: Option<ExternalAsk>,
+    /// ⚙ "설정 가져오기…": the picked file, waiting for an answer.
+    import_ask: Option<ImportAsk>,
     /// `Ctrl+M` window (one at a time).
     rename_window: Option<multi_rename::RenameWindow>,
     /// `Alt+F7` file search window (one).
@@ -211,6 +213,8 @@ pub struct RustPaneApp {
     /// `None`: do not write (no config folder, or a file we must not
     /// overwrite: unreadable, or from a newer version).
     saver: Option<Saver>,
+    /// The settings file; `None` when there is no config folder.
+    settings_path: Option<PathBuf>,
     /// What was last queued; `None` after a failed write (retry).
     last_saved: Option<Settings>,
     last_save_check: Instant,
@@ -263,6 +267,7 @@ impl RustPaneApp {
             warnings.push("이번 실행에서는 설정을 저장하지 않습니다".into());
         }
         let saver = settings_path
+            .clone()
             .filter(|_| !(unreadable || foreign))
             .map(|path| Saver::new(ctx, path));
         let wake = ctx.clone();
@@ -318,6 +323,7 @@ impl RustPaneApp {
             properties: None,
             previews: Vec::new(),
             external_ask: None,
+            import_ask: None,
             rename_window: None,
             search_window: None,
             last_rename: None,
@@ -340,6 +346,7 @@ impl RustPaneApp {
             external_apps: s.external_apps.clone(),
             multi_rename: s.multi_rename.clone(),
             saver,
+            settings_path,
             last_saved: Some(s),
             last_save_check: Instant::now(),
             save_error: None,
@@ -1428,6 +1435,7 @@ impl RustPaneApp {
                 || self.close_tab_ask.is_some()
                 || self.properties.is_some()
                 || self.external_ask.is_some()
+                || self.import_ask.is_some()
                 || self.trash_failed.as_ref().is_some_and(|t| !t.just_opened)
                 || (self.conflict_open && self.tasks.waiting().is_some()),
             menu: egui::Popup::is_any_open(ctx) || self.context_menu.is_some(),
@@ -2524,6 +2532,150 @@ impl RustPaneApp {
         }
     }
 
+    /// ⚙ "설정 내보내기…": preferences only (see [`config::export_toml`]).
+    fn export_settings(&mut self) {
+        let Some(file) = rfd::FileDialog::new()
+            .set_title("설정 내보내기")
+            .add_filter("TOML", &["toml"])
+            .set_file_name("rust-pane-settings.toml")
+            .save_file()
+        else {
+            return;
+        };
+        let shown = file.file_name().map(name::display).unwrap_or_default();
+        self.notice = Some(match config::export(&file, &self.snapshot()) {
+            Ok(()) => Notice {
+                text: format!("설정을 내보냈습니다: {shown}"),
+                error: false,
+            },
+            Err(e) => Notice {
+                text: format!("설정을 내보내지 못했습니다: {e}"),
+                error: true,
+            },
+        });
+    }
+
+    /// ⚙ "설정 가져오기…": picks a file, reads it, asks before applying.
+    fn pick_import(&mut self) {
+        let Some(file) = rfd::FileDialog::new()
+            .set_title("설정 가져오기")
+            .add_filter("TOML", &["toml"])
+            .pick_file()
+        else {
+            return;
+        };
+        match config::read_import(&file, &self.snapshot()) {
+            Ok(import) => {
+                let saved = self.settings_path.is_some();
+                let backup = self
+                    .settings_path
+                    .as_deref()
+                    .filter(|p| p.exists())
+                    .map(config::backup_path);
+                self.import_ask = Some(ImportAsk {
+                    file,
+                    import,
+                    saved,
+                    backup,
+                    just_opened: true,
+                });
+            }
+            Err(e) => {
+                let text = match e {
+                    config::ImportError::Read(e) => format!("설정 파일을 읽지 못했습니다: {e}"),
+                    config::ImportError::Parse(e) => format!(
+                        "설정 파일 형식이 잘못되어 가져오지 않았습니다: {}",
+                        e.message()
+                    ),
+                    config::ImportError::NotSettings => {
+                        "rust-pane 설정 파일이 아니어서 가져오지 않았습니다".into()
+                    }
+                };
+                self.notice = Some(Notice { text, error: true });
+            }
+        }
+    }
+
+    fn import_dialog(&mut self, ctx: &egui::Context, pal: &Palette) {
+        let Some(ask) = self.import_ask.as_mut() else {
+            return;
+        };
+        match dialogs::import_ui(ctx, ask, pal) {
+            Outcome::Open => {}
+            Outcome::Cancel => self.import_ask = None,
+            Outcome::Run => {
+                if let Some(ask) = self.import_ask.take() {
+                    self.run_import(ctx, ask.import.settings);
+                }
+            }
+        }
+    }
+
+    /// Backs up the settings file, applies `s` and writes it at once. A
+    /// failed backup changes nothing.
+    fn run_import(&mut self, ctx: &egui::Context, s: Settings) {
+        let mut backup = None;
+        if let Some(path) = &self.settings_path {
+            match config::backup(path) {
+                Ok(b) => backup = b,
+                Err(e) => {
+                    self.notice = Some(Notice {
+                        text: format!("지금 설정을 백업하지 못해 가져오지 않았습니다: {e}"),
+                        error: true,
+                    });
+                    return;
+                }
+            }
+        }
+        self.apply_import(ctx, s);
+        let Some(path) = self.settings_path.clone() else {
+            self.notice = Some(Notice {
+                text: "설정을 가져왔습니다(이번 실행에만 적용)".into(),
+                error: false,
+            });
+            return;
+        };
+        // A file this run would not overwrite (newer version, unknown
+        // keys) is in the backup now: the import replaces it.
+        let snap = self.snapshot();
+        let saver = self.saver.get_or_insert_with(|| Saver::new(ctx, path));
+        self.last_saved = saver.save(snap.clone()).then_some(snap);
+        let text = match backup.as_deref().and_then(Path::file_name) {
+            Some(b) => format!("설정을 가져왔습니다(이전 설정: {})", name::display(b)),
+            None => "설정을 가져왔습니다".into(),
+        };
+        self.notice = Some(Notice { text, error: false });
+    }
+
+    /// Imported preferences on screen. Window, panes, tabs, history and
+    /// `F4` apps are not in `s` (see [`config::read_import`]).
+    fn apply_import(&mut self, ctx: &egui::Context, s: Settings) {
+        self.apply_prefs(
+            ctx,
+            ViewPrefs {
+                theme: s.theme,
+                show_hidden: s.show_hidden,
+                show_sidebar: s.show_sidebar,
+                show_drive_tabs: s.show_drive_tabs,
+                confirm_trash: s.confirm_trash,
+            },
+        );
+        self.zoom = s.zoom;
+        ctx.set_zoom_factor(s.zoom);
+        self.sidebar_width = s.sidebar_width;
+        self.split = s.split;
+        self.columns = s.columns;
+        self.thumbnail_size = s.thumbnail_size;
+        self.thumbnails_on_network = s.thumbnails_on_network;
+        self.thumbs.set_on_network(s.thumbnails_on_network);
+        self.favorites = s.favorites;
+        self.multi_rename = s.multi_rename;
+        if let Some(w) = self.rename_window.as_mut() {
+            // The open window writes its rules back each frame.
+            w.rules = self.multi_rename.last.clone();
+        }
+    }
+
     fn external_dialog(&mut self, ctx: &egui::Context) {
         let Some(ask) = self.external_ask.as_mut() else {
             return;
@@ -2766,7 +2918,7 @@ impl RustPaneApp {
 
     /// Draws the status bar; returns the ⚙ menu's settings and whether the
     /// jobs area was clicked.
-    fn status_bar(&self, ui: &mut egui::Ui, pal: &Palette) -> (ViewPrefs, bool) {
+    fn status_bar(&self, ui: &mut egui::Ui, pal: &Palette) -> (ViewPrefs, status::StatusOutput) {
         let tab = self.panes[self.active].tab();
         let mut info = format!("항목 {}개", tab.entry_count());
         if tab.selection_len() > 0 {
@@ -2790,8 +2942,8 @@ impl RustPaneApp {
         });
         let mut prefs = self.prefs();
         let jobs = self.tasks.summary();
-        let clicked = status::status_bar(ui, &info, msg, jobs, &mut prefs, pal);
-        (prefs, clicked)
+        let out = status::status_bar(ui, &info, msg, jobs, &mut prefs, pal);
+        (prefs, out)
     }
 
     /// Sidebar, then the two panes with the divider between them.
@@ -3077,11 +3229,18 @@ impl eframe::App for RustPaneApp {
         }
 
         let pal = Palette::for_visuals(&ctx.style().visuals);
-        let (prefs, jobs_clicked) = egui::TopBottomPanel::bottom("status")
+        let (prefs, status_out) = egui::TopBottomPanel::bottom("status")
             .show(ctx, |ui| self.status_bar(ui, &pal))
             .inner;
         self.apply_prefs(ctx, prefs);
-        if jobs_clicked {
+        // OS file dialogs block this frame until closed (rfd, main thread:
+        // macOS requires it).
+        match status_out.settings_file {
+            Some(status::SettingsFile::Export) => self.export_settings(),
+            Some(status::SettingsFile::Import) => self.pick_import(),
+            None => {}
+        }
+        if status_out.jobs_clicked {
             if self.tasks.waiting().is_some() {
                 self.conflict_open = true;
             } else {
@@ -3108,6 +3267,7 @@ impl eframe::App for RustPaneApp {
         self.delete_dialog(ctx, &pal);
         self.close_tab_dialog(ctx);
         self.external_dialog(ctx);
+        self.import_dialog(ctx, &pal);
         self.conflict_dialog(ctx, &pal);
         self.trash_failed_dialog(ctx, &pal);
         if self.help_open && help::show(ctx, IS_MAC, &pal) {
