@@ -18,6 +18,7 @@ mod keys;
 mod layers;
 mod layout;
 mod loader;
+mod multi_rename;
 pub mod pane;
 mod path_bar;
 mod preview;
@@ -171,6 +172,10 @@ pub struct RustPaneApp {
     previews: Vec<preview::PreviewWindow>,
     /// `F4` on many files, waiting for an answer.
     external_ask: Option<ExternalAsk>,
+    /// `Ctrl+M` window (one at a time).
+    rename_window: Option<multi_rename::RenameWindow>,
+    /// Steps of the last multi rename, for its undo (this run only).
+    last_rename: Option<Vec<filesystem::multi_rename::Step>>,
     /// Cursor row on screen per pane, from the last frame.
     cursor_rect: [Option<egui::Rect>; 2],
     /// Asked after a trash job, when no other dialog or edit is open.
@@ -198,6 +203,8 @@ pub struct RustPaneApp {
     window: Option<WindowGeometry>,
     /// `F4` apps from the settings file, written back unchanged.
     external_apps: config::ExternalApps,
+    /// `Ctrl+M` last rules and presets.
+    multi_rename: config::MultiRenameSettings,
     /// `None`: do not write (no config folder, or a file we must not
     /// overwrite: unreadable, or from a newer version).
     saver: Option<Saver>,
@@ -308,6 +315,8 @@ impl RustPaneApp {
             properties: None,
             previews: Vec::new(),
             external_ask: None,
+            rename_window: None,
+            last_rename: None,
             cursor_rect: [None, None],
             trash_failed: None,
             trash_failed_next: VecDeque::new(),
@@ -325,6 +334,7 @@ impl RustPaneApp {
             favorites: s.favorites.clone(),
             window: s.window,
             external_apps: s.external_apps.clone(),
+            multi_rename: s.multi_rename.clone(),
             saver,
             last_saved: Some(s),
             last_save_check: Instant::now(),
@@ -361,6 +371,7 @@ impl RustPaneApp {
             columns: self.columns,
             window: self.window,
             external_apps: self.external_apps.clone(),
+            multi_rename: self.multi_rename.clone(),
             panes: self
                 .panes
                 .iter()
@@ -954,6 +965,10 @@ impl RustPaneApp {
                     w.set_loaded(ctx, result);
                 }
             }
+            JobResult::MultiRenamed { pane, dir, run } => {
+                self.multi_renamed(ctx, pane, dir, run);
+            }
+            JobResult::RenameUndone { dir, undone } => self.rename_undone(ctx, dir, undone),
         }
     }
 
@@ -1604,6 +1619,7 @@ impl RustPaneApp {
             }
             Action::Preview => self.open_preview(ctx, p),
             Action::OpenExternal => self.open_external(ctx, p),
+            Action::MultiRename => self.open_multi_rename(p),
             Action::RecentList => {
                 let items: Vec<_> = self.panes[p]
                     .history
@@ -2199,6 +2215,161 @@ impl RustPaneApp {
         });
     }
 
+    /// `Ctrl+M`: the window for the selection (or cursor entry) of pane
+    /// `p`. With nothing to rename it still opens while the last run can
+    /// be undone.
+    fn open_multi_rename(&mut self, p: usize) {
+        if let Some(w) = self.rename_window.as_mut() {
+            w.focus = true;
+            return;
+        }
+        let tab = self.panes[p].tab();
+        let (items, existing) = tab.rename_items();
+        if items.is_empty() && self.last_rename.is_none() {
+            self.notice = Some(Notice {
+                text: "이름을 바꿀 항목이 없습니다".into(),
+                error: false,
+            });
+            return;
+        }
+        self.rename_window = Some(multi_rename::RenameWindow::new(
+            p,
+            tab.path.clone(),
+            items,
+            existing,
+            self.multi_rename.last.clone(),
+        ));
+    }
+
+    fn multi_rename_window(&mut self, ctx: &egui::Context, pal: &Palette) {
+        let Some(w) = self.rename_window.as_mut() else {
+            return;
+        };
+        let undo = self
+            .last_rename
+            .as_deref()
+            .map(filesystem::multi_rename::renamed)
+            .filter(|&n| n > 0);
+        let event = w.show(ctx, pal, &self.multi_rename.presets, undo);
+        self.multi_rename.last = w.rules.clone();
+        match event {
+            Some(multi_rename::Event::Run(renames)) => {
+                let (pane, dir) = (w.pane, w.dir.clone());
+                let started = self.jobs.spawn(ctx, move || {
+                    let run = filesystem::multi_rename::execute(&dir, &renames);
+                    JobResult::MultiRenamed { pane, dir, run }
+                });
+                if !started {
+                    w.finished(Some("작업을 시작하지 못했습니다".into()), 0);
+                }
+            }
+            Some(multi_rename::Event::Undo) => {
+                let steps = self.last_rename.take().unwrap_or_default();
+                let dir = steps
+                    .first()
+                    .and_then(|s| s.to.parent())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| w.dir.clone());
+                let started = self.jobs.spawn(ctx, move || JobResult::RenameUndone {
+                    undone: filesystem::multi_rename::undo(&steps),
+                    dir,
+                });
+                if !started {
+                    w.close = true;
+                }
+            }
+            Some(multi_rename::Event::SavePreset(name)) => {
+                let rules = w.rules.clone();
+                let presets = &mut self.multi_rename.presets;
+                match presets.iter_mut().find(|p| p.name == name) {
+                    Some(p) => p.rules = rules,
+                    None => presets.push(config::RenamePreset { name, rules }),
+                }
+            }
+            Some(multi_rename::Event::DeletePreset(name)) => {
+                self.multi_rename.presets.retain(|p| p.name != name);
+            }
+            None => {}
+        }
+        if w.close {
+            self.rename_window = None;
+        }
+    }
+
+    /// A multi rename run ended: undo kept, panes on its folder reloaded
+    /// (the cursor follows its item's new name).
+    fn multi_renamed(
+        &mut self,
+        ctx: &egui::Context,
+        pane: usize,
+        dir: PathBuf,
+        run: filesystem::multi_rename::Run,
+    ) {
+        let new_names = filesystem::multi_rename::final_names(&run.steps);
+        if !run.steps.is_empty() {
+            self.last_rename = Some(run.steps.clone());
+        }
+        let error = run.failed.as_ref().map(|(item, e)| {
+            format!(
+                "'{}'에서 멈췄습니다: {} ({}개는 바뀜)",
+                name::display(item),
+                tasks::describe(e),
+                run.renamed()
+            )
+        });
+        if error.is_none() {
+            self.notice = Some(Notice {
+                text: format!("{}개 이름을 바꿨습니다", run.renamed()),
+                error: false,
+            });
+        }
+        if let Some(w) = self.rename_window.as_mut() {
+            w.finished(error, run.renamed());
+        }
+        for p in 0..2 {
+            if self.panes[p].tab().path != dir {
+                continue;
+            }
+            if p == pane {
+                let tab = self.panes[p].tab_mut();
+                let focus = tab
+                    .cursor_entry()
+                    .map(|e| new_names.get(&e.name).unwrap_or(&e.name).clone());
+                tab.set_focus_after_load(focus);
+            }
+            self.refresh(ctx, p);
+        }
+    }
+
+    fn rename_undone(
+        &mut self,
+        ctx: &egui::Context,
+        dir: PathBuf,
+        undone: filesystem::multi_rename::Undone,
+    ) {
+        let skipped = undone.failed.len();
+        self.notice = Some(Notice {
+            text: if skipped == 0 {
+                format!("{}개 이름을 되돌렸습니다", undone.restored)
+            } else {
+                format!(
+                    "{}개 이름을 되돌렸습니다 ({skipped}개는 그사이 바뀌어 건너뜀)",
+                    undone.restored
+                )
+            },
+            error: skipped > 0,
+        });
+        if let Some(w) = self.rename_window.as_mut() {
+            w.phase = multi_rename::Phase::Edit;
+            w.close = true;
+        }
+        for p in 0..2 {
+            if self.panes[p].tab().path == dir {
+                self.refresh(ctx, p);
+            }
+        }
+    }
+
     fn external_dialog(&mut self, ctx: &egui::Context) {
         let Some(ask) = self.external_ask.as_mut() else {
             return;
@@ -2792,6 +2963,7 @@ impl eframe::App for RustPaneApp {
             w.show(ctx, &pal);
         }
         self.previews.retain(|w| !w.close);
+        self.multi_rename_window(ctx, &pal);
 
         self.track_window(ctx);
         self.save_settings();

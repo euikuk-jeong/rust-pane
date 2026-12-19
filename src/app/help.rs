@@ -52,6 +52,15 @@ pub fn sections(is_mac: bool) -> Vec<Section> {
                 (k("F4"), "외부 앱으로 열기"),
                 (k("F5 / F6"), "다른 pane으로 복사 / 이동 (확인창)"),
                 (k("F2 / Shift+F6"), "이름 변경 (F2 다시: 선택 범위 바꾸기)"),
+                (
+                    // The physical Control key on both OS (mac Cmd+M minimizes).
+                    if is_mac {
+                        "Control+M".to_string()
+                    } else {
+                        "Ctrl+M".to_string()
+                    },
+                    "이름 여러 개 바꾸기",
+                ),
                 (k("F7 / {C}+Shift+N"), "새 폴더"),
                 (
                     if is_mac {

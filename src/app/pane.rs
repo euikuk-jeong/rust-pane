@@ -17,6 +17,7 @@ use super::keys::Move;
 use crate::config::ViewMode;
 use crate::filesystem::listing::{Entry, Listing};
 use crate::filesystem::matcher::{self, PatternSet};
+use crate::filesystem::multi_rename;
 use crate::filesystem::name;
 use crate::filesystem::sort::{self, SortKey, SortOrder};
 
@@ -407,6 +408,29 @@ impl TabState {
     pub fn toggle_row(&mut self, row: usize) {
         self.set_cursor(row);
         self.toggle_cursor();
+    }
+
+    /// `Ctrl+M`: the operation entries in list order, and the compare
+    /// keys of every name in the folder (hidden ones too).
+    pub fn rename_items(&self) -> (Vec<multi_rename::Item>, HashSet<String>) {
+        let names: HashSet<OsString> = self.operation_names().into_iter().collect();
+        let items = self
+            .visible
+            .iter()
+            .map(|&i| &self.entries[i])
+            .filter(|e| names.contains(&e.name))
+            .map(|e| multi_rename::Item {
+                name: e.name.clone(),
+                is_dir: e.is_dir(),
+                modified: e.modified,
+            })
+            .collect();
+        let existing = self
+            .entries
+            .iter()
+            .map(|e| name::compare_key(&e.name))
+            .collect();
+        (items, existing)
     }
 
     /// A cursor key in the current view (`steps` from the last frame);
@@ -814,6 +838,26 @@ mod tests {
         tab.set_cursor(3);
         tab.extend_to(3);
         assert_eq!(tab.selection_len(), 3);
+    }
+
+    #[test]
+    fn rename_items_in_list_order_with_all_names() {
+        let mut tab = loaded(false);
+        // Selected out of order; list order is docs, a.txt, b.txt.
+        tab.set_cursor(3);
+        tab.toggle_cursor();
+        tab.set_cursor(1);
+        tab.toggle_cursor();
+        let (items, existing) = tab.rename_items();
+        let names: Vec<_> = items.iter().map(|i| i.name.to_str().unwrap()).collect();
+        assert_eq!(names, ["docs", "b.txt"]);
+        assert!(items[0].is_dir && !items[1].is_dir);
+        // The hidden `.env` counts as taken.
+        assert!(existing.contains(".env") && existing.contains("a.txt"));
+        // No selection: the cursor entry; `..` gives nothing.
+        tab.clear_selection();
+        tab.set_cursor(0);
+        assert!(tab.rename_items().0.is_empty());
     }
 
     /// `Shift+←/→` with nowhere to go selects nothing; with a column to

@@ -26,6 +26,7 @@ pub enum Command {
     ClipCopy,
     ClipCut,
     Rename,
+    MultiRename,
     Trash,
     DeleteForever,
     CopyNames,
@@ -55,6 +56,7 @@ impl Command {
             Command::ClipCopy => "복사",
             Command::ClipCut => "잘라내기",
             Command::Rename => "이름 바꾸기",
+            Command::MultiRename => "이름 여러 개 바꾸기…",
             Command::Trash => "휴지통으로",
             Command::DeleteForever => "영구 삭제…",
             Command::CopyNames => "파일명 복사",
@@ -91,6 +93,9 @@ impl Command {
             Command::ClipCopy => "{C}+C",
             Command::ClipCut => "{C}+X",
             Command::Rename => "F2",
+            // Physical Ctrl on both OS (mac `Cmd+M` minimizes).
+            Command::MultiRename if is_mac => "Control+M",
+            Command::MultiRename => "Ctrl+M",
             Command::Trash => "F8",
             Command::DeleteForever => "Shift+F8",
             Command::CopyNames => "{C}+Shift+C",
@@ -124,6 +129,7 @@ impl Command {
             Command::ClipCopy => Action::ClipCopy,
             Command::ClipCut => Action::ClipCut,
             Command::Rename => Action::Rename,
+            Command::MultiRename => Action::MultiRename,
             Command::Trash => Action::Trash,
             Command::DeleteForever => Action::DeleteForever,
             Command::CopyNames => Action::CopyNames,
@@ -190,7 +196,7 @@ pub fn lines(target: &Target, f: Facts) -> Vec<Line> {
             if f.count == 1 {
                 v.push(Item(Rename));
             }
-            v.extend([Item(Trash), Item(DeleteForever)]);
+            v.extend([Item(MultiRename), Item(Trash), Item(DeleteForever)]);
             v.extend([Separator, Item(CopyNames), Item(CopyPaths)]);
             if f.folders > 0 {
                 v.extend([Separator, Item(FolderSize)]);
@@ -443,6 +449,7 @@ mod tests {
                 ClipCopy,
                 ClipCut,
                 Rename,
+                MultiRename,
                 Trash,
                 DeleteForever,
                 CopyNames,
