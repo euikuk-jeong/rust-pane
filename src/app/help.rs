@@ -89,7 +89,14 @@ pub fn sections(is_mac: bool) -> Vec<Section> {
                 ),
                 (k("{A}+Shift+Enter"), "폴더 크기 계산"),
                 (if is_mac { k("{C}+I") } else { k("{A}+Enter") }, "속성"),
-                (k("우클릭 / Shift+F10"), "메뉴"),
+                (
+                    k("우클릭 / Shift+F10"),
+                    if is_mac {
+                        "메뉴"
+                    } else {
+                        "메뉴 (Shift+우클릭: Windows 메뉴)"
+                    },
+                ),
                 (k("{C}+J"), "충돌 확인 · 작업 패널"),
                 (k("끌어다 놓기"), "다른 pane으로 복사 (Shift: 이동)"),
             ],

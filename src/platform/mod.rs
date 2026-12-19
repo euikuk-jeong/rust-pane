@@ -6,6 +6,7 @@
 
 pub mod fonts;
 pub mod names;
+pub mod shell;
 pub mod volumes;
 
 use std::ffi::OsStr;

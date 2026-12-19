@@ -645,6 +645,12 @@ impl TabState {
             .count()
     }
 
+    /// Full paths of `names` (in a search results tab names may hold
+    /// folders: the paths then have different parents).
+    pub fn paths_of(&self, names: &[OsString]) -> Vec<PathBuf> {
+        names.iter().map(|n| self.path.join(n)).collect()
+    }
+
     /// Full paths of the entries in `names` that are files (not folders),
     /// in the order of `names`.
     pub fn file_paths(&self, names: &[OsString]) -> Vec<PathBuf> {
