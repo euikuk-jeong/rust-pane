@@ -57,7 +57,7 @@ impl JobSpec {
                     // behind inside the source. Refuse before.
                     let inside: Vec<Failure> = sources
                         .iter()
-                        .filter(|s| dest.starts_with(s))
+                        .filter(|s| super::dest::inside(dest, s))
                         .map(|s| Failure {
                             path: s.clone(),
                             error: OpError::IntoItself,

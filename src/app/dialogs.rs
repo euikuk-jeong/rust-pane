@@ -45,15 +45,18 @@ pub struct Confirm {
     pub just_opened: bool,
     /// Target text the last background check was for.
     checked_text: Option<String>,
-    /// That check, while it runs.
+    /// That check, while it runs. Only one runs at a time: a check can
+    /// hang on an unreachable network drive, and typing must not pile up
+    /// one blocked thread per key.
     pending: Option<u64>,
     /// Its result: `None` while it runs.
     dest: Option<Dest>,
     /// The last result, kept on screen while a newer check runs so the
     /// hint does not flicker as the user types.
     shown: Option<Dest>,
-    /// `Enter` came before the check was done: decide when it is.
-    run_waiting: bool,
+    /// `Enter` came before the check of this text was done: decide when
+    /// it is. Typing after `Enter` makes it lapse.
+    run_for: Option<String>,
     /// The check found the folder missing after `Enter`: the run button
     /// takes the focus (the next `Enter` makes it and runs).
     focus_run: bool,
@@ -75,7 +78,7 @@ impl Confirm {
             pending: None,
             dest: None,
             shown: None,
-            run_waiting: false,
+            run_for: None,
             focus_run: false,
         }
     }
@@ -84,22 +87,30 @@ impl Confirm {
         what(&self.sources)
     }
 
-    /// The target text changed since the last check (or none ran yet).
-    pub fn needs_check(&self) -> bool {
-        self.checked_text.as_deref() != Some(self.target.as_str())
+    /// The result for the text as it is now; `None` while it is checked
+    /// or not yet.
+    fn fresh(&self) -> Option<&Dest> {
+        let current =
+            self.pending.is_none() && self.checked_text.as_deref() == Some(self.target.as_str());
+        if current { self.dest.as_ref() } else { None }
     }
 
-    /// A check for the current text started as `generation`. A waiting
-    /// `Enter` was for the old text: the user typed since, so it lapses.
+    /// A check of the current text should start: none runs, and the last
+    /// one was for other text (or none ran yet).
+    pub fn needs_check(&self) -> bool {
+        self.pending.is_none() && self.checked_text.as_deref() != Some(self.target.as_str())
+    }
+
+    /// A check for the current text started as `generation`.
     pub fn start_check(&mut self, generation: u64) {
         self.checked_text = Some(self.target.clone());
         self.pending = Some(generation);
         self.dest = None;
-        self.run_waiting = false;
     }
 
-    /// A check is done. True if the dialog should run now (an `Enter`
-    /// waited for this and the folder is there, or could not be checked).
+    /// A check is done. True if the dialog should run now: an `Enter`
+    /// waited for this text and the folder is there, or could not be
+    /// checked. If the text changed meanwhile, the next frame checks again.
     pub fn check_done(&mut self, generation: u64, dest: Dest) -> bool {
         if self.pending != Some(generation) {
             return false;
@@ -107,25 +118,29 @@ impl Confirm {
         self.pending = None;
         self.shown = Some(dest.clone());
         self.dest = Some(dest);
-        if !std::mem::take(&mut self.run_waiting) {
+        if self.run_for.as_deref() != Some(self.target.as_str()) {
+            self.run_for = None;
             return false;
         }
-        match self.dest {
+        let run = match self.fresh() {
+            None => return false,
             Some(Dest::Missing { .. }) => {
                 self.focus_run = true;
                 false
             }
             Some(Dest::NotFolder) => false,
-            _ => true,
-        }
+            Some(_) => true,
+        };
+        self.run_for = None;
+        run
     }
 
-    /// `Enter` or the run button. True if it runs now; while the check
-    /// runs it waits for it ([`Self::check_done`]).
+    /// `Enter` or the run button, after this frame's typing. True if it
+    /// runs now; until the text is checked it waits ([`Self::check_done`]).
     pub fn request_run(&mut self) -> bool {
-        match self.dest {
+        match self.fresh() {
             None => {
-                self.run_waiting = true;
+                self.run_for = Some(self.target.clone());
                 false
             }
             Some(Dest::NotFolder) => false,
@@ -135,11 +150,15 @@ impl Confirm {
 
     /// The job makes the target first (the user saw it is missing).
     pub fn create(&self) -> bool {
-        matches!(self.dest, Some(Dest::Missing { .. }))
+        matches!(self.fresh(), Some(Dest::Missing { .. }))
     }
 
     fn blocked(&self) -> bool {
-        self.dest == Some(Dest::NotFolder)
+        self.fresh() == Some(&Dest::NotFolder)
+    }
+
+    fn waiting(&self) -> bool {
+        self.run_for.as_deref() == Some(self.target.as_str())
     }
 }
 
@@ -168,9 +187,10 @@ pub fn confirm_ui(ctx: &egui::Context, c: &mut Confirm, pal: &Palette) -> Outcom
             ui.selectable_value(&mut c.kind, Kind::Move, "이동");
         });
         ui.label("대상 폴더");
-        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) && c.request_run() {
-            outcome = Outcome::Run;
-        }
+        // Taken before the field sees it (a single-line field would drop
+        // the focus), decided after it: text typed in this same frame
+        // must be checked before it runs.
+        let enter = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         let not_folder = c.shown == Some(Dest::NotFolder);
         let mut field = egui::TextEdit::singleline(&mut c.target)
             .id(field_id)
@@ -181,6 +201,9 @@ pub fn confirm_ui(ctx: &egui::Context, c: &mut Confirm, pal: &Palette) -> Outcom
         let output = field.show(ui);
         if std::mem::take(&mut c.just_opened) {
             path_bar::focus_select_all(ui.ctx(), &output, field_id, &c.target);
+        }
+        if enter && c.request_run() {
+            outcome = Outcome::Run;
         }
         let missing = match &c.shown {
             Some(Dest::Missing { first }) => Some(first),
@@ -197,9 +220,7 @@ pub fn confirm_ui(ctx: &egui::Context, c: &mut Confirm, pal: &Palette) -> Outcom
             None if not_folder => {
                 ui.label(RichText::new("대상이 폴더가 아닙니다").color(pal.error_fg))
             }
-            None if c.run_waiting => {
-                ui.label(RichText::new("대상 폴더 확인 중…").color(pal.weak_fg))
-            }
+            None if c.waiting() => ui.label(RichText::new("대상 폴더 확인 중…").color(pal.weak_fg)),
             None => ui.label(" "),
         };
         let run_label = match (missing.is_some(), c.kind) {
@@ -618,15 +639,23 @@ mod tests {
         }
     }
 
-    /// Checked text matches: no new check until the text changes.
+    /// One check per text, and one at a time: typing while a check runs
+    /// starts the next only when it is done.
     #[test]
-    fn checks_once_per_text() {
+    fn checks_once_per_text_one_at_a_time() {
         let mut c = confirm();
         assert!(c.needs_check());
         c.start_check(1);
         assert!(!c.needs_check());
-        c.target.push_str("/new");
+        c.target.push_str("/n");
+        assert!(!c.needs_check(), "a check still runs");
+        c.target.push_str("ew");
+        assert!(!c.check_done(1, Dest::Folder));
         assert!(c.needs_check());
+        c.start_check(2);
+        assert!(!c.check_done(2, missing()));
+        assert!(!c.needs_check());
+        assert!(c.create());
     }
 
     #[test]
@@ -669,33 +698,57 @@ mod tests {
         assert!(!c.request_run());
     }
 
-    /// A result for older text is dropped; typing after `Enter` cancels
-    /// the wait (the `Enter` was for the old text).
+    /// Typing after `Enter` makes the wait lapse (the `Enter` was for the
+    /// old text); a result of another generation is ignored.
     #[test]
-    fn stale_results_and_typing_drop_the_wait() {
+    fn typing_after_enter_drops_the_wait() {
         let mut c = confirm();
         c.start_check(1);
         assert!(!c.request_run());
         c.target.push('x');
-        c.start_check(2);
-        assert!(!c.check_done(1, Dest::Folder));
+        assert!(!c.check_done(7, Dest::Folder));
         assert_eq!(c.shown, None);
-        assert!(!c.check_done(2, Dest::Folder));
+        assert!(!c.check_done(1, Dest::Folder));
+        assert!(!c.waiting());
+        c.start_check(2);
+        assert!(!c.check_done(2, Dest::Folder), "nobody pressed Enter");
         assert!(c.request_run());
     }
 
-    /// While a newer check runs, the last result stays shown but does not
-    /// decide: `Enter` waits.
+    /// Text changed in the same frame as `Enter` (or while the old check
+    /// ran): the old result does not decide, the new text is checked and
+    /// then runs. Review finding: it ran with the old `create`.
     #[test]
-    fn old_result_shown_while_rechecking() {
+    fn enter_with_new_text_waits_for_its_check() {
         let mut c = confirm();
         c.start_check(1);
         c.check_done(1, missing());
-        c.target.push('x');
-        c.start_check(2);
+        c.target.push('2');
         assert_eq!(c.shown, Some(missing()));
         assert!(!c.create());
+        assert!(!c.blocked());
         assert!(!c.request_run());
-        assert!(c.run_waiting);
+        assert!(c.waiting());
+        assert!(c.needs_check());
+        c.start_check(2);
+        assert!(c.check_done(2, Dest::Folder));
+        assert!(!c.create());
+    }
+
+    /// `Enter` typed while an old check still runs: the old result shows
+    /// but the new text is checked before anything runs.
+    #[test]
+    fn enter_during_old_check_waits_for_new_one() {
+        let mut c = confirm();
+        c.start_check(1);
+        c.target.push('x');
+        assert!(!c.request_run());
+        assert!(!c.check_done(1, Dest::Folder));
+        assert!(c.waiting());
+        c.start_check(2);
+        assert!(!c.check_done(2, missing()));
+        assert!(c.focus_run);
+        assert!(c.request_run());
+        assert!(c.create());
     }
 }

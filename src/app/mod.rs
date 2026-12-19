@@ -766,11 +766,20 @@ impl RustPaneApp {
             let generation = self.jobs.next_generation();
             confirm.start_check(generation);
             let path = confirm_dest(confirm);
-            self.jobs.spawn(ctx, move || JobResult::DestChecked {
+            let started = self.jobs.spawn(ctx, move || JobResult::DestChecked {
                 generation,
                 dest: dest::check(&path),
             });
+            // No thread for the check: run as before D2 (the job reports
+            // a missing target) rather than wait for nothing.
+            if !started && confirm.check_done(generation, dest::Dest::Unknown) {
+                self.run_confirm(ctx);
+                return;
+            }
         }
+        let Some(confirm) = self.confirm.as_mut() else {
+            return;
+        };
         match dialogs::confirm_ui(ctx, confirm, pal) {
             Outcome::Open => {}
             Outcome::Cancel => self.close_dialog_field(ctx, dialogs::CONFIRM_FIELD),
@@ -2319,6 +2328,18 @@ mod tests {
         }
         assert_eq!(frame(&mut c, vec![enter()]), dialogs::Outcome::Run);
         assert!(c.create());
+
+        // A character typed in the same frame as Enter: the checked
+        // (missing) result was for other text, so nothing runs yet.
+        let mut c = Confirm::new(Kind::Copy, vec![PathBuf::from("/a/x")], None, "/b".into());
+        c.start_check(1);
+        let first = PathBuf::from("/b/new");
+        c.check_done(1, dest::Dest::Missing { first });
+        assert_eq!(frame(&mut c, vec![]), dialogs::Outcome::Open);
+        let typed = vec![egui::Event::Text("2".into()), enter()];
+        assert_eq!(frame(&mut c, typed), dialogs::Outcome::Open);
+        assert_eq!(c.target, "2", "the field had all text selected");
+        assert!(c.needs_check() && !c.create());
 
         let mut c = Confirm::new(Kind::Move, vec![PathBuf::from("/a/x")], None, "/b".into());
         c.start_check(1);

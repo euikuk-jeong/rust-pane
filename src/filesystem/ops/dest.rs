@@ -57,6 +57,25 @@ fn missing(dest: &Path) -> Dest {
     Dest::Unknown
 }
 
+/// Whether target `dest`, which may not exist yet, would lie in `src` or
+/// be `src`. The part of `dest` that exists is resolved (links, letter
+/// case on case-insensitive disks), the rest is taken as typed.
+pub fn inside(dest: &Path, src: &Path) -> bool {
+    if dest.starts_with(src) {
+        return true;
+    }
+    let Ok(src) = fs::canonicalize(src) else {
+        return false;
+    };
+    for existing in dest.ancestors() {
+        if let Ok(real) = fs::canonicalize(existing) {
+            let rest = dest.strip_prefix(existing).unwrap_or(Path::new(""));
+            return real.join(rest).starts_with(src);
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,6 +116,30 @@ mod tests {
         fs::write(&file, b"x").unwrap();
         assert_eq!(check(&file.join("x")), Dest::NotFolder);
         assert_eq!(check(&file.join("x").join("y")), Dest::NotFolder);
+    }
+
+    #[test]
+    fn inside_source_as_typed() {
+        let t = TempDir::new().unwrap();
+        let src = t.path().join("d");
+        fs::create_dir(&src).unwrap();
+        assert!(inside(&src, &src));
+        assert!(inside(&src.join("new/deeper"), &src));
+        assert!(!inside(&t.path().join("d2/new"), &src));
+        assert!(!inside(&t.path().join("other"), &src));
+    }
+
+    /// Through a link to the source: still inside.
+    #[cfg(unix)]
+    #[test]
+    fn inside_source_through_a_link() {
+        let t = TempDir::new().unwrap();
+        let src = t.path().join("d");
+        fs::create_dir(&src).unwrap();
+        let link = t.path().join("link");
+        std::os::unix::fs::symlink(&src, &link).unwrap();
+        assert!(inside(&link.join("new"), &src));
+        assert!(!inside(&t.path().join("new"), &src));
     }
 
     #[cfg(unix)]

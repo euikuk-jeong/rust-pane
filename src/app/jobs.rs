@@ -81,17 +81,24 @@ impl Jobs {
         g
     }
 
-    /// Runs `job` on its own thread and repaints when it is done. If no
-    /// thread can be started the request is dropped; the caller's pending
-    /// state stays until the user tries again.
-    pub fn spawn(&self, ctx: &egui::Context, job: impl FnOnce() -> JobResult + Send + 'static) {
+    /// Runs `job` on its own thread and repaints when it is done. False if
+    /// no thread could be started: the request is dropped, and a caller
+    /// that waits for the result must not wait for it.
+    pub fn spawn(
+        &self,
+        ctx: &egui::Context,
+        job: impl FnOnce() -> JobResult + Send + 'static,
+    ) -> bool {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
-        let _ = thread::Builder::new().name("fs-job".into()).spawn(move || {
-            // Receiver gone means the app is closing; nothing to do.
-            let _ = tx.send(job());
-            ctx.request_repaint();
-        });
+        thread::Builder::new()
+            .name("fs-job".into())
+            .spawn(move || {
+                // Receiver gone means the app is closing; nothing to do.
+                let _ = tx.send(job());
+                ctx.request_repaint();
+            })
+            .is_ok()
     }
 
     pub fn try_recv(&self) -> Option<JobResult> {
