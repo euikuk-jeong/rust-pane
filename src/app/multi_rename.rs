@@ -101,7 +101,11 @@ impl RenameWindow {
                     can_undo: renamed > 0,
                 }
             }
-            None => self.close = true,
+            None => {
+                // Out of `Running` too, or `show` keeps the window open.
+                self.phase = Phase::Edit;
+                self.close = true;
+            }
         }
     }
 
@@ -570,6 +574,27 @@ mod tests {
         w.finished(Some("실패".into()), 2);
         assert!(matches!(w.phase, Phase::Failed { can_undo: true, .. }));
         w.finished(None, 2);
+        assert!(w.close);
+    }
+
+    /// A run that went through closes the window: the close survives the
+    /// next `show`, which keeps a busy window open (Windows E2E M4).
+    #[test]
+    fn finished_run_closes_through_show() {
+        let ctx = egui::Context::default();
+        let pal = Palette::for_visuals(&ctx.style().visuals);
+        let mut w = window(&["a.txt"]);
+        w.phase = Phase::Running;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            w.show(ctx, &pal, &[], None);
+        });
+        assert!(!w.close, "busy window stays");
+
+        w.finished(None, 1);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            w.show(ctx, &pal, &[], Some(1));
+        });
+        assert_eq!(w.phase, Phase::Edit);
         assert!(w.close);
     }
 }
