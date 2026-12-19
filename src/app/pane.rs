@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::history::History;
 use crate::filesystem::listing::{Entry, Listing};
@@ -32,10 +33,34 @@ pub enum Row<'a> {
     Entry(&'a Entry),
 }
 
+/// A tab's lock (M3).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Lock {
+    #[default]
+    None,
+    /// Every move to another folder opens a new tab; closing asks first.
+    Fixed,
+    /// Moves freely but cannot be closed; named after `home`, and a
+    /// double-click on the tab goes back there.
+    Free { home: PathBuf },
+}
+
+impl Lock {
+    pub fn is_locked(&self) -> bool {
+        *self != Lock::None
+    }
+}
+
+/// Tab ids are unique for the run: background results find their tab by
+/// id after tabs were moved or closed.
+static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Debug)]
 pub struct TabState {
+    pub id: u64,
     pub path: PathBuf,
     pub sort: SortOrder,
+    pub lock: Lock,
     pub load: LoadState,
     /// Id of the newest listing request; older results are dropped.
     pub generation: u64,
@@ -61,10 +86,14 @@ pub struct TabState {
 }
 
 impl TabState {
+    /// Not listed yet (`generation` 0): the app lists a tab when it is
+    /// first shown.
     pub fn new(path: PathBuf) -> Self {
         Self {
+            id: NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed),
             path,
             sort: SortOrder::default(),
+            lock: Lock::None,
             load: LoadState::Loading,
             generation: 0,
             skipped: 0,
@@ -81,6 +110,28 @@ impl TabState {
 
     pub fn moves(&self) -> u64 {
         self.moves
+    }
+
+    /// Never listed (a restored or new tab not shown yet).
+    pub fn unlisted(&self) -> bool {
+        self.generation == 0
+    }
+
+    /// The folder the tab is named after: a free lock keeps its locked
+    /// folder's name.
+    pub fn title_path(&self) -> &Path {
+        match &self.lock {
+            Lock::Free { home } => home,
+            _ => &self.path,
+        }
+    }
+
+    /// Tab label: folder name, or the whole path for a root (`C:\`, `/`).
+    pub fn title(&self) -> String {
+        let p = self.title_path();
+        p.file_name()
+            .map(name::display)
+            .unwrap_or_else(|| name::display(p.as_os_str()))
     }
 
     /// Starts showing `path`: clears the list and selection. After the
@@ -123,6 +174,14 @@ impl TabState {
         if generation != self.generation {
             return false;
         }
+        // A fixed-locked tab never leaves its folder: its folder gone, it
+        // shows the error there instead of the nearest existing parent.
+        let result = match result {
+            Ok(listing) if listing.path != self.path && self.lock == Lock::Fixed => {
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            }
+            other => other,
+        };
         match result {
             Ok(listing) => {
                 let mut focus = self.focus_after_load.take();
@@ -476,8 +535,8 @@ impl TabState {
     }
 }
 
-/// One side of the window. Tabs are M3; M1 keeps exactly one, but the
-/// state already has the final shape.
+/// One side of the window: its tabs (at least one) and the history they
+/// share. Tab operations are in [`super::tabs`].
 #[derive(Debug)]
 pub struct Pane {
     pub tabs: Vec<TabState>,
@@ -497,13 +556,14 @@ impl Pane {
         }
     }
 
-    /// A pane from the settings file: last folder, sort and history.
-    pub fn restore(path: &Path, sort: SortOrder, history: History) -> Self {
-        let mut tab = TabState::new(path.to_path_buf());
-        tab.sort = sort;
+    /// A pane from the settings file: its tabs (not empty), the active
+    /// one (kept in range) and history.
+    pub fn restore(tabs: Vec<TabState>, active: usize, history: History) -> Self {
+        assert!(!tabs.is_empty(), "a pane has at least one tab");
+        let active = active.min(tabs.len() - 1);
         Self {
-            tabs: vec![tab],
-            active: 0,
+            tabs,
+            active,
             history,
         }
     }
@@ -774,6 +834,32 @@ mod tests {
         assert_eq!(tab.path, Path::new("/home"));
         assert_eq!(tab.selection_len(), 0);
         assert_eq!(tab.cursor(), 0);
+    }
+
+    /// Review finding: a fixed-locked tab whose folder is gone moved to the
+    /// parent. It stays and shows the error; a free lock still falls back.
+    #[test]
+    fn fixed_locked_tab_does_not_fall_back_to_ancestor() {
+        let mut tab = loaded(false);
+        tab.lock = Lock::Fixed;
+        tab.refresh(2);
+        tab.apply(2, listing("/home", vec![]), false);
+        assert_eq!(tab.path, Path::new("/home/u"));
+        assert!(matches!(
+            tab.load,
+            LoadState::Failed {
+                kind: io::ErrorKind::NotFound,
+                ..
+            }
+        ));
+
+        let mut tab = loaded(false);
+        tab.lock = Lock::Free {
+            home: "/home/u".into(),
+        };
+        tab.refresh(2);
+        tab.apply(2, listing("/home", vec![]), false);
+        assert_eq!(tab.path, Path::new("/home"));
     }
 
     #[test]

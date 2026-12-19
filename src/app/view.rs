@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use super::pane::{LoadState, Row, TabState};
 use super::path_bar::{self, PathBarEvent, PathEdit};
 use super::rename::RenameEdit;
+use super::tab_bar::{self, TabEvent, TabInfo};
 use super::theme::Palette;
 use super::{elide, layout};
 use crate::config::ColumnWidths;
@@ -43,6 +44,9 @@ pub struct PaneOutput {
     pub rename: Option<RenameEvent>,
     /// Rows dragged from the other pane and released on this one.
     pub dropped: Option<DragFiles>,
+    /// Middle click on a row: a folder opens in a new tab.
+    pub middle_clicked_row: Option<usize>,
+    pub tab_events: Vec<TabEvent>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +80,8 @@ impl Default for PaneOutput {
             list_rect: Rect::NOTHING,
             rename: None,
             dropped: None,
+            middle_clicked_row: None,
+            tab_events: Vec::new(),
         }
     }
 }
@@ -120,6 +126,7 @@ pub fn pane_ui(
     ui: &mut Ui,
     id: Id,
     tab: &mut TabState,
+    tabs: Option<(&[TabInfo], usize)>,
     edit: Option<&mut PathEdit>,
     rename: Option<&mut RenameEdit>,
     cut_names: Option<&HashSet<OsString>>,
@@ -142,6 +149,12 @@ pub fn pane_ui(
         .inner_margin(4.0)
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
+            if let Some((infos, active_tab)) = tabs {
+                out.tab_events = tab_bar::tab_bar(ui, id, infos, active_tab, pal);
+                if !out.tab_events.is_empty() {
+                    out.interacted = true;
+                }
+            }
             if let Some(drives) = drives {
                 drive_tabs(ui, drives, &tab.path, &mut out);
             }
@@ -341,6 +354,9 @@ fn list(
             );
             if resp.double_clicked() {
                 out.double_clicked_row = Some(index);
+                out.interacted = true;
+            } else if resp.middle_clicked() {
+                out.middle_clicked_row = Some(index);
                 out.interacted = true;
             } else if resp.clicked() {
                 let mods = ui.input(|i| i.modifiers);

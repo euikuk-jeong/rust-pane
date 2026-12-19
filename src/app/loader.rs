@@ -13,11 +13,12 @@ use eframe::egui;
 
 use crate::filesystem::listing::{self, Listing};
 
-/// Which tab asked: pane index (0 left, 1 right) and tab index.
+/// Which tab asked: pane index (0 left, 1 right) and tab id (stable when
+/// tabs are moved or closed meanwhile).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Target {
     pub pane: usize,
-    pub tab: usize,
+    pub tab: u64,
 }
 
 pub struct Finished {

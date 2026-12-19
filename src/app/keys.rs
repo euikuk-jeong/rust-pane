@@ -76,6 +76,16 @@ pub enum Action {
     CopyNames,
     /// `Cmd/Ctrl+Alt+C`: full paths as text.
     CopyPaths,
+    /// `Cmd/Ctrl+T`: new tab with the current folder.
+    NewTab,
+    /// `Cmd/Ctrl+W`.
+    CloseTab,
+    /// `Ctrl+Tab` (physical Ctrl on both OS).
+    NextTab,
+    /// `Ctrl+Shift+Tab`.
+    PrevTab,
+    /// win `Ctrl+↑`, mac `Cmd+Enter`: the cursor folder in a new tab.
+    OpenInNewTab,
 }
 
 /// egui-winit turns the clipboard shortcuts into these events instead of
@@ -230,7 +240,16 @@ pub fn action_for(key: Key, physical: Option<Key>, m: Modifiers, is_mac: bool) -
     // Brackets by position too: on many layouts `[` needs AltGr/Option.
     let is = |k: Key| key == k || physical == Some(k);
 
+    // Physical Ctrl (not mac Cmd), as browsers switch tabs on both OS.
+    let ctrl_key = |shift: bool| m.ctrl && m.shift == shift && !m.alt && !(is_mac && m.mac_cmd);
+
     match key {
+        Key::Tab if ctrl_key(false) => Some(NextTab),
+        Key::Tab if ctrl_key(true) => Some(PrevTab),
+        Key::T if cmd => Some(NewTab),
+        Key::W if cmd => Some(CloseTab),
+        Key::ArrowUp if !is_mac && cmd => Some(OpenInNewTab),
+        Key::Enter if is_mac && cmd => Some(OpenInNewTab),
         Key::ArrowUp if alt || (is_mac && cmd) => Some(Parent),
         Key::ArrowUp => mv(self::Move::Up),
         Key::ArrowDown if alt => Some(RecentList),
@@ -340,7 +359,34 @@ mod tests {
             assert_eq!(act(Key::ArrowUp, ALT, mac), Some(Action::Parent));
         }
         assert_eq!(act(Key::ArrowUp, cmd(true), true), Some(Action::Parent));
-        assert_eq!(act(Key::ArrowUp, cmd(false), false), None);
+        // Windows `Ctrl+↑` is "folder in a new tab" (TC).
+        assert_eq!(
+            act(Key::ArrowUp, cmd(false), false),
+            Some(Action::OpenInNewTab)
+        );
+    }
+
+    #[test]
+    fn tab_keys() {
+        for mac in [false, true] {
+            assert_eq!(act(Key::T, cmd(mac), mac), Some(Action::NewTab));
+            assert_eq!(act(Key::W, cmd(mac), mac), Some(Action::CloseTab));
+            // Physical Ctrl on both OS.
+            assert_eq!(
+                act(Key::Tab, Modifiers::CTRL | cmd(false), mac),
+                Some(Action::NextTab)
+            );
+            assert_eq!(
+                act(Key::Tab, Modifiers::CTRL | SHIFT | cmd(false), mac),
+                Some(Action::PrevTab)
+            );
+            assert_eq!(act(Key::T, NONE, mac), None, "letters are quick search");
+        }
+        // mac: `Ctrl` alone sets no `command`; `Cmd+Tab` is the OS app switcher.
+        assert_eq!(act(Key::Tab, Modifiers::CTRL, true), Some(Action::NextTab));
+        assert_eq!(act(Key::Tab, cmd(true), true), None);
+        assert_eq!(act(Key::Enter, cmd(true), true), Some(Action::OpenInNewTab));
+        assert_eq!(act(Key::Enter, cmd(false), false), None);
     }
 
     #[test]
@@ -418,7 +464,7 @@ mod tests {
     fn tab_switches_pane() {
         assert_eq!(act(Key::Tab, NONE, false), Some(Action::SwitchPane));
         assert_eq!(act(Key::Tab, SHIFT, false), Some(Action::SwitchPane));
-        assert_eq!(act(Key::Tab, cmd(false), false), None);
+        assert_eq!(act(Key::Tab, cmd(false), false), Some(Action::NextTab));
     }
 
     #[test]

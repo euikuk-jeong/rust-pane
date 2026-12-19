@@ -57,6 +57,8 @@ impl TaskKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaneStamp {
     pub pane: usize,
+    /// The tab's id: the user may have switched or closed tabs since.
+    pub tab: u64,
     pub path: PathBuf,
     /// [`TabState::moves`](super::pane::TabState::moves) at submit time.
     pub moves: u64,
