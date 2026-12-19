@@ -13,6 +13,7 @@ use std::thread;
 use eframe::egui;
 
 use crate::filesystem::ops::OpError;
+use crate::filesystem::ops::dest::Dest;
 use crate::filesystem::ops::size::FolderSize;
 use crate::filesystem::path_input::Resolved;
 
@@ -54,6 +55,8 @@ pub enum JobResult {
         dir: PathBuf,
         sizes: Vec<(OsString, FolderSize)>,
     },
+    /// What the confirm dialog's target folder is (D2).
+    DestChecked { generation: u64, dest: Dest },
 }
 
 pub struct Jobs {

@@ -31,6 +31,9 @@ pub enum JobSpec {
         sources: Vec<PathBuf>,
         dest: PathBuf,
         policy: Policy,
+        /// Make `dest` (and any missing parent) first: the user saw it
+        /// was missing and chose "make and copy/move".
+        create: bool,
     },
     Delete {
         mode: Mode,
@@ -46,7 +49,38 @@ impl JobSpec {
                 sources,
                 dest,
                 policy,
-            } => transfer(*kind, sources, dest, *policy, obs),
+                create,
+            } => {
+                if *create {
+                    // Into a folder being moved or copied: the job would
+                    // refuse it after making the folder, which then stays
+                    // behind inside the source. Refuse before.
+                    let inside: Vec<Failure> = sources
+                        .iter()
+                        .filter(|s| dest.starts_with(s))
+                        .map(|s| Failure {
+                            path: s.clone(),
+                            error: OpError::IntoItself,
+                        })
+                        .collect();
+                    if !inside.is_empty() {
+                        return Report {
+                            failed: inside,
+                            ..Report::default()
+                        };
+                    }
+                    if let Err(e) = std::fs::create_dir_all(dest) {
+                        return Report {
+                            failed: vec![Failure {
+                                path: dest.clone(),
+                                error: e.into(),
+                            }],
+                            ..Report::default()
+                        };
+                    }
+                }
+                transfer(*kind, sources, dest, *policy, obs)
+            }
             JobSpec::Delete { mode, sources } => delete(*mode, sources, obs),
         }
     }
@@ -334,6 +368,7 @@ mod tests {
                 .collect(),
             dest: dir.path().join("dst"),
             policy,
+            create: false,
         }
     }
 
@@ -367,6 +402,101 @@ mod tests {
         assert!(matches!(next_main(&mut q), Event::Finished(id, _) if id == second));
         assert!(q.is_idle());
         assert_eq!(fs::read_to_string(dir.path().join("dst/b")).unwrap(), "b");
+    }
+
+    /// "Make and copy": every missing step of the target is made first.
+    #[test]
+    fn create_makes_missing_target() {
+        let dir = setup();
+        fs::write(dir.path().join("src/a"), "a").unwrap();
+        let mut q = queue();
+        let dest = dir.path().join("new/deeper");
+        let id = q.submit(JobSpec::Transfer {
+            kind: Kind::Copy,
+            sources: vec![dir.path().join("src/a")],
+            dest: dest.clone(),
+            policy: Policy::Ask,
+            create: true,
+        });
+        assert_eq!(next_main(&mut q), Event::Started(id));
+        let Event::Finished(_, report) = next_main(&mut q) else {
+            panic!()
+        };
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert_eq!(fs::read_to_string(dest.join("a")).unwrap(), "a");
+    }
+
+    /// The target cannot be made (a file is in the way): the job fails
+    /// on the target and the source stays.
+    #[test]
+    fn create_failure_is_a_job_failure() {
+        let dir = setup();
+        fs::write(dir.path().join("src/a"), "a").unwrap();
+        fs::write(dir.path().join("blocker"), "x").unwrap();
+        let mut q = queue();
+        let dest = dir.path().join("blocker/sub");
+        let id = q.submit(JobSpec::Transfer {
+            kind: Kind::Move,
+            sources: vec![dir.path().join("src/a")],
+            dest: dest.clone(),
+            policy: Policy::Ask,
+            create: true,
+        });
+        assert_eq!(next_main(&mut q), Event::Started(id));
+        let Event::Finished(_, report) = next_main(&mut q) else {
+            panic!()
+        };
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].path, dest);
+        assert!(report.done.is_empty());
+        assert!(dir.path().join("src/a").exists());
+    }
+
+    /// A missing target inside a source folder is refused before it is
+    /// made: no empty folder stays behind in the source.
+    #[test]
+    fn create_into_source_makes_nothing() {
+        let dir = setup();
+        fs::create_dir(dir.path().join("src/d")).unwrap();
+        let mut q = queue();
+        let source = dir.path().join("src/d");
+        let id = q.submit(JobSpec::Transfer {
+            kind: Kind::Move,
+            sources: vec![source.clone()],
+            dest: source.join("new"),
+            policy: Policy::Ask,
+            create: true,
+        });
+        assert_eq!(next_main(&mut q), Event::Started(id));
+        let Event::Finished(_, report) = next_main(&mut q) else {
+            panic!()
+        };
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].error, OpError::IntoItself);
+        assert!(!source.join("new").exists());
+        assert!(source.exists());
+    }
+
+    /// Without `create` a missing target stays a failure, as before.
+    #[test]
+    fn missing_target_without_create_fails() {
+        let dir = setup();
+        fs::write(dir.path().join("src/a"), "a").unwrap();
+        let mut q = queue();
+        let dest = dir.path().join("nope");
+        let id = q.submit(JobSpec::Transfer {
+            kind: Kind::Copy,
+            sources: vec![dir.path().join("src/a")],
+            dest: dest.clone(),
+            policy: Policy::Ask,
+            create: false,
+        });
+        assert_eq!(next_main(&mut q), Event::Started(id));
+        let Event::Finished(_, report) = next_main(&mut q) else {
+            panic!()
+        };
+        assert_eq!(report.failed.len(), 1);
+        assert!(!dest.exists());
     }
 
     /// A delete waits behind a copy like any job.
