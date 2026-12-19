@@ -54,6 +54,11 @@ chardetng = "1.0.0"
 # Multi rename search/replace (`$1` groups, case option); file search
 # (M4) next. Alternative: `fancy-regex` (backtracking, slower, not needed).
 regex = "1.12"
+# Settings import/export file dialogs (Windows IFileDialog, macOS
+# NSSavePanel, Linux xdg portal: no GTK build deps). `0.17`: 0.18 needs
+# Rust 1.92. Alternatives: `native-dialog` (fewer users), `egui-file-dialog`
+# (an egui-drawn dialog, not the OS one).
+rfd = "0.17"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # `statfs` `MNT_LOCAL`: no thumbnails on network volumes by default.

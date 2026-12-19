@@ -489,6 +489,90 @@ pub fn external_ui(ctx: &egui::Context, a: &mut ExternalAsk) -> Outcome {
     outcome
 }
 
+/// ⚙ "설정 가져오기…": replace the preferences with this file's?
+#[derive(Debug, Clone)]
+pub struct ImportAsk {
+    pub file: PathBuf,
+    pub import: crate::config::Import,
+    /// Settings are written: `false` without a config folder, the import
+    /// then lasts for this run.
+    pub saved: bool,
+    /// Where the current file is copied first (when there is one).
+    pub backup: Option<PathBuf>,
+    pub just_opened: bool,
+}
+
+/// The import button has the focus: the user just picked the file.
+pub fn import_ui(ctx: &egui::Context, a: &mut ImportAsk, pal: &Palette) -> Outcome {
+    let mut outcome = Outcome::Open;
+    let first = std::mem::take(&mut a.just_opened);
+    let modal = egui::Modal::new(Id::new("import-dialog")).show(ctx, |ui| {
+        ui.set_width(420.0);
+        ui.heading("설정을 가져올까요?");
+        let shown = a.file.file_name().map(name::display).unwrap_or_default();
+        ui.label(RichText::new(shown).strong());
+        ui.label(
+            "테마, 숨김 파일, 사이드바, 컬럼 폭, 배율, 즐겨찾기, 멀티 rename 프리셋 같은 \
+             환경 설정을 이 파일 내용으로 바꿉니다. 파일에 없는 항목은 기본값이 됩니다.",
+        );
+        ui.label(
+            RichText::new("창 위치, 열린 폴더와 탭, 이동 기록, F4 앱 설정은 그대로 둡니다.")
+                .color(pal.weak_fg),
+        );
+        if !a.saved {
+            ui.label(
+                RichText::new("설정 폴더가 없어 이번 실행에만 적용됩니다.").color(pal.warn_fg),
+            );
+        } else if let Some(b) = &a.backup {
+            let shown = b.file_name().map(name::display).unwrap_or_default();
+            ui.label(format!("지금 설정 파일은 {shown}(으)로 백업합니다."));
+        }
+        let im = &a.import;
+        if im.newer_version {
+            ui.label(
+                RichText::new("새 버전 앱에서 만든 파일입니다. 아는 항목만 가져옵니다.")
+                    .color(pal.warn_fg),
+            );
+        }
+        if !im.invalid_keys.is_empty() {
+            ui.label(
+                RichText::new(format!(
+                    "형식이 잘못되어 기본값으로 둘 항목: {}",
+                    im.invalid_keys.join(", ")
+                ))
+                .color(pal.warn_fg),
+            );
+        }
+        if !im.unknown_keys.is_empty() {
+            ui.label(
+                RichText::new(format!(
+                    "알 수 없어 무시할 항목: {}",
+                    im.unknown_keys.join(", ")
+                ))
+                .color(pal.warn_fg),
+            );
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let run = ui.button("가져오기");
+            let cancel = ui.button("취소");
+            if first {
+                run.request_focus();
+            }
+            if run.clicked() {
+                outcome = Outcome::Run;
+            }
+            if cancel.clicked() {
+                outcome = Outcome::Cancel;
+            }
+        });
+    });
+    if outcome == Outcome::Open && modal.should_close() {
+        outcome = Outcome::Cancel;
+    }
+    outcome
+}
+
 /// Items a trash job could not put in the trash (network drive, some
 /// USB disks, too long paths): delete them for good?
 #[derive(Debug, Clone)]

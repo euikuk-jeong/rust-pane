@@ -68,8 +68,22 @@ pub struct ViewPrefs {
     pub confirm_trash: bool,
 }
 
+/// ⚙ menu entries that open a file dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsFile {
+    Export,
+    Import,
+}
+
+/// What the user did in the bar this frame.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StatusOutput {
+    pub jobs_clicked: bool,
+    pub settings_file: Option<SettingsFile>,
+}
+
 /// Draws the bar; `prefs` is changed by the ⚙ menu. `jobs`: summary text
-/// and whether it needs the user. Returns whether the jobs area was clicked.
+/// and whether it needs the user.
 pub fn status_bar(
     ui: &mut egui::Ui,
     info: &str,
@@ -77,8 +91,8 @@ pub fn status_bar(
     jobs: Option<(String, bool)>,
     prefs: &mut ViewPrefs,
     pal: &Palette,
-) -> bool {
-    let mut jobs_clicked = false;
+) -> StatusOutput {
+    let mut out = StatusOutput::default();
     let h = ui.spacing().interact_size.y;
     let total = ui.available_width();
     // The jobs area shares the right zone with ⚙.
@@ -104,9 +118,9 @@ pub fn status_bar(
             }
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.menu_button("⚙", |ui| prefs_menu(ui, prefs))
-                .response
-                .on_hover_text("보기 설정");
+            let menu = ui.menu_button("⚙", |ui| prefs_menu(ui, prefs));
+            menu.response.on_hover_text("보기 설정");
+            out.settings_file = menu.inner.flatten();
             if prefs.show_hidden {
                 ui.label(egui::RichText::new("숨김 표시").color(pal.weak_fg));
             }
@@ -115,11 +129,11 @@ pub fn status_bar(
                 let resp = ui
                     .add(egui::Button::new(egui::RichText::new(text).color(color)).small())
                     .on_hover_text("작업 패널 (Cmd/Ctrl+J)");
-                jobs_clicked = resp.clicked();
+                out.jobs_clicked = resp.clicked();
             }
         });
     });
-    jobs_clicked
+    out
 }
 
 fn zone(ui: &mut egui::Ui, w: f32, h: f32, add: impl FnOnce(&mut egui::Ui)) {
@@ -133,7 +147,7 @@ fn zone(ui: &mut egui::Ui, w: f32, h: f32, add: impl FnOnce(&mut egui::Ui)) {
     );
 }
 
-fn prefs_menu(ui: &mut egui::Ui, prefs: &mut ViewPrefs) {
+fn prefs_menu(ui: &mut egui::Ui, prefs: &mut ViewPrefs) -> Option<SettingsFile> {
     ui.label("테마");
     ui.radio_value(&mut prefs.theme, Theme::System, "시스템 설정 따름");
     ui.radio_value(&mut prefs.theme, Theme::Light, "라이트");
@@ -144,6 +158,18 @@ fn prefs_menu(ui: &mut egui::Ui, prefs: &mut ViewPrefs) {
     ui.checkbox(&mut prefs.show_hidden, "숨김 파일 표시");
     ui.separator();
     ui.checkbox(&mut prefs.confirm_trash, "휴지통으로 보내기 전에 묻기");
+    ui.separator();
+    let mut chosen = None;
+    if ui.button("설정 내보내기…").clicked() {
+        chosen = Some(SettingsFile::Export);
+    }
+    if ui.button("설정 가져오기…").clicked() {
+        chosen = Some(SettingsFile::Import);
+    }
+    if chosen.is_some() {
+        ui.close();
+    }
+    chosen
 }
 
 #[cfg(test)]
