@@ -1,19 +1,19 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
-  <!-- rust-pane app icon, small sizes (16-48 px): the same picture with
-       fewer, thicker shapes so it stays readable. -->
+  <!-- rust-pane app icon, small sizes (16-48 px): the same landscape
+       picture with fewer, thicker shapes so it stays readable. -->
   <defs>
     <clipPath id="win">
-      <rect x="112" y="112" width="800" height="800" rx="140"/>
+      <rect x="80" y="192" width="864" height="640" rx="72"/>
     </clipPath>
   </defs>
-  <rect x="80" y="80" width="864" height="864" rx="170" fill="#E4DFD8"/>
-  <rect x="112" y="112" width="800" height="800" rx="140" fill="#F5F0E8"/>
+  <rect x="48" y="160" width="928" height="704" rx="100" fill="#E4DFD8"/>
+  <rect x="80" y="192" width="864" height="640" rx="72" fill="#F5F0E8"/>
   <g clip-path="url(#win)">
-    <rect x="80" y="80" width="864" height="192" fill="#25272B"/>
-    <rect x="512" y="272" width="432" height="672" fill="#2F3237"/>
-    <rect x="80" y="340" width="380" height="130" rx="24" fill="#E8821F"/>
-    <rect x="180" y="560" width="250" height="90" rx="45" fill="#BDB6AD"/>
-    <rect x="580" y="360" width="260" height="90" rx="45" fill="#62666E"/>
-    <rect x="580" y="560" width="260" height="90" rx="45" fill="#62666E"/>
+    <rect x="48" y="160" width="928" height="172" fill="#25272B"/>
+    <rect x="512" y="332" width="464" height="532" fill="#2F3237"/>
+    <rect x="48" y="380" width="410" height="120" rx="24" fill="#E8821F"/>
+    <rect x="150" y="572" width="260" height="84" rx="42" fill="#BDB6AD"/>
+    <rect x="580" y="392" width="280" height="84" rx="42" fill="#62666E"/>
+    <rect x="580" y="572" width="280" height="84" rx="42" fill="#62666E"/>
   </g>
 </svg>
