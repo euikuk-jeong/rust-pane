@@ -59,15 +59,12 @@ regex = "1.12"
 # Rust 1.92. Alternatives: `native-dialog` (fewer users), `egui-file-dialog`
 # (an egui-drawn dialog, not the OS one).
 rfd = "0.17"
-# F3 preview of Markdown files (headings, lists, tables, code, links).
-# `0.21`: the release for egui 0.32 (0.22 needs Rust 1.88). No image
-# loading (`load-images` pulls egui_extras' file/image loaders and would
-# fetch web images): images are replaced by their alt text first.
-# Alternatives: own renderer on `pulldown-cmark` (more code for the same),
-# a web view (a browser engine).
-egui_commonmark = { version = "0.21", default-features = false, features = ["pulldown_cmark"] }
-# The parser egui_commonmark uses (same version, already in the tree):
-# finds images in a Markdown file to put their alt text in their place.
+# F3 preview of Markdown files: the parser (CommonMark + tables, task
+# lists, strikethrough); drawing is our own (`app::markdown`) for real
+# bold fonts, distinct heading sizes, web-only links and no image fetch.
+# Alternatives: `egui_commonmark` (tried first: bold is only a color, its
+# heading sizes follow the app's close Body/Heading sizes), `comrak`
+# (larger, an HTML-oriented AST).
 pulldown-cmark = { version = "0.13", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]

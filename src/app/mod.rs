@@ -19,6 +19,7 @@ mod keys;
 mod layers;
 mod layout;
 mod loader;
+mod markdown;
 mod multi_rename;
 pub mod pane;
 mod path_bar;

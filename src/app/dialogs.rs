@@ -378,17 +378,18 @@ fn delete_summary(is_dir: &[bool], files_size: u64) -> String {
 
 /// The question at the top: the name for one item, the count for more.
 fn delete_question(sources: &[PathBuf], forever: bool) -> String {
+    // "항목" ends in a consonant: "을"; a file name may end in either.
     let what = match sources {
         [one] => format!(
-            "\"{}\"",
+            "\"{}\"을(를)",
             one.file_name().map(name::display).unwrap_or_default()
         ),
-        many => format!("선택한 {}개 항목", many.len()),
+        many => format!("선택한 {}개 항목을", many.len()),
     };
     if forever {
-        format!("{what}을(를) 영구 삭제할까요?")
+        format!("{what} 영구 삭제할까요?")
     } else {
-        format!("{what}을(를) 휴지통으로 보낼까요?")
+        format!("{what} 휴지통으로 보낼까요?")
     }
 }
 
@@ -431,8 +432,14 @@ pub fn delete_ui(ctx: &egui::Context, d: &mut DeleteConfirm, pal: &Palette) -> O
                     if d.is_dir.get(i).copied().unwrap_or(false) {
                         shown.push(sep);
                     }
-                    ui.add(egui::Label::new(shown).truncate())
-                        .on_hover_text(name::display(p.as_os_str()));
+                    // One tooltip (the whole path), not also the
+                    // elided label's own one.
+                    ui.add(
+                        egui::Label::new(shown)
+                            .truncate()
+                            .show_tooltip_when_elided(false),
+                    )
+                    .on_hover_text(name::display(p.as_os_str()));
                 }
                 let rest = d.sources.len().saturating_sub(MAX_NAMES_SHOWN);
                 if rest > 0 {
@@ -446,7 +453,8 @@ pub fn delete_ui(ctx: &egui::Context, d: &mut DeleteConfirm, pal: &Palette) -> O
             let at = name::display(parent.as_os_str());
             ui.add(
                 egui::Label::new(RichText::new(format!("위치: {at}")).color(pal.weak_fg))
-                    .truncate(),
+                    .truncate()
+                    .show_tooltip_when_elided(false),
             )
             .on_hover_text(at);
         }
@@ -988,7 +996,7 @@ mod tests {
         let two = [PathBuf::from("/a/x"), PathBuf::from("/a/y")];
         assert_eq!(
             delete_question(&two, false),
-            "선택한 2개 항목을(를) 휴지통으로 보낼까요?"
+            "선택한 2개 항목을 휴지통으로 보낼까요?"
         );
         assert_eq!(delete_summary(&[true], 0), "폴더 1개");
         assert!(delete_summary(&[false, false], 2048).starts_with("파일 2개 ("));

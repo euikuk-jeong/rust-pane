@@ -20,6 +20,7 @@ use eframe::egui::{
     self, Color32, FontId, Key, Modifiers, RichText, ScrollArea, Sense, TextStyle, Vec2,
 };
 
+use super::markdown;
 use super::theme::Palette;
 use crate::filesystem::preview::{self as file_preview, Content, Image, Text};
 use crate::filesystem::{format, name};
@@ -43,69 +44,6 @@ pub fn is_markdown_name(path: &std::path::Path) -> bool {
             .iter()
             .any(|m| m.eq_ignore_ascii_case(e))
     })
-}
-
-/// `md` with each image (`![alt](url)`, reference images too) replaced
-/// by `[이미지: alt]` as plain text: the app has no image loaders (and
-/// must not fetch web images), so egui would draw an error mark.
-fn without_images(md: &str) -> String {
-    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_DEFINITION_LIST
-        | Options::ENABLE_MATH;
-    let mut out = String::with_capacity(md.len());
-    let mut copied = 0;
-    // The outermost image: where it starts and its alt text so far.
-    let mut image: Option<(Range<usize>, String)> = None;
-    let mut depth = 0;
-    for (event, range) in Parser::new_ext(md, options).into_offset_iter() {
-        match event {
-            Event::Start(Tag::Image { .. }) => {
-                if depth == 0 {
-                    image = Some((range, String::new()));
-                }
-                depth += 1;
-            }
-            Event::End(TagEnd::Image) => {
-                depth -= 1;
-                if depth > 0 {
-                    continue;
-                }
-                let Some((range, alt)) = image.take() else {
-                    continue;
-                };
-                if range.start < copied {
-                    continue;
-                }
-                out.push_str(&md[copied..range.start]);
-                // Backslash-escape punctuation so the alt text stays text.
-                let mut escaped = String::new();
-                for c in alt.trim().chars() {
-                    if c.is_ascii_punctuation() {
-                        escaped.push('\\');
-                    }
-                    escaped.push(c);
-                }
-                if escaped.is_empty() {
-                    out.push_str("\\[이미지\\]");
-                } else {
-                    out.push_str(&format!("\\[이미지: {escaped}\\]"));
-                }
-                copied = range.end;
-            }
-            Event::Text(t) | Event::Code(t) if depth > 0 => {
-                if let Some((_, alt)) = image.as_mut() {
-                    alt.push_str(&t);
-                }
-            }
-            _ => {}
-        }
-    }
-    out.push_str(&md[copied..]);
-    out
 }
 
 /// Links a rendered Markdown file may open (in the browser). Others
@@ -290,11 +228,10 @@ pub struct PreviewWindow {
     /// A Markdown file no larger than [`MAX_RENDERED_MARKDOWN`]: whether
     /// it is shown rendered (`M` toggles).
     markdown: Option<bool>,
-    /// The text the renderer gets ([`without_images`]).
-    md_source: String,
+    /// The parsed document (parsed once, drawn every frame).
+    md_blocks: Vec<markdown::Block>,
     /// A Markdown file over the limit: source text only.
     md_too_large: bool,
-    md_cache: egui_commonmark::CommonMarkCache,
 }
 
 impl PreviewWindow {
@@ -315,9 +252,8 @@ impl PreviewWindow {
             zoom: 1.0,
             zoom_cmd: None,
             markdown: None,
-            md_source: String::new(),
+            md_blocks: Vec::new(),
             md_too_large: false,
-            md_cache: Default::default(),
         }
     }
 
@@ -332,7 +268,7 @@ impl PreviewWindow {
             Ok(Loaded::Text(doc)) => {
                 if is_markdown_name(&self.path) {
                     if doc.text.len() <= MAX_RENDERED_MARKDOWN {
-                        self.md_source = without_images(&doc.text);
+                        self.md_blocks = markdown::parse(&doc.text);
                         self.markdown = Some(true);
                     } else {
                         self.md_too_large = true;
@@ -469,7 +405,7 @@ impl PreviewWindow {
                 egui::TopBottomPanel::top(egui::Id::new(("preview-tools", id)))
                     .show_inside(ui, |ui| self.text_tools(ui, pal));
                 if self.rendered() {
-                    self.markdown_view(ui);
+                    self.markdown_view(ui, pal);
                 } else {
                     self.text_view(ui, pal);
                 }
@@ -653,7 +589,17 @@ impl PreviewWindow {
     }
 
     /// Rendered Markdown; only web links open (see [`is_web_link`]).
-    fn markdown_view(&mut self, ui: &mut egui::Ui) {
+    fn markdown_view(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let visuals = ui.visuals();
+        let look = markdown::Look {
+            text: pal.text_fg,
+            strong: visuals.strong_text_color(),
+            weak: pal.weak_fg,
+            link: visuals.hyperlink_color,
+            code_bg: visuals.code_bg_color,
+            body: TextStyle::Body.resolve(ui.style()).size,
+        };
+        let mut clicked = None;
         ScrollArea::vertical()
             .id_salt(("preview-markdown", self.id))
             .auto_shrink(false)
@@ -661,19 +607,12 @@ impl PreviewWindow {
                 egui::Frame::new()
                     .inner_margin(egui::Margin::symmetric(12, 8))
                     .show(ui, |ui| {
-                        egui_commonmark::CommonMarkViewer::new().show(
-                            ui,
-                            &mut self.md_cache,
-                            &self.md_source,
-                        );
+                        clicked = markdown::show(ui, &self.md_blocks, &look);
                     });
             });
-        ui.ctx().output_mut(|o| {
-            o.commands.retain(|c| match c {
-                egui::OutputCommand::OpenUrl(u) => is_web_link(&u.url),
-                _ => true,
-            })
-        });
+        if let Some(url) = clicked.filter(|u| is_web_link(u)) {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+        }
     }
 
     fn image_tools(&mut self, ui: &mut egui::Ui) {
@@ -887,28 +826,6 @@ mod tests {
         w.set_loaded(&ctx, Ok(text(&big)));
         assert_eq!(w.markdown, None, "no way to turn rendering on");
         assert!(w.status().contains("1 MB 초과"));
-    }
-
-    #[test]
-    fn images_become_alt_text() {
-        assert_eq!(
-            without_images("a ![CI](https://x/badge.svg) b"),
-            "a \\[이미지: CI\\] b"
-        );
-        // A badge inside a link stays a link.
-        assert_eq!(
-            without_images("[![CI](b.svg)](https://x)"),
-            "[\\[이미지: CI\\]](https://x)"
-        );
-        assert_eq!(without_images("![](a.png)"), "\\[이미지\\]");
-        assert_eq!(
-            without_images("![a*b][r]\n\n[r]: x.png"),
-            "\\[이미지: a\\*b\\]\n\n[r]: x.png"
-        );
-        // Code is left alone.
-        let code = "```\n![x](y.png)\n```\n";
-        assert_eq!(without_images(code), code);
-        assert_eq!(without_images("plain"), "plain");
     }
 
     #[test]
