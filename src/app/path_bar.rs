@@ -134,6 +134,9 @@ pub fn path_bar(
     (events, rect)
 }
 
+/// Text inset inside the path field.
+const FIELD_PAD: f32 = 8.0;
+
 fn breadcrumb(
     ui: &mut Ui,
     id: Id,
@@ -154,12 +157,20 @@ fn breadcrumb(
         events.push(PathBarEvent::Activated);
     }
     let painter = ui.painter_at(rect);
-    if active {
-        painter.line_segment(
-            [rect.left_bottom(), rect.right_bottom()],
-            Stroke::new(2.0_f32, pal.active_border),
-        );
-    }
+    // A field look (fill, outline), so it reads as clickable to edit; the
+    // outline darkens on hover.
+    let outline = if bg.hovered() {
+        pal.weak_fg
+    } else {
+        pal.pane_border
+    };
+    painter.rect(
+        rect.shrink(0.5),
+        CornerRadius::same(6),
+        pal.band_bg,
+        Stroke::new(1.0_f32, outline),
+        egui::StrokeKind::Inside,
+    );
 
     let font = TextStyle::Body.resolve(ui.style());
     let text_color = if active { pal.text_fg } else { pal.weak_fg };
@@ -176,13 +187,13 @@ fn breadcrumb(
         galleys[start..].iter().map(|g| g.size().x).sum::<f32>()
             + sep.size().x * (galleys.len() - start).saturating_sub(1) as f32
     };
-    let avail = rect.width() - 8.0;
+    let avail = rect.width() - 2.0 * FIELD_PAD;
     let mut first = 0;
     while first + 1 < galleys.len() && width_from(first) + ellipsis.size().x > avail {
         first += 1;
     }
 
-    let mut x = rect.left() + 4.0;
+    let mut x = rect.left() + FIELD_PAD;
     let y = rect.center().y;
     if first > 0 {
         painter.galley(
@@ -217,11 +228,8 @@ fn breadcrumb(
             events.push(PathBarEvent::CopyPath);
             events.push(PathBarEvent::Activated);
         }
-        let color = if i == last && active {
-            pal.active_border
-        } else {
-            text_color
-        };
+        // The current folder: full text color even in the inactive pane.
+        let color = if i == last { pal.text_fg } else { text_color };
         painter.galley(egui::pos2(x, y - size.y / 2.0), galley.clone(), color);
         x += size.x;
     }
