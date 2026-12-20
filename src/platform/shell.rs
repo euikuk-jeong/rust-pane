@@ -259,6 +259,10 @@ mod win {
     /// Command ids the shell may use: `FIRST..=LAST`.
     const FIRST: u32 = 1;
     const LAST: u32 = 0x7FFF;
+    /// How long [`nudge_pointer`] waits for a closing menu to go away,
+    /// and how often it looks.
+    const NUDGE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+    const NUDGE_STEP: std::time::Duration = std::time::Duration::from_millis(25);
     /// Thread message: requests are waiting in the channel.
     const WM_REQUEST: u32 = WM_APP + 1;
 
@@ -332,6 +336,8 @@ mod win {
                         while let Ok(req) = rx.try_recv() {
                             let out = show(helper, req.owner, &req.paths, req.at, req.extended);
                             (req.done)(out);
+                            // After `done`: it may wait for the menu to fade.
+                            nudge_pointer(HWND(req.owner as *mut _));
                         }
                         continue;
                     }
@@ -460,7 +466,6 @@ mod win {
         let picked = menu_for(helper, owner, paths, at, extended);
         // Back to the app (a dialog the command opened comes up on top).
         let _ = unsafe { SetForegroundWindow(owner) };
-        nudge_pointer(owner);
         picked
     }
 
@@ -469,17 +474,29 @@ mod win {
     /// (E2E N2). Two mouse moves (1 px off, then the real spot) give it
     /// the position back: one at the same spot is dropped by winit as a
     /// spurious move. Only when the cursor is over the app window.
+    ///
+    /// Right after `Esc` the closing menu (it fades out) may still be the
+    /// window under the cursor. A move sent then is followed by a "mouse
+    /// left" again (E2E retests 2 and 3: N2 failed whenever the pointer
+    /// was over the menu; the same moves sent once the menu was gone
+    /// worked 9/9). So this waits, on the menu thread, until the app
+    /// window is under the cursor, at most [`NUDGE_WAIT`]. Another window
+    /// on top: nothing is sent.
     fn nudge_pointer(owner: HWND) {
+        let start = std::time::Instant::now();
         let mut pt = POINT::default();
-        if unsafe { GetCursorPos(&mut pt) }.is_err() {
-            return;
-        }
-        // Right after `Esc` the closing menu (it fades out) may still be
-        // the window under the cursor (E2E retest 2: N2 failed whenever
-        // the pointer was over the menu).
-        let under = unsafe { WindowFromPoint(pt) };
-        if under != owner && !is_popup_menu(under) {
-            return;
+        loop {
+            if unsafe { GetCursorPos(&mut pt) }.is_err() {
+                return;
+            }
+            let under = unsafe { WindowFromPoint(pt) };
+            if under == owner {
+                break;
+            }
+            if !is_popup_menu(under) || start.elapsed() >= NUDGE_WAIT {
+                return;
+            }
+            std::thread::sleep(NUDGE_STEP);
         }
         if !unsafe { ScreenToClient(owner, &mut pt) }.as_bool() {
             return;
