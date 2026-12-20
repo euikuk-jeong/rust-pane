@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Align2, Color32, Key, Modifiers, Rect, Sense, TextStyle, Vec2};
 
+use super::buttons;
 use super::tasks;
 use super::theme::Palette;
 use crate::config::RenamePreset;
@@ -307,11 +308,12 @@ impl RenameWindow {
                     return;
                 }
                 ui.label("앞서 바꾼 이름을 되돌릴까요?");
-                if ui.button("되돌리기").clicked() {
+                if buttons::button(ui, "되돌리기", buttons::Kind::Primary, pal).clicked() {
                     self.phase = Phase::Undoing;
                     event = Some(Event::Undo);
                 }
-                if ui.button("그대로 두기").clicked() {
+                if buttons::button(ui, "그대로 두기", buttons::Kind::Secondary, pal).clicked()
+                {
                     self.close = true;
                 }
             });
@@ -341,12 +343,18 @@ impl RenameWindow {
         ui.horizontal(|ui| {
             ui.colored_label(color, summary);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("닫기").clicked() {
+                if buttons::button(ui, "닫기", buttons::Kind::Secondary, pal).clicked() {
                     self.close = true;
                 }
                 let idle = phase == Phase::Edit;
                 let label = if idle { "실행" } else { "실행 중…" };
-                let run = ui.add_enabled(idle && runnable, egui::Button::new(label));
+                let run = buttons::button_enabled(
+                    ui,
+                    label,
+                    buttons::Kind::Primary,
+                    idle && runnable,
+                    pal,
+                );
                 if run.clicked() {
                     if let Ok(planned) = &self.planned {
                         event = Some(Event::Run(multi_rename::renames(planned)));

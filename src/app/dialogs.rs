@@ -6,10 +6,11 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Id, Key, Modifiers, RichText};
 
+use super::buttons::{self, Kind as B};
 use super::path_bar;
 use super::tabs::LockKind;
 use super::tasks::{self, PaneStamp, Tasks};
-use super::theme::Palette;
+use super::theme::{self, Palette};
 use crate::filesystem::external::Launch;
 use crate::filesystem::ops::delete::Mode;
 use crate::filesystem::ops::dest::Dest;
@@ -254,9 +255,11 @@ pub fn confirm_ui(ctx: &egui::Context, c: &mut Confirm, pal: &Palette) -> Outcom
                     }
                 });
         });
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let run = ui.add_enabled(!c.blocked(), egui::Button::new(run_label));
+        buttons::footer(ui, |ui| {
+            if buttons::button(ui, "취소", B::Secondary, pal).clicked() {
+                outcome = Outcome::Cancel;
+            }
+            let run = buttons::button_enabled(ui, run_label, B::Primary, !c.blocked(), pal);
             if std::mem::take(&mut c.focus_run) {
                 run.request_focus();
             }
@@ -264,9 +267,6 @@ pub fn confirm_ui(ctx: &egui::Context, c: &mut Confirm, pal: &Palette) -> Outcom
                 outcome = Outcome::Run;
             }
             c.run_focused = run.has_focus();
-            if ui.button("취소").clicked() {
-                outcome = Outcome::Cancel;
-            }
         });
     });
     if outcome == Outcome::Open && modal.should_close() {
@@ -320,15 +320,13 @@ pub fn new_folder_ui(ctx: &egui::Context, d: &mut NewFolder, pal: &Palette) -> O
             Some(p) => ui.label(RichText::new(p).color(pal.error_fg)),
             None => ui.label(" "),
         };
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(problem.is_none(), egui::Button::new("만들기"))
-                .clicked()
+        buttons::footer(ui, |ui| {
+            if buttons::button(ui, "취소", B::Secondary, pal).clicked() {
+                outcome = Outcome::Cancel;
+            }
+            if buttons::button_enabled(ui, "만들기", B::Primary, problem.is_none(), pal).clicked()
             {
                 outcome = Outcome::Run;
-            }
-            if ui.button("취소").clicked() {
-                outcome = Outcome::Cancel;
             }
         });
     });
@@ -358,10 +356,6 @@ pub struct DeleteConfirm {
     pub stamp: Option<PaneStamp>,
     pub just_opened: bool,
 }
-
-/// The permanent delete button: white on dark red in both themes
-/// (`error_fg` of the dark theme is too light for white text).
-const DANGER_FILL: egui::Color32 = egui::Color32::from_rgb(0xB9, 0x1C, 0x1C);
 
 /// "폴더 1개, 파일 2개 (12 KB)": the size is that of the files only, and
 /// left out when there are no files.
@@ -404,12 +398,33 @@ pub fn delete_ui(ctx: &egui::Context, d: &mut DeleteConfirm, pal: &Palette) -> O
         ui.set_width(440.0);
         let forever = d.mode == Mode::Permanent;
         if forever {
-            ui.heading(RichText::new("⚠ 영구 삭제").color(pal.error_fg).strong());
+            ui.heading(RichText::new("영구 삭제").color(pal.error_fg).strong());
+            ui.add_space(theme::SPACE_XS);
+            // First thing under the title: what makes this one different.
+            egui::Frame::new()
+                .fill(theme::DANGER_FILL)
+                .corner_radius(6)
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "휴지통을 거치지 않고 바로 지웁니다. 되돌릴 수 없습니다.",
+                            )
+                            .color(egui::Color32::WHITE)
+                            .strong(),
+                        )
+                        .wrap(),
+                    );
+                });
         } else {
             ui.heading("휴지통으로 이동");
         }
-        ui.add_space(4.0);
-        ui.add(egui::Label::new(delete_question(&d.sources, forever)).wrap());
+        ui.add_space(theme::SPACE_S);
+        ui.add(
+            egui::Label::new(RichText::new(delete_question(&d.sources, forever)).strong()).wrap(),
+        );
         ui.label(RichText::new(delete_summary(&d.is_dir, d.files_size)).color(pal.weak_fg));
         let one_folder = platform::shell::same_folder(&d.sources);
         ui.add_space(4.0);
@@ -458,63 +473,26 @@ pub fn delete_ui(ctx: &egui::Context, d: &mut DeleteConfirm, pal: &Palette) -> O
             )
             .on_hover_text(at);
         }
-        if forever {
-            ui.add_space(6.0);
-            egui::Frame::new()
-                .stroke(egui::Stroke::new(1.0_f32, pal.error_fg))
-                .corner_radius(4)
-                .inner_margin(egui::Margin::symmetric(8, 6))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(
-                                "휴지통을 거치지 않고 바로 지웁니다. 되돌릴 수 없습니다.",
-                            )
-                            .color(pal.error_fg)
-                            .strong(),
-                        )
-                        .wrap(),
-                    );
-                });
-        }
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            let hint = if forever {
-                "Enter·Esc = 취소"
+        buttons::footer(ui, |ui| {
+            let cancel = buttons::button(ui, "취소", B::Secondary, pal);
+            let run = if forever {
+                buttons::button(ui, "영구 삭제", B::Danger, pal)
             } else {
-                "Enter = 휴지통으로 이동 · Esc = 취소"
+                buttons::button(ui, "휴지통으로 이동", B::Primary, pal)
             };
-            ui.label(RichText::new(hint).color(pal.weak_fg).small());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Right to left: the run button ends up left of cancel.
-                let cancel = ui.button("취소");
-                let run = if forever {
-                    ui.add(
-                        egui::Button::new(
-                            RichText::new("영구 삭제")
-                                .color(egui::Color32::WHITE)
-                                .strong(),
-                        )
-                        .fill(DANGER_FILL),
-                    )
+            if first {
+                if forever {
+                    cancel.request_focus();
                 } else {
-                    ui.button("휴지통으로 이동")
-                };
-                if first {
-                    if forever {
-                        cancel.request_focus();
-                    } else {
-                        run.request_focus();
-                    }
+                    run.request_focus();
                 }
-                if run.clicked() {
-                    outcome = Outcome::Run;
-                }
-                if cancel.clicked() {
-                    outcome = Outcome::Cancel;
-                }
-            });
+            }
+            if run.clicked() {
+                outcome = Outcome::Run;
+            }
+            if cancel.clicked() {
+                outcome = Outcome::Cancel;
+            }
         });
     });
     if outcome == Outcome::Open && modal.should_close() {
@@ -534,17 +512,16 @@ pub struct CloseTabAsk {
 }
 
 /// The close button has the focus: Enter closes (the user asked to).
-pub fn close_tab_ui(ctx: &egui::Context, a: &mut CloseTabAsk) -> Outcome {
+pub fn close_tab_ui(ctx: &egui::Context, a: &mut CloseTabAsk, pal: &Palette) -> Outcome {
     let mut outcome = Outcome::Open;
     let first = std::mem::take(&mut a.just_opened);
     let modal = egui::Modal::new(Id::new("close-tab-dialog")).show(ctx, |ui| {
         ui.set_width(320.0);
         ui.heading("잠긴 탭을 닫을까요?");
         ui.label(&a.title);
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let run = ui.button("닫기");
-            let cancel = ui.button("취소");
+        buttons::footer(ui, |ui| {
+            let cancel = buttons::button(ui, "취소", B::Secondary, pal);
+            let run = buttons::button(ui, "닫기", B::Primary, pal);
             if first {
                 run.request_focus();
             }
@@ -597,13 +574,12 @@ pub fn rename_lock_ui(ctx: &egui::Context, a: &mut RenameLockAsk, pal: &Palette)
         ui.add_space(4.0);
         ui.radio_value(&mut a.lock, LockKind::Fixed, "잠금 (다른 폴더는 새 탭으로)");
         ui.radio_value(&mut a.lock, LockKind::Free, "잠금 (경로 변경 허용)");
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            if ui.button("확인").clicked() {
-                outcome = Outcome::Run;
-            }
-            if ui.button("취소").clicked() {
+        buttons::footer(ui, |ui| {
+            if buttons::button(ui, "취소", B::Secondary, pal).clicked() {
                 outcome = Outcome::Cancel;
+            }
+            if buttons::button(ui, "확인", B::Primary, pal).clicked() {
+                outcome = Outcome::Run;
             }
         });
     });
@@ -622,7 +598,7 @@ pub struct ExternalAsk {
 }
 
 /// The open button has the focus: Enter opens (the user pressed `F4`).
-pub fn external_ui(ctx: &egui::Context, a: &mut ExternalAsk) -> Outcome {
+pub fn external_ui(ctx: &egui::Context, a: &mut ExternalAsk, pal: &Palette) -> Outcome {
     let mut outcome = Outcome::Open;
     let first = std::mem::take(&mut a.just_opened);
     let defaults = a
@@ -639,10 +615,9 @@ pub fn external_ui(ctx: &egui::Context, a: &mut ExternalAsk) -> Outcome {
                 "기본 앱으로 여는 파일 {defaults}개는 하나씩 따로 열립니다."
             ));
         }
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let run = ui.button("열기");
-            let cancel = ui.button("취소");
+        buttons::footer(ui, |ui| {
+            let cancel = buttons::button(ui, "취소", B::Secondary, pal);
+            let run = buttons::button(ui, "열기", B::Primary, pal);
             if first {
                 run.request_focus();
             }
@@ -723,10 +698,9 @@ pub fn import_ui(ctx: &egui::Context, a: &mut ImportAsk, pal: &Palette) -> Outco
                 .color(pal.warn_fg),
             );
         }
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let run = ui.button("가져오기");
-            let cancel = ui.button("취소");
+        buttons::footer(ui, |ui| {
+            let cancel = buttons::button(ui, "취소", B::Secondary, pal);
+            let run = buttons::button(ui, "가져오기", B::Primary, pal);
             if first {
                 run.request_focus();
             }
@@ -781,10 +755,9 @@ pub fn trash_failed_ui(ctx: &egui::Context, t: &mut TrashFailed, pal: &Palette) 
             ui.label(RichText::new(format!("외 {rest}개")).color(pal.weak_fg));
         }
         ui.label(RichText::new("영구 삭제하면 되돌릴 수 없습니다.").color(pal.error_fg));
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let run = ui.button(RichText::new("영구 삭제").color(pal.error_fg));
-            let keep = ui.button("그대로 두기");
+        buttons::footer(ui, |ui| {
+            let keep = buttons::button(ui, "그대로 두기", B::Secondary, pal);
+            let run = buttons::button(ui, "영구 삭제", B::Danger, pal);
             if first {
                 keep.request_focus();
             }
@@ -818,43 +791,60 @@ pub fn conflict_ui(
 ) -> Option<ConflictOutcome> {
     let mut outcome = None;
     let modal = egui::Modal::new(Id::new("conflict-dialog")).show(ctx, |ui| {
-        ui.set_width(460.0);
+        ui.set_width(480.0);
         ui.heading("같은 이름이 이미 있습니다");
-        ui.label(name::display(c.target.as_os_str()));
-        ui.add_space(4.0);
-        egui::Grid::new("conflict-grid")
-            .num_columns(3)
-            .spacing([16.0, 4.0])
-            .show(ui, |ui| {
-                ui.label("");
-                ui.label(RichText::new("크기").color(pal.weak_fg));
-                ui.label(RichText::new("수정일").color(pal.weak_fg));
-                ui.end_row();
-                info_row(ui, "새 항목(원본)", c.source_info, c.source_is_dir);
-                info_row(ui, "기존 항목(대상)", c.target_info, c.target_is_dir);
-            });
+        let shown = c.target.file_name().map(name::display).unwrap_or_default();
+        ui.label(RichText::new(shown).strong());
+        ui.add(
+            egui::Label::new(RichText::new(name::display(c.target.as_os_str())).color(pal.weak_fg))
+                .truncate(),
+        );
+        ui.add_space(theme::SPACE_S);
+        let newer = newer_side(c.source_info, c.target_info);
+        ui.columns(2, |cols| {
+            info_card(
+                &mut cols[0],
+                "새 항목 (원본)",
+                c.source_info,
+                c.source_is_dir,
+                newer == Some(Side::Source),
+                pal,
+            );
+            info_card(
+                &mut cols[1],
+                "기존 항목 (대상)",
+                c.target_info,
+                c.target_is_dir,
+                newer == Some(Side::Target),
+                pal,
+            );
+        });
         if !c.can_overwrite() {
             ui.label(RichText::new("폴더와 파일은 서로 덮어쓸 수 없습니다").color(pal.weak_fg));
         }
+        ui.add_space(theme::SPACE_XS);
         ui.checkbox(apply_to_rest, "남은 충돌에도 모두 적용");
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
             outcome = Some(ConflictOutcome::Answer(Choice::Skip));
         }
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(c.can_overwrite(), egui::Button::new("덮어쓰기"))
+        // Right to left: 작업 취소 | 건너뛰기 (Enter, primary) | 이름 바꿔
+        // 저장 | 덮어쓰기 (danger, leftmost: away from the default).
+        buttons::footer(ui, |ui| {
+            if buttons::button(ui, "작업 취소", B::Secondary, pal).clicked() {
+                outcome = Some(ConflictOutcome::Answer(Choice::Cancel));
+            }
+            if buttons::button(ui, "건너뛰기", B::Primary, pal)
+                .on_hover_text("Enter")
                 .clicked()
             {
-                outcome = Some(ConflictOutcome::Answer(Choice::Overwrite));
-            }
-            if ui.button("건너뛰기 (Enter)").clicked() {
                 outcome = Some(ConflictOutcome::Answer(Choice::Skip));
             }
-            if ui.button("이름 바꿔 저장").clicked() {
+            if buttons::button(ui, "이름 바꿔 저장", B::Secondary, pal).clicked() {
                 outcome = Some(ConflictOutcome::Answer(Choice::Rename));
             }
-            if ui.button("작업 취소").clicked() {
-                outcome = Some(ConflictOutcome::Answer(Choice::Cancel));
+            if buttons::button_enabled(ui, "덮어쓰기", B::Danger, c.can_overwrite(), pal).clicked()
+            {
+                outcome = Some(ConflictOutcome::Answer(Choice::Overwrite));
             }
         });
     });
@@ -864,16 +854,61 @@ pub fn conflict_ui(
     outcome
 }
 
-fn info_row(ui: &mut egui::Ui, label: &str, info: FileInfo, is_dir: bool) {
-    ui.label(label);
-    let size = match (is_dir, info.size) {
-        (true, _) => "<DIR>".to_string(),
-        (false, Some(s)) => format::size(s, platform::SIZE_UNIT_BASE),
-        (false, None) => String::new(),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Source,
+    Target,
+}
+
+/// Which of the two was modified later; `None` when equal or unknown.
+fn newer_side(source: FileInfo, target: FileInfo) -> Option<Side> {
+    match (source.modified, target.modified) {
+        (Some(s), Some(t)) if s > t => Some(Side::Source),
+        (Some(s), Some(t)) if t > s => Some(Side::Target),
+        _ => None,
+    }
+}
+
+/// One side of a name clash: title, size, modified, and "더 최근" on the
+/// later one (text, not only color).
+fn info_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    info: FileInfo,
+    is_dir: bool,
+    newer: bool,
+    pal: &Palette,
+) {
+    let stroke = if newer {
+        egui::Stroke::new(1.5_f32, pal.active_border)
+    } else {
+        egui::Stroke::new(1.0_f32, pal.pane_border)
     };
-    ui.label(size);
-    ui.label(info.modified.map(format::modified).unwrap_or_default());
-    ui.end_row();
+    egui::Frame::new()
+        .fill(pal.band_bg)
+        .stroke(stroke)
+        .corner_radius(6)
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).color(pal.weak_fg));
+                if newer {
+                    ui.label(RichText::new("더 최근").color(pal.active_border).strong());
+                }
+            });
+            let size = match (is_dir, info.size) {
+                (true, _) => "<DIR>".to_string(),
+                (false, Some(s)) => format::size(s, platform::SIZE_UNIT_BASE),
+                (false, None) => "-".to_string(),
+            };
+            ui.label(RichText::new(size).strong());
+            ui.label(
+                info.modified
+                    .map(format::modified)
+                    .unwrap_or_else(|| "-".into()),
+            );
+        });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -985,6 +1020,23 @@ pub fn job_panel(ui: &mut egui::Ui, tasks: &Tasks, pal: &Palette) -> Vec<PanelAc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn newer_side_by_modified_time() {
+        use std::time::{Duration, SystemTime};
+        let at = |secs| FileInfo {
+            size: Some(1),
+            modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)),
+        };
+        let unknown = FileInfo {
+            size: None,
+            modified: None,
+        };
+        assert_eq!(newer_side(at(2), at(1)), Some(Side::Source));
+        assert_eq!(newer_side(at(1), at(2)), Some(Side::Target));
+        assert_eq!(newer_side(at(1), at(1)), None, "equal: neither");
+        assert_eq!(newer_side(unknown, at(1)), None, "unknown: neither");
+    }
 
     #[test]
     fn delete_texts() {

@@ -6,6 +6,7 @@
 //! drives never freeze the window.
 
 mod about;
+mod buttons;
 mod clipboard;
 mod context_menu;
 mod dialogs;
@@ -720,7 +721,8 @@ impl RustPaneApp {
         let Some(ask) = self.close_tab_ask.as_mut() else {
             return;
         };
-        match dialogs::close_tab_ui(ctx, ask) {
+        let pal = Palette::for_visuals(&ctx.style().visuals);
+        match dialogs::close_tab_ui(ctx, ask, &pal) {
             Outcome::Open => {}
             Outcome::Cancel => self.close_tab_ask = None,
             Outcome::Run => {
@@ -2990,7 +2992,8 @@ impl RustPaneApp {
         let Some(ask) = self.external_ask.as_mut() else {
             return;
         };
-        match dialogs::external_ui(ctx, ask) {
+        let pal = Palette::for_visuals(&ctx.style().visuals);
+        match dialogs::external_ui(ctx, ask, &pal) {
             Outcome::Open => {}
             Outcome::Cancel => self.external_ask = None,
             Outcome::Run => {
@@ -3130,12 +3133,13 @@ impl RustPaneApp {
             if std::mem::take(&mut dialog.just_opened) {
                 path_bar::focus_select_all(ui.ctx(), &output, field_id, &dialog.text);
             }
-            ui.horizontal(|ui| {
-                if ui.button("적용").clicked() {
-                    apply = true;
-                }
-                if ui.button("취소").clicked() {
+            let pal = Palette::for_visuals(ui.visuals());
+            buttons::footer(ui, |ui| {
+                if buttons::button(ui, "취소", buttons::Kind::Secondary, &pal).clicked() {
                     close = true;
+                }
+                if buttons::button(ui, "적용", buttons::Kind::Primary, &pal).clicked() {
+                    apply = true;
                 }
             });
         });
