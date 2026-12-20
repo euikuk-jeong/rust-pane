@@ -7,6 +7,10 @@
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-20
+
+앱 아이콘을 넣었습니다. 기능 변경은 없습니다.
+
 ### 추가
 
 - **앱 아이콘**: 두 칸 창 모양(왼쪽 활성 칸에 구리색 커서 줄)의 아이콘을
@@ -172,7 +176,8 @@ Windows 실기기 E2E 검증에서 찾은 문제를 고치고 화면을 다듬�
 - 앱에서 탐색기·Finder로 끌어 내보내기, 우클릭 메뉴, 탭, 미리보기는 다음
   버전에서.
 
-[Unreleased]: https://github.com/euikuk-jeong/rust-pane/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/euikuk-jeong/rust-pane/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/euikuk-jeong/rust-pane/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/euikuk-jeong/rust-pane/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/euikuk-jeong/rust-pane/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/euikuk-jeong/rust-pane/compare/v0.1.0...v0.1.1
