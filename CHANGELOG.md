@@ -7,6 +7,31 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-20
+
+선택·탐색을 다듬고 Markdown 미리보기를 더했습니다.
+
+### 추가
+
+- **F3 Markdown 미리보기**: `.md`·`.markdown` 등은 서식 보기로 엽니다
+  (제목, 굵게·기울임·취소선, 목록·할 일 목록, 인용, 표, 코드, 링크).
+  `M` 키나 `서식 보기 (M)`로 원문과 전환하고, `Ctrl/Cmd+F`는 원문에서
+  찾습니다. 웹 링크(`http`·`https`·`mailto`)만 브라우저로 열고, 이미지는
+  `[이미지: 대체 글자]`로, HTML 주석은 숨깁니다. 1 MB 넘는 파일은 원문만.
+- **폴더 바로가기(.lnk)로 이동** (Windows): 폴더를 가리키는 바로가기에서
+  `Enter`·더블클릭하면 탐색기를 띄우지 않고 그 폴더로 pane을 옮깁니다.
+  파일 바로가기는 전처럼 OS로 엽니다.
+- 상태바: 선택이 없으면 `폴더 N개, 파일 M개`를 따로 보여 줍니다.
+
+### 변경
+
+- **Shift 이동 (Total Commander 방식)**: 선택된 항목에서 `Shift+↑/↓`
+  (`PgUp/PgDn/Home/End`)로 움직이면 지나간 항목의 선택을 풉니다.
+  Shift를 누르고 있는 동안 처음 정한 쪽(선택/해제)을 유지합니다.
+- **삭제 확인창**: 질문 문장, 폴더·파일 수와 크기, 이름 목록(8개까지),
+  위치를 보여 줍니다. 영구 삭제는 빨간 경고 상자와 빨간 `영구 삭제`
+  버튼(기본 포커스는 그대로 `취소`).
+
 ## [0.4.0] - 2026-12-20
 
 pane별 탭을 Total Commander처럼 다룰 수 있게 했습니다.
@@ -226,7 +251,8 @@ Windows 실기기 E2E 검증에서 찾은 문제를 고치고 화면을 다듬�
 - 앱에서 탐색기·Finder로 끌어 내보내기, 우클릭 메뉴, 탭, 미리보기는 다음
   버전에서.
 
-[Unreleased]: https://github.com/euikuk-jeong/rust-pane/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/euikuk-jeong/rust-pane/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/euikuk-jeong/rust-pane/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/euikuk-jeong/rust-pane/compare/v0.3.4...v0.4.0
 [0.3.4]: https://github.com/euikuk-jeong/rust-pane/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/euikuk-jeong/rust-pane/compare/v0.3.2...v0.3.3
