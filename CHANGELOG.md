@@ -7,6 +7,16 @@
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-20
+
+⚙ 메뉴에 정보 창을 더했습니다.
+
+### 추가
+
+- **정보 창**: ⚙ 메뉴 맨 아래 `정보…`로 엽니다. 앱 아이콘, 이름, 버전,
+  GitHub 저장소 링크(누르면 브라우저로 열림), 라이선스를 보여줍니다.
+  `닫기`, `Esc`, 창 바깥 클릭으로 닫습니다.
+
 ## [0.3.3] - 2026-12-20
 
 앱 아이콘 여백만 다듬었습니다. 기능 변경은 없습니다.
@@ -195,7 +205,8 @@ Windows 실기기 E2E 검증에서 찾은 문제를 고치고 화면을 다듬�
 - 앱에서 탐색기·Finder로 끌어 내보내기, 우클릭 메뉴, 탭, 미리보기는 다음
   버전에서.
 
-[Unreleased]: https://github.com/euikuk-jeong/rust-pane/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/euikuk-jeong/rust-pane/compare/v0.3.4...HEAD
+[0.3.4]: https://github.com/euikuk-jeong/rust-pane/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/euikuk-jeong/rust-pane/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/euikuk-jeong/rust-pane/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/euikuk-jeong/rust-pane/compare/v0.3.0...v0.3.1

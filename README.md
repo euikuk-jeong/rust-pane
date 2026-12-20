@@ -6,7 +6,7 @@ A dual-pane desktop file manager for Windows and macOS, written in Rust with
 Inspired by the dual-pane, keyboard-first workflow of Total Commander, with a
 modern UI. The interface is in Korean.
 
-**Status:** 0.3.3 — basic file management (browse, select, copy, move,
+**Status:** 0.3.4 — basic file management (browse, select, copy, move,
 rename, delete, new folder), tabs per pane, right-click menus (with the
 Windows Explorer menu), preview, list/thumbnail views, multi-rename, file
 search and settings import/export. See [CHANGELOG.md](CHANGELOG.md).
