@@ -82,6 +82,27 @@ pub fn shell_menu(window: isize, paths: Vec<PathBuf>, at: (i32, i32), extended: 
     }
 }
 
+/// Windows: gives the app back its pointer position after the shell menu.
+///
+/// The menu took the mouse, so the app got "cursor left" and egui forgot
+/// where the pointer is: it ignores clicks until the mouse moves (E2E N2).
+/// This posts two mouse moves to the app window (1 px off, then the real
+/// spot; one at the same spot is dropped by winit as a spurious move),
+/// only when the app window is under the cursor. Posted, not sent: safe
+/// to call during a frame.
+///
+/// Right after the menu closes its fading window can still take the
+/// mouse, and a "mouse left" cancels the moves (E2E retests 2-4: sent at
+/// 0-25 ms they failed, from 100 ms on they worked). The app therefore
+/// calls this again until egui has a pointer position (see the app's
+/// `pointer_nudge`), instead of guessing a delay. Other systems: nothing.
+pub fn nudge_pointer(window: isize) {
+    #[cfg(windows)]
+    win::nudge_pointer(window);
+    #[cfg(not(windows))]
+    let _ = window;
+}
+
 /// macOS: opens a Finder window with `paths` selected. Other systems:
 /// `Unsupported`.
 pub fn reveal(paths: &[PathBuf]) -> io::Result<()> {
@@ -246,11 +267,11 @@ mod win {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-        GetClassNameW, GetClientRect, GetCursorPos, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW,
-        PostMessageW, PostThreadMessageW, RegisterClassW, SW_SHOWNORMAL, SetForegroundWindow,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_DRAWITEM,
-        WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_MOUSEMOVE, WM_NULL, WNDCLASSW,
-        WS_EX_TOOLWINDOW, WS_POPUP, WindowFromPoint,
+        GetClientRect, GetCursorPos, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW,
+        PostThreadMessageW, RegisterClassW, SW_SHOWNORMAL, SetForegroundWindow, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_DRAWITEM, WM_INITMENUPOPUP,
+        WM_MEASUREITEM, WM_MENUCHAR, WM_MOUSEMOVE, WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+        WindowFromPoint,
     };
     use windows::core::{Interface, PCSTR, PCWSTR, PSTR, w};
 
@@ -259,10 +280,6 @@ mod win {
     /// Command ids the shell may use: `FIRST..=LAST`.
     const FIRST: u32 = 1;
     const LAST: u32 = 0x7FFF;
-    /// How long [`nudge_pointer`] waits for a closing menu to go away,
-    /// and how often it looks.
-    const NUDGE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
-    const NUDGE_STEP: std::time::Duration = std::time::Duration::from_millis(25);
     /// Thread message: requests are waiting in the channel.
     const WM_REQUEST: u32 = WM_APP + 1;
 
@@ -336,8 +353,6 @@ mod win {
                         while let Ok(req) = rx.try_recv() {
                             let out = show(helper, req.owner, &req.paths, req.at, req.extended);
                             (req.done)(out);
-                            // After `done`: it may wait for the menu to fade.
-                            nudge_pointer(HWND(req.owner as *mut _));
                         }
                         continue;
                     }
@@ -469,34 +484,12 @@ mod win {
         picked
     }
 
-    /// The menu took the mouse, so the app got "cursor left" and egui
-    /// forgot where the pointer is; it ignores clicks until the mouse moves
-    /// (E2E N2). Two mouse moves (1 px off, then the real spot) give it
-    /// the position back: one at the same spot is dropped by winit as a
-    /// spurious move. Only when the cursor is over the app window.
-    ///
-    /// Right after `Esc` the closing menu (it fades out) may still be the
-    /// window under the cursor. A move sent then is followed by a "mouse
-    /// left" again (E2E retests 2 and 3: N2 failed whenever the pointer
-    /// was over the menu; the same moves sent once the menu was gone
-    /// worked 9/9). So this waits, on the menu thread, until the app
-    /// window is under the cursor, at most [`NUDGE_WAIT`]. Another window
-    /// on top: nothing is sent.
-    fn nudge_pointer(owner: HWND) {
-        let start = std::time::Instant::now();
+    /// See [`super::nudge_pointer`].
+    pub fn nudge_pointer(owner: isize) {
+        let owner = HWND(owner as *mut _);
         let mut pt = POINT::default();
-        loop {
-            if unsafe { GetCursorPos(&mut pt) }.is_err() {
-                return;
-            }
-            let under = unsafe { WindowFromPoint(pt) };
-            if under == owner {
-                break;
-            }
-            if !is_popup_menu(under) || start.elapsed() >= NUDGE_WAIT {
-                return;
-            }
-            std::thread::sleep(NUDGE_STEP);
+        if unsafe { GetCursorPos(&mut pt) }.is_err() || unsafe { WindowFromPoint(pt) } != owner {
+            return;
         }
         if !unsafe { ScreenToClient(owner, &mut pt) }.as_bool() {
             return;
@@ -517,13 +510,6 @@ mod win {
         for x in [off, pt.x] {
             let _ = unsafe { PostMessageW(Some(owner), WM_MOUSEMOVE, WPARAM(0), lparam(x, pt.y)) };
         }
-    }
-
-    /// Whether `hwnd` is a popup menu window (system class `#32768`).
-    fn is_popup_menu(hwnd: HWND) -> bool {
-        let mut name = [0u16; 16];
-        let n = unsafe { GetClassNameW(hwnd, &mut name) };
-        n > 0 && String::from_utf16_lossy(&name[..n as usize]) == "#32768"
     }
 
     fn menu_for(
