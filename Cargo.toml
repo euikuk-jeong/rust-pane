@@ -1,6 +1,6 @@
 [package]
 name = "rust-pane"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Cross-platform (Windows/macOS) dual-pane desktop file manager"
