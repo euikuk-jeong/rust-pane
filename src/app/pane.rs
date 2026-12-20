@@ -103,6 +103,10 @@ pub struct TabState {
     /// The names a result list was made with: a refresh looks at these
     /// again (one that failed to read once comes back when it can).
     result_names: Vec<OsString>,
+    /// While `Shift` is held for cursor keys: whether the rows passed are
+    /// selected (`true`) or deselected. Set by the first `Shift+arrow`
+    /// from the state of the row it starts on (Total Commander).
+    shift_select: Option<bool>,
 }
 
 impl TabState {
@@ -128,6 +132,7 @@ impl TabState {
             moves: 0,
             folder_sizes: HashMap::new(),
             menu_names: None,
+            shift_select: None,
             results: None,
             result_names: Vec::new(),
         }
@@ -400,6 +405,17 @@ impl TabState {
         self.visible.len()
     }
 
+    /// Visible folders and files (`..` not counted). Links count as what
+    /// they point to.
+    pub fn dir_file_counts(&self) -> (usize, usize) {
+        let dirs = self
+            .visible
+            .iter()
+            .filter(|&&i| self.entries[i].is_dir())
+            .count();
+        (dirs, self.visible.len() - dirs)
+    }
+
     pub fn row(&self, index: usize) -> Option<Row<'_>> {
         let offset = self.row_offset();
         if offset == 1 && index == 0 {
@@ -443,6 +459,26 @@ impl TabState {
 
     pub fn selection_len(&self) -> usize {
         self.selection.len()
+    }
+
+    /// For `names` (in order): whether each is a folder, and the bytes of
+    /// the files among them. Names not listed count as files of 0 bytes.
+    pub fn kinds_and_size(&self, names: &[OsString]) -> (Vec<bool>, u64) {
+        let by_name: HashMap<&OsString, &Entry> =
+            self.entries.iter().map(|e| (&e.name, e)).collect();
+        let mut size = 0;
+        let kinds = names
+            .iter()
+            .map(|n| match by_name.get(n) {
+                Some(e) if e.is_dir() => true,
+                Some(e) => {
+                    size += e.size.unwrap_or(0);
+                    false
+                }
+                None => false,
+            })
+            .collect();
+        (kinds, size)
     }
 
     /// Total bytes of selected files (folders count 0 until sized).
@@ -495,7 +531,10 @@ impl TabState {
     }
 
     /// A cursor key in the current view (`steps` from the last frame);
-    /// `extend` (`Shift`) selects the rows passed.
+    /// `extend` (`Shift`) marks the rows passed: it selects them, or
+    /// deselects them when the first `Shift` move of a press starts on a
+    /// selected row (Total Commander). The choice holds until
+    /// [`Self::end_shift`] or a move without `Shift`.
     pub fn move_by(&mut self, to: Move, extend: bool, steps: Steps) {
         let target = grid::target(self.cursor(), self.row_count(), to, steps);
         // `←/→` that go nowhere (details view, first or last list column)
@@ -505,22 +544,41 @@ impl TabState {
             return;
         }
         if extend {
-            self.extend_to(target);
+            let start_selected = self.cursor_entry().is_some_and(|e| self.is_selected(e));
+            let select = *self.shift_select.get_or_insert(!start_selected);
+            self.mark_to(target, select);
         } else {
+            self.shift_select = None;
             self.set_cursor(target);
         }
     }
 
-    /// `Shift+arrow` / `Shift+click`: add rows from the cursor to `row`
-    /// (both ends included, `..` skipped) to the selection, then move the
-    /// cursor to `row`.
+    /// `Shift` released: the next `Shift+arrow` chooses select or
+    /// deselect again.
+    pub fn end_shift(&mut self) {
+        self.shift_select = None;
+    }
+
+    /// `Shift+click`: add rows from the cursor to `row` (both ends
+    /// included, `..` skipped) to the selection, then move the cursor to
+    /// `row`.
     pub fn extend_to(&mut self, row: usize) {
+        self.mark_to(row, true);
+    }
+
+    /// Selects (`select`) or deselects the rows from the cursor to `row`
+    /// (both ends included, `..` skipped), then moves the cursor to `row`.
+    fn mark_to(&mut self, row: usize, select: bool) {
         let row = row.min(self.row_count().saturating_sub(1));
         let (lo, hi) = (self.cursor.min(row), self.cursor.max(row));
         for r in lo..=hi {
             if let Some(Row::Entry(e)) = self.row(r) {
                 let name = e.name.clone();
-                self.selection.insert(name);
+                if select {
+                    self.selection.insert(name);
+                } else {
+                    self.selection.remove(&name);
+                }
             }
         }
         self.set_cursor(row);
@@ -1044,6 +1102,56 @@ mod tests {
         // Up/Down keep selecting the cursor row at the ends, as before.
         tab.move_by(Move::Up, true, list);
         assert_eq!(tab.cursor(), 0);
+    }
+
+    /// Total Commander: `Shift+arrow` from a selected row deselects the
+    /// rows passed, for as long as `Shift` stays down.
+    #[test]
+    fn shift_move_from_selected_row_deselects() {
+        let mut tab = loaded(true);
+        let list = Steps::default();
+        tab.select_all(); // .env b.txt a.txt docs: rows 1..=4
+        assert_eq!(tab.selection_len(), 4);
+        tab.set_cursor(1);
+        tab.move_by(Move::Down, true, list);
+        assert_eq!(tab.cursor(), 2);
+        assert_eq!(tab.selection_len(), 2, "rows 1 and 2 deselected");
+        // Still held: row 2 is now unselected, yet the move keeps
+        // deselecting instead of flipping to select.
+        tab.move_by(Move::Down, true, list);
+        assert_eq!(tab.selection_len(), 1);
+        assert_eq!(tab.cursor(), 3);
+        // Released, then pressed again on an unselected row: selects.
+        tab.end_shift();
+        tab.move_by(Move::Up, true, list);
+        assert_eq!(tab.selection_len(), 3, "rows 2 and 3 selected again");
+        // A move without Shift ends the choice too.
+        tab.move_by(Move::Down, false, list);
+        tab.move_by(Move::Down, true, list); // starts on row 3 (selected)
+        assert_eq!(tab.cursor(), 4);
+        assert_eq!(tab.selection_len(), 1, "rows 3 and 4 deselected");
+    }
+
+    /// Starting on `..` (never selected) selects.
+    #[test]
+    fn shift_move_from_parent_selects() {
+        let mut tab = loaded(false);
+        tab.move_by(Move::Down, true, Steps::default());
+        assert_eq!(tab.selection_len(), 1);
+    }
+
+    #[test]
+    fn dir_file_counts_skip_parent_and_hidden() {
+        assert_eq!(loaded(false).dir_file_counts(), (1, 2));
+        assert_eq!(loaded(true).dir_file_counts(), (1, 3));
+    }
+
+    #[test]
+    fn kinds_and_size_of_names() {
+        let tab = loaded(true);
+        let (kinds, size) = tab.kinds_and_size(&names(&["docs", "a.txt", "b.txt", "gone"]));
+        assert_eq!(kinds, vec![true, false, false, false]);
+        assert_eq!(size, 30);
     }
 
     #[test]
