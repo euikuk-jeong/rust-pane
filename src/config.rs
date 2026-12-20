@@ -56,6 +56,9 @@ pub struct Settings {
     pub show_sidebar: bool,
     /// Default: on for Windows, off for macOS (the sidebar lists volumes).
     pub show_drive_tabs: bool,
+    /// Folder tab bar also with one tab (Total Commander: "Show tab
+    /// header also when there is only one tab"). Default on.
+    pub show_tab_bar_always: bool,
     /// Ask before moving to the trash (permanent delete always asks).
     pub confirm_trash: bool,
     pub zoom: f32,
@@ -150,6 +153,7 @@ impl Default for Settings {
             show_hidden: false,
             show_sidebar: true,
             show_drive_tabs: cfg!(windows),
+            show_tab_bar_always: true,
             confirm_trash: true,
             zoom: 1.0,
             sidebar_width: 200.0,
@@ -239,6 +243,8 @@ pub struct TabSettings {
     pub lock: TabLock,
     /// Folder of a free lock (the tab's name, where double click goes).
     pub lock_path: Option<PathBuf>,
+    /// Name given with "이름 바꾸기/잠금…" (locked tabs only).
+    pub name: Option<String>,
     pub view: ViewMode,
 }
 
@@ -683,6 +689,7 @@ mod tests {
                             sort: SortOrder::default(),
                             lock: TabLock::Free,
                             lock_path: Some(PathBuf::from("/work")),
+                            name: Some("작업".into()),
                             view: ViewMode::Thumbnails,
                         },
                         TabSettings {
@@ -693,6 +700,7 @@ mod tests {
                             },
                             lock: TabLock::Fixed,
                             lock_path: None,
+                            name: None,
                             view: ViewMode::List,
                         },
                     ],

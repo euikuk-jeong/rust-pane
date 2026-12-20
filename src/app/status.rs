@@ -65,6 +65,7 @@ pub struct ViewPrefs {
     pub show_hidden: bool,
     pub show_sidebar: bool,
     pub show_drive_tabs: bool,
+    pub show_tab_bar_always: bool,
     pub confirm_trash: bool,
 }
 
@@ -156,6 +157,7 @@ fn prefs_menu(ui: &mut egui::Ui, prefs: &mut ViewPrefs) -> Option<MenuAction> {
     ui.separator();
     ui.checkbox(&mut prefs.show_sidebar, "사이드바");
     ui.checkbox(&mut prefs.show_drive_tabs, "드라이브 탭");
+    ui.checkbox(&mut prefs.show_tab_bar_always, "탭이 1개여도 탭 바 표시");
     ui.checkbox(&mut prefs.show_hidden, "숨김 파일 표시");
     ui.separator();
     ui.checkbox(&mut prefs.confirm_trash, "휴지통으로 보내기 전에 묻기");
