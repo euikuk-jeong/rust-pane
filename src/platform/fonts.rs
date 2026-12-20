@@ -34,6 +34,12 @@ pub fn ui_candidates() -> Vec<FontCandidate> {
     imp::ui_candidates()
 }
 
+/// Bold fonts for Markdown `**bold**` and headings (F3), Latin first, then
+/// Korean. Missing ones fall back to the regular fonts.
+pub fn bold_candidates() -> Vec<FontCandidate> {
+    imp::bold_candidates()
+}
+
 /// Reads the first existing file of each candidate. Missing or unreadable
 /// files are skipped; an empty result means no CJK font was found.
 pub fn load(candidates: &[FontCandidate]) -> Vec<LoadedFont> {
@@ -83,6 +89,18 @@ mod imp {
         }]
     }
 
+    /// Arial Bold ships with every macOS (SF's bold is an instance of
+    /// a variable font, which egui cannot pick). Hangul bold: Apple SD
+    /// Gothic Neo has no separate bold file, so it stays regular (only
+    /// the strong color marks it).
+    pub fn bold_candidates() -> Vec<FontCandidate> {
+        vec![one(
+            "Bold UI",
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+            0,
+        )]
+    }
+
     pub fn candidates() -> Vec<FontCandidate> {
         vec![
             one(
@@ -122,6 +140,14 @@ mod imp {
         vec![one("System UI", fonts_dir().join("segoeui.ttf"), 0)]
     }
 
+    pub fn bold_candidates() -> Vec<FontCandidate> {
+        let dir = fonts_dir();
+        vec![
+            one("Bold UI", dir.join("segoeuib.ttf"), 0),
+            one("Malgun Gothic Bold", dir.join("malgunbd.ttf"), 0),
+        ]
+    }
+
     pub fn candidates() -> Vec<FontCandidate> {
         let dir = fonts_dir();
         vec![
@@ -138,6 +164,21 @@ mod imp {
 
     pub fn ui_candidates() -> Vec<FontCandidate> {
         Vec::new()
+    }
+
+    pub fn bold_candidates() -> Vec<FontCandidate> {
+        vec![FontCandidate {
+            name: "Noto Sans CJK KR Bold",
+            paths: [
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+                "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+                "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Bold.ttc",
+            ]
+            .iter()
+            .map(Into::into)
+            .collect(),
+            index: 1,
+        }]
     }
 
     /// Linux (dev only): Noto Sans CJK where distributions put it. In the
@@ -170,6 +211,15 @@ mod tests {
         assert!(!c.is_empty());
         assert!(c.iter().all(|c| !c.paths.is_empty()));
         assert!(ui_candidates().iter().all(|c| !c.paths.is_empty()));
+        assert!(!bold_candidates().is_empty());
+    }
+
+    /// Every bold font listed for Windows and macOS is on the CI images
+    /// (Linux dev machines may lack Noto CJK Bold).
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn bold_fonts_exist_on_this_os() {
+        assert_eq!(load(&bold_candidates()).len(), bold_candidates().len());
     }
 
     #[cfg(any(target_os = "macos", windows))]

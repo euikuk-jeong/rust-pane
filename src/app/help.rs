@@ -24,7 +24,10 @@ pub fn sections(is_mac: bool) -> Vec<Section> {
             rows: vec![
                 (k("↑ ↓ PgUp PgDn Home End"), "커서 이동"),
                 (k("← →"), "목록: 옆 열로 · 썸네일: 옆 항목으로"),
-                (k("Enter / 더블클릭"), "폴더 열기 · 파일을 기본 앱으로"),
+                (
+                    k("Enter / 더블클릭"),
+                    "폴더 열기 · 파일을 기본 앱으로 (폴더 바로가기 .lnk는 그 폴더로)",
+                ),
                 (k("Backspace / {A}+↑"), "상위 폴더"),
                 (k("Tab / Shift+Tab"), "다른 pane으로"),
                 (k("{A}+← / {A}+→"), "뒤로 / 앞으로"),
@@ -38,7 +41,8 @@ pub fn sections(is_mac: bool) -> Vec<Section> {
             rows: vec![
                 (k("Space"), "선택 토글"),
                 (k("Insert"), "선택 토글 후 아래로"),
-                (k("Shift+↑/↓, Shift+클릭"), "범위 선택"),
+                (k("Shift+↑/↓"), "범위 선택 (선택된 항목에서 시작하면 해제)"),
+                (k("Shift+클릭"), "범위 선택"),
                 (k("{C}+클릭"), "항목 선택 토글"),
                 (k("{C}+A"), "전체 선택"),
                 (k("Esc / {C}+Shift+A"), "선택 해제"),
@@ -48,7 +52,7 @@ pub fn sections(is_mac: bool) -> Vec<Section> {
         Section {
             title: "파일 작업",
             rows: vec![
-                (k("F3"), "미리보기 (별도 창)"),
+                (k("F3"), "미리보기 (별도 창, Markdown은 서식 · M 원문)"),
                 (k("F4"), "외부 앱으로 열기"),
                 (k("F5 / F6"), "다른 pane으로 복사 / 이동 (확인창)"),
                 (k("F2 / Shift+F6"), "이름 변경 (F2 다시: 선택 범위 바꾸기)"),

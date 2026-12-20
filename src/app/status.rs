@@ -30,6 +30,15 @@ pub struct Search<'a> {
     pub failed: bool,
 }
 
+/// The left zone: folder and file counts with nothing selected, else
+/// the item count and the selection (`count`, formatted size).
+pub fn pane_info(dirs: usize, files: usize, selected: Option<(usize, String)>) -> String {
+    match selected {
+        None => format!("폴더 {dirs}개, 파일 {files}개"),
+        Some((count, size)) => format!("항목 {}개 · 선택 {count}개 ({size})", dirs + files),
+    }
+}
+
 /// The middle message, by priority.
 pub fn message(
     search: Option<Search<'_>>,
@@ -183,6 +192,16 @@ fn prefs_menu(ui: &mut egui::Ui, prefs: &mut ViewPrefs) -> Option<MenuAction> {
 mod tests {
     use super::*;
     use std::io;
+
+    #[test]
+    fn pane_info_splits_folders_and_files_without_selection() {
+        assert_eq!(pane_info(3, 10, None), "폴더 3개, 파일 10개");
+        assert_eq!(pane_info(0, 0, None), "폴더 0개, 파일 0개");
+        assert_eq!(
+            pane_info(3, 10, Some((2, "1.5 KB".into()))),
+            "항목 13개 · 선택 2개 (1.5 KB)"
+        );
+    }
 
     fn err(text: &str) -> Notice {
         Notice {

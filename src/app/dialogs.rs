@@ -351,52 +351,170 @@ fn what(sources: &[PathBuf]) -> String {
 pub struct DeleteConfirm {
     pub mode: Mode,
     pub sources: Vec<PathBuf>,
+    /// Per source (same order): a folder.
+    pub is_dir: Vec<bool>,
+    /// Bytes of the files among the sources (folders not counted).
+    pub files_size: u64,
     pub stamp: Option<PaneStamp>,
     pub just_opened: bool,
 }
 
-/// Trash: the trash button has the focus (Enter). Permanent: a warning,
-/// and the cancel button has the focus, so Enter keeps the files.
+/// The permanent delete button: white on dark red in both themes
+/// (`error_fg` of the dark theme is too light for white text).
+const DANGER_FILL: egui::Color32 = egui::Color32::from_rgb(0xB9, 0x1C, 0x1C);
+
+/// "폴더 1개, 파일 2개 (12 KB)": the size is that of the files only, and
+/// left out when there are no files.
+fn delete_summary(is_dir: &[bool], files_size: u64) -> String {
+    let folders = is_dir.iter().filter(|&&d| d).count();
+    let files = is_dir.len() - folders;
+    let size = format::size(files_size, platform::SIZE_UNIT_BASE);
+    match (folders, files) {
+        (0, f) => format!("파일 {f}개 ({size})"),
+        (d, 0) => format!("폴더 {d}개"),
+        (d, f) => format!("폴더 {d}개, 파일 {f}개 (파일 {size})"),
+    }
+}
+
+/// The question at the top: the name for one item, the count for more.
+fn delete_question(sources: &[PathBuf], forever: bool) -> String {
+    // "항목" ends in a consonant: "을"; a file name may end in either.
+    let what = match sources {
+        [one] => format!(
+            "\"{}\"을(를)",
+            one.file_name().map(name::display).unwrap_or_default()
+        ),
+        many => format!("선택한 {}개 항목을", many.len()),
+    };
+    if forever {
+        format!("{what} 영구 삭제할까요?")
+    } else {
+        format!("{what} 휴지통으로 보낼까요?")
+    }
+}
+
+/// Trash: the trash button has the focus (Enter). Permanent: a framed
+/// warning, a red delete button, and the cancel button has the focus, so
+/// Enter keeps the files. Both list what goes (up to
+/// [`MAX_NAMES_SHOWN`] names, folders ending in a separator) and where.
 pub fn delete_ui(ctx: &egui::Context, d: &mut DeleteConfirm, pal: &Palette) -> Outcome {
     let mut outcome = Outcome::Open;
     let first = std::mem::take(&mut d.just_opened);
     let modal = egui::Modal::new(Id::new("delete-dialog")).show(ctx, |ui| {
-        ui.set_width(380.0);
+        ui.set_width(440.0);
         let forever = d.mode == Mode::Permanent;
         if forever {
-            ui.heading(RichText::new("영구 삭제").color(pal.error_fg));
+            ui.heading(RichText::new("⚠ 영구 삭제").color(pal.error_fg).strong());
         } else {
             ui.heading("휴지통으로 이동");
         }
-        ui.label(what(&d.sources));
-        if forever {
-            ui.label(
-                RichText::new("휴지통을 거치지 않고 바로 지웁니다. 되돌릴 수 없습니다.")
-                    .color(pal.error_fg),
-            );
-        }
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let run_label = if forever {
-                RichText::new("영구 삭제").color(pal.error_fg)
-            } else {
-                RichText::new("휴지통으로 이동")
-            };
-            let run = ui.button(run_label);
-            let cancel = ui.button("취소");
-            if first {
-                if forever {
-                    cancel.request_focus();
-                } else {
-                    run.request_focus();
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(delete_question(&d.sources, forever)).wrap());
+        ui.label(RichText::new(delete_summary(&d.is_dir, d.files_size)).color(pal.weak_fg));
+        let one_folder = platform::shell::same_folder(&d.sources);
+        ui.add_space(4.0);
+        egui::Frame::new()
+            .fill(pal.list_bg)
+            .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+            .corner_radius(4)
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let sep = std::path::MAIN_SEPARATOR;
+                for (i, p) in d.sources.iter().take(MAX_NAMES_SHOWN).enumerate() {
+                    // Items from several folders (a search result list):
+                    // whole paths, so two `x.log` are told apart.
+                    let mut shown = if one_folder {
+                        p.file_name().map(name::display).unwrap_or_default()
+                    } else {
+                        name::display(p.as_os_str())
+                    };
+                    if d.is_dir.get(i).copied().unwrap_or(false) {
+                        shown.push(sep);
+                    }
+                    // One tooltip (the whole path), not also the
+                    // elided label's own one.
+                    ui.add(
+                        egui::Label::new(shown)
+                            .truncate()
+                            .show_tooltip_when_elided(false),
+                    )
+                    .on_hover_text(name::display(p.as_os_str()));
                 }
-            }
-            if run.clicked() {
-                outcome = Outcome::Run;
-            }
-            if cancel.clicked() {
-                outcome = Outcome::Cancel;
-            }
+                let rest = d.sources.len().saturating_sub(MAX_NAMES_SHOWN);
+                if rest > 0 {
+                    ui.label(RichText::new(format!("외 {rest}개")).color(pal.weak_fg));
+                }
+            });
+        let parent = d.sources.first().and_then(|p| p.parent());
+        if !one_folder {
+            ui.label(RichText::new("위치: 여러 폴더").color(pal.weak_fg));
+        } else if let Some(parent) = parent {
+            let at = name::display(parent.as_os_str());
+            ui.add(
+                egui::Label::new(RichText::new(format!("위치: {at}")).color(pal.weak_fg))
+                    .truncate()
+                    .show_tooltip_when_elided(false),
+            )
+            .on_hover_text(at);
+        }
+        if forever {
+            ui.add_space(6.0);
+            egui::Frame::new()
+                .stroke(egui::Stroke::new(1.0_f32, pal.error_fg))
+                .corner_radius(4)
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "휴지통을 거치지 않고 바로 지웁니다. 되돌릴 수 없습니다.",
+                            )
+                            .color(pal.error_fg)
+                            .strong(),
+                        )
+                        .wrap(),
+                    );
+                });
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let hint = if forever {
+                "Enter·Esc = 취소"
+            } else {
+                "Enter = 휴지통으로 이동 · Esc = 취소"
+            };
+            ui.label(RichText::new(hint).color(pal.weak_fg).small());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Right to left: the run button ends up left of cancel.
+                let cancel = ui.button("취소");
+                let run = if forever {
+                    ui.add(
+                        egui::Button::new(
+                            RichText::new("영구 삭제")
+                                .color(egui::Color32::WHITE)
+                                .strong(),
+                        )
+                        .fill(DANGER_FILL),
+                    )
+                } else {
+                    ui.button("휴지통으로 이동")
+                };
+                if first {
+                    if forever {
+                        cancel.request_focus();
+                    } else {
+                        run.request_focus();
+                    }
+                }
+                if run.clicked() {
+                    outcome = Outcome::Run;
+                }
+                if cancel.clicked() {
+                    outcome = Outcome::Cancel;
+                }
+            });
         });
     });
     if outcome == Outcome::Open && modal.should_close() {
@@ -638,7 +756,8 @@ pub struct TrashFailed {
     pub just_opened: bool,
 }
 
-/// Names listed at most in [`trash_failed_ui`]; the rest are counted.
+/// Names listed at most in [`trash_failed_ui`] and [`delete_ui`]; the
+/// rest are counted.
 const MAX_NAMES_SHOWN: usize = 8;
 
 /// The keep button has the focus: Enter keeps the files.
@@ -866,6 +985,23 @@ pub fn job_panel(ui: &mut egui::Ui, tasks: &Tasks, pal: &Palette) -> Vec<PanelAc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delete_texts() {
+        let one = [PathBuf::from("/a/보고서.pdf")];
+        assert_eq!(
+            delete_question(&one, true),
+            "\"보고서.pdf\"을(를) 영구 삭제할까요?"
+        );
+        let two = [PathBuf::from("/a/x"), PathBuf::from("/a/y")];
+        assert_eq!(
+            delete_question(&two, false),
+            "선택한 2개 항목을 휴지통으로 보낼까요?"
+        );
+        assert_eq!(delete_summary(&[true], 0), "폴더 1개");
+        assert!(delete_summary(&[false, false], 2048).starts_with("파일 2개 ("));
+        assert!(delete_summary(&[true, false], 10).starts_with("폴더 1개, 파일 1개 (파일 "));
+    }
 
     fn confirm() -> Confirm {
         Confirm::new(Kind::Copy, vec![PathBuf::from("/a/x")], None, "/b".into())

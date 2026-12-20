@@ -157,6 +157,32 @@ pub fn open_with(app: &Path, paths: &[PathBuf]) -> io::Result<()> {
     }
 }
 
+/// Whether `path` names a Windows shortcut (`.lnk`, case ignored).
+pub fn is_shortcut_name(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+}
+
+/// Windows: the folder a shortcut (`.lnk`) points to, read from the
+/// shortcut itself (`IShellLinkW`: the target is not touched, so a dead
+/// network share does not stall). `None` for a shortcut to a file, to a
+/// shell item with no path (Control Panel, a printer), or one that
+/// cannot be read; such a shortcut is opened as before. Other systems:
+/// `None`.
+pub fn shortcut_folder(path: &Path) -> Option<PathBuf> {
+    if !is_shortcut_name(path) {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        win::shortcut_folder(path)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Sorts apps: the default first, then by name (case ignored), one entry
 /// per bundle path.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
@@ -276,6 +302,53 @@ mod win {
     use windows::core::{Interface, PCSTR, PCWSTR, PSTR, w};
 
     use super::{Done, Picked};
+
+    /// See [`super::shortcut_folder`]. Runs on the calling (UI) thread:
+    /// it reads only the small `.lnk` file.
+    pub fn shortcut_folder(path: &Path) -> Option<PathBuf> {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, WIN32_FIND_DATAW};
+        use windows::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, CoCreateInstance, CoUninitialize, IPersistFile, STGM_READ,
+        };
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+        // S_OK / S_FALSE: this call owns one init to undo; a thread that
+        // is already in another apartment mode (RPC_E_CHANGED_MODE) can
+        // still create the object.
+        let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let read = || -> Option<(PathBuf, u32)> {
+            let link: IShellLinkW =
+                unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.ok()?;
+            let file: IPersistFile = link.cast().ok()?;
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            unsafe { file.Load(PCWSTR(wide.as_ptr()), STGM_READ) }.ok()?;
+            // Long paths: up to the shell's 32767-character limit.
+            let mut buf = vec![0u16; 32768];
+            let mut data = WIN32_FIND_DATAW::default();
+            unsafe { link.GetPath(&mut buf, &mut data, 0) }.ok()?;
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            if len == 0 {
+                return None;
+            }
+            let target = PathBuf::from(OsString::from_wide(&buf[..len]));
+            Some((target, data.dwFileAttributes))
+        };
+        let found = read();
+        if init.is_ok() {
+            unsafe { CoUninitialize() };
+        }
+        let (target, attributes) = found?;
+        // The shortcut stores the target's attributes when made; some
+        // tools leave them 0, then the target itself says.
+        let is_dir = if attributes != 0 {
+            attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+        } else {
+            target.is_dir()
+        };
+        is_dir.then_some(target)
+    }
 
     /// Command ids the shell may use: `FIRST..=LAST`.
     const FIRST: u32 = 1;
@@ -625,6 +698,64 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_names() {
+        assert!(is_shortcut_name(Path::new("C:/x/Docs.lnk")));
+        assert!(is_shortcut_name(Path::new("Docs.LNK")));
+        assert!(!is_shortcut_name(Path::new("lnk")));
+        assert!(!is_shortcut_name(Path::new("a.lnk.txt")));
+        assert!(!is_shortcut_name(Path::new("a.url")));
+    }
+
+    /// A file that only looks like a shortcut is not a folder link (on
+    /// Windows the shell cannot read it; elsewhere there are none).
+    #[test]
+    fn broken_shortcut_is_not_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fake.lnk");
+        std::fs::write(&fake, b"not a shell link").unwrap();
+        assert_eq!(shortcut_folder(&fake), None);
+        assert_eq!(shortcut_folder(&dir.path().join("missing.lnk")), None);
+        assert_eq!(shortcut_folder(dir.path()), None, "not a .lnk name");
+    }
+
+    /// Real shortcuts made with the shell: one to a folder (with a Korean
+    /// name) gives the folder, one to a file gives `None`.
+    #[cfg(windows)]
+    #[test]
+    fn real_shortcuts() {
+        use windows::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+            IPersistFile,
+        };
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+        use windows::core::{HSTRING, Interface};
+
+        fn make(target: &Path, link: &Path) {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                let sl: IShellLinkW =
+                    CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+                sl.SetPath(&HSTRING::from(target.as_os_str())).unwrap();
+                let file: IPersistFile = sl.cast().unwrap();
+                file.Save(&HSTRING::from(link.as_os_str()), true).unwrap();
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("대상 폴더");
+        std::fs::create_dir(&folder).unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let to_folder = dir.path().join("폴더.lnk");
+        let to_file = dir.path().join("file.lnk");
+        make(&folder, &to_folder);
+        make(&file, &to_file);
+        let got = shortcut_folder(&to_folder).expect("folder shortcut");
+        assert!(crate::platform::same_entry(&got, &folder), "{got:?}");
+        assert_eq!(shortcut_folder(&to_file), None);
+    }
 
     #[test]
     fn same_folder_needs_one_parent() {

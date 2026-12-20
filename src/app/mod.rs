@@ -19,6 +19,7 @@ mod keys;
 mod layers;
 mod layout;
 mod loader;
+mod markdown;
 mod multi_rename;
 pub mod pane;
 mod path_bar;
@@ -1500,6 +1501,12 @@ impl RustPaneApp {
     fn enter(&mut self, ctx: &egui::Context, p: usize) {
         let tab = self.panes[p].tab();
         if let Some(file) = tab.cursor_file() {
+            // A Windows shortcut to a folder: go there in this pane, as
+            // Total Commander does (the shell would open Explorer).
+            if let Some(folder) = platform::shell::shortcut_folder(&file) {
+                self.go(ctx, p, folder, None);
+                return;
+            }
             self.open_file(ctx, file);
         } else if let Some((path, focus)) = tab.enter_target() {
             self.go(ctx, p, path, focus);
@@ -1540,6 +1547,13 @@ impl RustPaneApp {
 
     /// Keys for the list (and quick search on it).
     fn handle_input(&mut self, ctx: &egui::Context, clip: keys::ClipFrame) {
+        // `Shift` up: every tab chooses select/deselect again at its next
+        // `Shift+arrow` (a pane switched to while `Shift` was down too).
+        if !ctx.input(|i| i.modifiers.shift) {
+            for pane in &mut self.panes {
+                pane.tabs.iter_mut().for_each(TabState::end_shift);
+            }
+        }
         // A focused text field owns the keyboard.
         if ctx.memory(|m| m.focused().is_some()) {
             return;
@@ -1897,9 +1911,12 @@ impl RustPaneApp {
             self.submit_delete(mode, sources, stamp);
             return;
         }
+        let (is_dir, files_size) = tab.kinds_and_size(&names);
         self.delete = Some(DeleteConfirm {
             mode,
             sources,
+            is_dir,
+            files_size,
             stamp,
             just_opened: true,
         });
@@ -3213,11 +3230,12 @@ impl RustPaneApp {
     /// jobs area was clicked.
     fn status_bar(&self, ui: &mut egui::Ui, pal: &Palette) -> (ViewPrefs, status::StatusOutput) {
         let tab = self.panes[self.active].tab();
-        let mut info = format!("항목 {}개", tab.entry_count());
-        if tab.selection_len() > 0 {
+        let (dirs, files) = tab.dir_file_counts();
+        let selected = (tab.selection_len() > 0).then(|| {
             let size = format::size(tab.selection_size(), platform::SIZE_UNIT_BASE);
-            info.push_str(&format!(" · 선택 {}개 ({size})", tab.selection_len()));
-        }
+            (tab.selection_len(), size)
+        });
+        let info = status::pane_info(dirs, files, selected);
         let qs = &self.quick_search;
         let text = qs.text();
         let search = (qs.is_active() || qs.failed).then(|| status::Search {
@@ -3860,6 +3878,8 @@ mod tests {
         let mut d = dialogs::DeleteConfirm {
             mode,
             sources: vec![PathBuf::from("a.txt")],
+            is_dir: vec![false],
+            files_size: 1,
             stamp: None,
             just_opened: true,
         };
