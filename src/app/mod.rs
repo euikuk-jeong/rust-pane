@@ -89,6 +89,11 @@ use view::{DragFiles, PaneOutput, RenameEvent};
 const IS_MAC: bool = cfg!(target_os = "macos");
 /// Second re-read after a Windows shell menu command.
 const SHELL_REFRESH_DELAY: Duration = Duration::from_millis(1500);
+/// After a Windows shell menu, how long and how often to give egui its
+/// pointer position back (E2E retest 4: a nudge sent 100 ms or more after
+/// the menu closed worked 20/20).
+const POINTER_NUDGE_FOR: Duration = Duration::from_millis(1500);
+const POINTER_NUDGE_EVERY: Duration = Duration::from_millis(100);
 const IS_WINDOWS: bool = cfg!(windows);
 /// Path bar suggestions shown at most.
 const MAX_COMPLETIONS: usize = 50;
@@ -177,6 +182,9 @@ pub struct RustPaneApp {
     shell_refresh_at: Option<Instant>,
     /// The Windows shell menu that is up (its outcome comes later).
     shell_pending: Option<ShellPending>,
+    /// After the shell menu: until when to give egui its pointer position
+    /// back, and when to look next (see [`Self::pointer_nudge`]).
+    pointer_nudge: Option<(Instant, Instant)>,
     /// Properties window.
     properties: Option<Properties>,
     /// `F3` windows, each its own OS window.
@@ -333,6 +341,7 @@ impl RustPaneApp {
             hwnd: None,
             shell_refresh_at: None,
             shell_pending: None,
+            pointer_nudge: None,
             properties: None,
             previews: Vec::new(),
             external_ask: None,
@@ -2131,6 +2140,34 @@ impl RustPaneApp {
         self.shell_pending = Some(ShellPending { pane: p, names, rx });
     }
 
+    /// After the Windows shell menu: while egui has no pointer position,
+    /// asks the OS for mouse moves again, every [`POINTER_NUDGE_EVERY`]
+    /// until [`POINTER_NUDGE_FOR`] has passed. A nudge sent while the
+    /// closing menu still takes the mouse is undone by a "mouse left"
+    /// (E2E retests 2-4); looking again instead of guessing a delay works
+    /// whatever the fade takes. It does not stop when the position is
+    /// back: a late "mouse left" can still take it away.
+    fn pointer_nudge(&mut self, ctx: &egui::Context) {
+        let Some((until, next)) = self.pointer_nudge else {
+            return;
+        };
+        let now = Instant::now();
+        if now >= until {
+            self.pointer_nudge = None;
+            return;
+        }
+        let mut next = next;
+        if now >= next {
+            let known = ctx.input(|i| i.pointer.latest_pos().is_some());
+            if let (false, Some(hwnd)) = (known, self.hwnd) {
+                platform::shell::nudge_pointer(hwnd);
+            }
+            next = now + POINTER_NUDGE_EVERY;
+        }
+        self.pointer_nudge = Some((until, next));
+        ctx.request_repaint_after(next.saturating_duration_since(now));
+    }
+
     /// The outcome of the shell menu, once it is there. A command that ran
     /// may have changed both panes' folders: both are re-read.
     fn shell_menu_done(&mut self, ctx: &egui::Context) {
@@ -2148,6 +2185,8 @@ impl RustPaneApp {
         let Some(ShellPending { pane: p, names, .. }) = self.shell_pending.take() else {
             return;
         };
+        let now = Instant::now();
+        self.pointer_nudge = Some((now + POINTER_NUDGE_FOR, now));
         match out {
             Ok(Picked::Nothing) => {}
             Ok(Picked::Ran) => {
@@ -3442,6 +3481,7 @@ impl eframe::App for RustPaneApp {
             ctx.request_repaint_after(wait);
         }
         self.shell_menu_done(ctx);
+        self.pointer_nudge(ctx);
         if let Some(at) = self.shell_refresh_at {
             let now = Instant::now();
             if now >= at {
