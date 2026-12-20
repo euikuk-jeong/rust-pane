@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use eframe::egui::{self, Id, Key, Modifiers, RichText};
 
 use super::path_bar;
+use super::tabs::LockKind;
 use super::tasks::{self, PaneStamp, Tasks};
 use super::theme::Palette;
 use crate::filesystem::external::Launch;
@@ -20,6 +21,7 @@ use crate::platform::names::check_name;
 
 pub const CONFIRM_FIELD: &str = "confirm-target";
 pub const NEW_FOLDER_FIELD: &str = "new-folder-name";
+pub const TAB_NAME_FIELD: &str = "tab-name";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -432,6 +434,57 @@ pub fn close_tab_ui(ctx: &egui::Context, a: &mut CloseTabAsk) -> Outcome {
                 outcome = Outcome::Run;
             }
             if cancel.clicked() {
+                outcome = Outcome::Cancel;
+            }
+        });
+    });
+    if outcome == Outcome::Open && modal.should_close() {
+        outcome = Outcome::Cancel;
+    }
+    outcome
+}
+
+/// Tab menu "이름 바꾸기/잠금…": a name and a lock for the tab (Total
+/// Commander locks a tab it renames).
+#[derive(Debug, Clone)]
+pub struct RenameLockAsk {
+    pub pane: usize,
+    /// Tab id (it may move while the dialog is open).
+    pub tab: u64,
+    pub text: String,
+    /// `Fixed` or `Free`.
+    pub lock: LockKind,
+    pub just_opened: bool,
+}
+
+/// `Enter` applies. An empty name goes back to the folder name.
+pub fn rename_lock_ui(ctx: &egui::Context, a: &mut RenameLockAsk, pal: &Palette) -> Outcome {
+    let field_id = Id::new(TAB_NAME_FIELD);
+    let mut outcome = Outcome::Open;
+    let modal = egui::Modal::new(Id::new("rename-lock-dialog")).show(ctx, |ui| {
+        ui.set_width(340.0);
+        ui.heading("탭 이름 바꾸기/잠금");
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            outcome = Outcome::Run;
+        }
+        ui.label("탭 이름");
+        let output = egui::TextEdit::singleline(&mut a.text)
+            .id(field_id)
+            .desired_width(f32::INFINITY)
+            .show(ui);
+        if std::mem::take(&mut a.just_opened) {
+            path_bar::focus_select_all(ui.ctx(), &output, field_id, &a.text);
+        }
+        ui.label(RichText::new("비우면 폴더 이름으로 돌아갑니다.").color(pal.weak_fg));
+        ui.add_space(4.0);
+        ui.radio_value(&mut a.lock, LockKind::Fixed, "잠금 (다른 폴더는 새 탭으로)");
+        ui.radio_value(&mut a.lock, LockKind::Free, "잠금 (경로 변경 허용)");
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.button("확인").clicked() {
+                outcome = Outcome::Run;
+            }
+            if ui.button("취소").clicked() {
                 outcome = Outcome::Cancel;
             }
         });

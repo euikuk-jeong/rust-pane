@@ -66,7 +66,7 @@ use clipboard::FileClip;
 use context_menu::{Command, ContextMenu, Facts, MenuEvent, Target as MenuTarget};
 use dialogs::{
     CloseTabAsk, Confirm, ConflictOutcome, DeleteConfirm, ExternalAsk, ImportAsk, NewFolder,
-    Outcome, PanelAction, TrashFailed,
+    Outcome, PanelAction, RenameLockAsk, TrashFailed,
 };
 use history::History;
 use jobs::{JobResult, Jobs};
@@ -176,6 +176,8 @@ pub struct RustPaneApp {
     delete: Option<DeleteConfirm>,
     /// "Close the locked tab?"
     close_tab_ask: Option<CloseTabAsk>,
+    /// Tab menu "이름 바꾸기/잠금…".
+    rename_lock_ask: Option<RenameLockAsk>,
     /// Right-click (or `Shift+F10`) menu of a pane's list.
     context_menu: Option<ContextMenu>,
     /// The main window's Windows `HWND`, for the shell menu (set every
@@ -219,6 +221,7 @@ pub struct RustPaneApp {
     theme: Theme,
     show_sidebar: bool,
     show_drive_tabs: bool,
+    show_tab_bar_always: bool,
     confirm_trash: bool,
     sidebar_width: f32,
     split: f32,
@@ -340,6 +343,7 @@ impl RustPaneApp {
             conflict_apply_rest: false,
             delete: None,
             close_tab_ask: None,
+            rename_lock_ask: None,
             context_menu: None,
             hwnd: None,
             shell_refresh_at: None,
@@ -362,6 +366,7 @@ impl RustPaneApp {
             theme: s.theme,
             show_sidebar: s.show_sidebar,
             show_drive_tabs: s.show_drive_tabs,
+            show_tab_bar_always: s.show_tab_bar_always,
             confirm_trash: s.confirm_trash,
             sidebar_width: s.sidebar_width,
             split: s.split,
@@ -397,6 +402,7 @@ impl RustPaneApp {
             show_hidden: self.show_hidden,
             show_sidebar: self.show_sidebar,
             show_drive_tabs: self.show_drive_tabs,
+            show_tab_bar_always: self.show_tab_bar_always,
             confirm_trash: self.confirm_trash,
             zoom: self.zoom,
             sidebar_width: self.sidebar_width,
@@ -525,6 +531,7 @@ impl RustPaneApp {
             show_hidden: self.show_hidden,
             show_sidebar: self.show_sidebar,
             show_drive_tabs: self.show_drive_tabs,
+            show_tab_bar_always: self.show_tab_bar_always,
             confirm_trash: self.confirm_trash,
         }
     }
@@ -539,6 +546,7 @@ impl RustPaneApp {
         }
         self.show_sidebar = prefs.show_sidebar;
         self.show_drive_tabs = prefs.show_drive_tabs;
+        self.show_tab_bar_always = prefs.show_tab_bar_always;
         self.confirm_trash = prefs.confirm_trash;
     }
 
@@ -728,6 +736,26 @@ impl RustPaneApp {
         }
     }
 
+    fn rename_lock_dialog(&mut self, ctx: &egui::Context, pal: &Palette) {
+        let Some(ask) = self.rename_lock_ask.as_mut() else {
+            return;
+        };
+        let outcome = dialogs::rename_lock_ui(ctx, ask, pal);
+        if outcome == Outcome::Open {
+            return;
+        }
+        let Some(ask) = self.rename_lock_ask.take() else {
+            return;
+        };
+        ctx.memory_mut(|m| m.surrender_focus(egui::Id::new(dialogs::TAB_NAME_FIELD)));
+        if outcome == Outcome::Run {
+            // The tab may be gone or moved since the dialog opened.
+            if let Some(index) = self.panes[ask.pane].index_of(ask.tab) {
+                self.panes[ask.pane].rename_lock(index, &ask.text, ask.lock);
+            }
+        }
+    }
+
     /// win `Ctrl+↑`, mac `Cmd+Enter`, middle click on a row: the cursor
     /// folder (else the current one) in a new tab.
     fn open_in_new_tab(&mut self, ctx: &egui::Context, pane: usize) {
@@ -769,6 +797,35 @@ impl RustPaneApp {
                         self.panes[1 - p].add_tab(copy);
                     }
                 }
+                TabEvent::Duplicate(i) => {
+                    if i < self.panes[p].tabs.len() {
+                        self.leave_tab(ctx, p);
+                        self.panes[p].duplicate_tab(i);
+                        self.show_tab(ctx, p);
+                    }
+                }
+                TabEvent::RenameLock(i) => {
+                    if let Some(tab) = self.panes[p].tabs.get(i) {
+                        let lock = match LockKind::of(&tab.lock) {
+                            LockKind::None => LockKind::Fixed,
+                            kind => kind,
+                        };
+                        self.rename_lock_ask = Some(RenameLockAsk {
+                            pane: p,
+                            tab: tab.id,
+                            text: tab.title(),
+                            lock,
+                            just_opened: true,
+                        });
+                    }
+                }
+                TabEvent::CloseAll => {
+                    // The active tab stays: no tab switch.
+                    self.panes[p].close_all();
+                }
+                TabEvent::CloseDuplicates => {
+                    self.panes[p].close_duplicates();
+                }
                 TabEvent::GoHome(i) => {
                     self.activate_tab(ctx, p, i);
                     if let Lock::Free { home } = self.panes[p].tab().lock.clone() {
@@ -784,13 +841,15 @@ impl RustPaneApp {
     /// What the tab bar of `pane` shows, if it shows.
     fn tab_infos(&self, pane: usize) -> Option<Vec<TabInfo>> {
         let p = &self.panes[pane];
-        p.shows_tab_bar().then(|| {
+        p.shows_tab_bar(self.show_tab_bar_always).then(|| {
             p.tabs
                 .iter()
                 .map(|t| TabInfo {
                     title: t.title(),
                     tooltip: name::display(t.path.as_os_str()),
                     lock: LockKind::of(&t.lock),
+                    results: t.results.is_some(),
+                    alone: p.tabs.len() == 1,
                 })
                 .collect()
         })
@@ -1459,6 +1518,7 @@ impl RustPaneApp {
                 || self.new_folder.is_some()
                 || self.delete.is_some()
                 || self.close_tab_ask.is_some()
+                || self.rename_lock_ask.is_some()
                 || self.properties.is_some()
                 || self.external_ask.is_some()
                 || self.import_ask.is_some()
@@ -2889,6 +2949,7 @@ impl RustPaneApp {
                 show_hidden: s.show_hidden,
                 show_sidebar: s.show_sidebar,
                 show_drive_tabs: s.show_drive_tabs,
+                show_tab_bar_always: s.show_tab_bar_always,
                 confirm_trash: s.confirm_trash,
             },
         );
@@ -3350,6 +3411,11 @@ fn restore_pane(saved: Option<&PaneSettings>, start: &Path) -> Pane {
                 // just a tab.
                 _ => Lock::None,
             };
+            // Only a locked tab keeps a given name.
+            tab.name = t
+                .name
+                .clone()
+                .filter(|n| tab.lock.is_locked() && !n.trim().is_empty());
             tab
         })
         .collect();
@@ -3375,6 +3441,7 @@ fn tab_settings(t: &TabState) -> TabSettings {
         sort: t.sort,
         lock,
         lock_path,
+        name: t.name.clone(),
         view: t.view,
     }
 }
@@ -3538,6 +3605,7 @@ impl eframe::App for RustPaneApp {
         self.new_folder_dialog(ctx, &pal);
         self.delete_dialog(ctx, &pal);
         self.close_tab_dialog(ctx);
+        self.rename_lock_dialog(ctx, &pal);
         self.external_dialog(ctx);
         self.import_dialog(ctx, &pal);
         if self
@@ -3639,6 +3707,7 @@ mod tests {
         pane.open_tab(abs("/c"), Default::default());
         pane.set_lock(1, LockKind::Fixed);
         pane.set_lock(2, LockKind::Free);
+        pane.rename_lock(2, "작업", LockKind::Free);
         pane.tabs[2].path = abs("/c/deeper");
         pane.active = 1;
         let saved = PaneSettings {
@@ -3650,10 +3719,10 @@ mod tests {
 
         let back = restore_pane(Some(&saved), start);
 
-        let summary = |p: &Pane| -> Vec<(PathBuf, Lock)> {
+        let summary = |p: &Pane| -> Vec<(PathBuf, Lock, Option<String>)> {
             p.tabs
                 .iter()
-                .map(|t| (t.path.clone(), t.lock.clone()))
+                .map(|t| (t.path.clone(), t.lock.clone(), t.name.clone()))
                 .collect()
         };
         assert_eq!(summary(&back), summary(&pane));
@@ -3694,6 +3763,30 @@ mod tests {
         assert_eq!(p.tabs[0].path, start);
         assert_eq!(p.tabs[0].lock, Lock::None);
         assert_eq!(p.active, 1);
+
+        // A name on an unlocked tab (hand-edited file), or a blank one:
+        // not kept.
+        let named = PaneSettings {
+            tabs: vec![
+                TabSettings {
+                    path: Some(abs("/x")),
+                    name: Some("이름".into()),
+                    ..TabSettings::default()
+                },
+                TabSettings {
+                    path: Some(abs("/y")),
+                    lock: TabLock::Fixed,
+                    name: Some("  ".into()),
+                    ..TabSettings::default()
+                },
+            ],
+            ..PaneSettings::default()
+        };
+        let p = restore_pane(Some(&named), start);
+        assert_eq!(
+            (p.tabs[0].name.clone(), p.tabs[1].name.clone()),
+            (None, None)
+        );
     }
 
     /// Clicks on the tab bar: a tab activates it, its middle click closes
@@ -3708,6 +3801,8 @@ mod tests {
                 title: t.to_string(),
                 tooltip: format!("/{t}"),
                 lock: LockKind::None,
+                results: false,
+                alone: false,
             })
             .collect();
         let frame = |events: Vec<egui::Event>| {

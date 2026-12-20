@@ -180,14 +180,15 @@ pub fn pane_ui(
         .inner_margin(4.0)
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
+            // Drive buttons, then the folder tabs, then the path bar.
+            if let Some(drives) = drives {
+                drive_tabs(ui, drives, &tab.path, &mut out);
+            }
             if let Some((infos, active_tab)) = tabs {
                 out.tab_events = tab_bar::tab_bar(ui, id, infos, active_tab, pal);
                 if !out.tab_events.is_empty() {
                     out.interacted = true;
                 }
-            }
-            if let Some(drives) = drives {
-                drive_tabs(ui, drives, &tab.path, &mut out);
             }
             let (events, rect) = path_bar::path_bar(ui, id, &tab.path, edit, active, pal);
             if events.contains(&PathBarEvent::Activated) {

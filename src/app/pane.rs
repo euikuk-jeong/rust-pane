@@ -65,6 +65,9 @@ pub struct TabState {
     pub path: PathBuf,
     pub sort: SortOrder,
     pub lock: Lock,
+    /// Name given with "이름 바꾸기/잠금…"; only a locked tab has one
+    /// (unlocking drops it, as in Total Commander).
+    pub name: Option<String>,
     /// Details, list or thumbnails; saved with the tab.
     pub view: ViewMode,
     pub load: LoadState,
@@ -111,6 +114,7 @@ impl TabState {
             path,
             sort: SortOrder::default(),
             lock: Lock::None,
+            name: None,
             view: ViewMode::Details,
             load: LoadState::Loading,
             generation: 0,
@@ -177,8 +181,18 @@ impl TabState {
         }
     }
 
-    /// Tab label: folder name, or the whole path for a root (`C:\`, `/`).
+    /// Tab label: the given name, else the folder name (the whole path
+    /// for a root: `C:\`, `/`).
     pub fn title(&self) -> String {
+        if let Some(name) = &self.name {
+            return name.clone();
+        }
+        self.default_title()
+    }
+
+    /// Label without a given name: what "이름 바꾸기/잠금…" goes back to
+    /// when the name field is left empty.
+    pub fn default_title(&self) -> String {
         if let Some(searched) = &self.results {
             return format!("검색: {searched}");
         }

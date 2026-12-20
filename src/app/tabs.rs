@@ -120,9 +120,81 @@ impl Pane {
         tab.lock == Lock::Fixed && tab.path != path
     }
 
-    /// The tab bar shows with more than one tab, or a locked one.
-    pub fn shows_tab_bar(&self) -> bool {
-        self.tabs.len() > 1 || self.tabs.iter().any(|t| t.lock.is_locked())
+    /// The tab bar shows always when `always` (⚙ "탭이 1개여도 탭 바
+    /// 표시"), else with more than one tab or a locked one.
+    pub fn shows_tab_bar(&self, always: bool) -> bool {
+        always || self.tabs.len() > 1 || self.tabs.iter().any(|t| t.lock.is_locked())
+    }
+
+    /// "이 탭 복제": a copy of tab `index` (folder, sort, view; no lock or
+    /// name) right of it, made active. Not listed yet.
+    pub fn duplicate_tab(&mut self, index: usize) -> Option<usize> {
+        let tab = self.tabs.get(index)?;
+        // The menu entry is off for result lists: a copy would list the
+        // folder instead.
+        if tab.results.is_some() {
+            return None;
+        }
+        let mut copy = copy_of(tab);
+        copy.view = self.tabs[index].view;
+        let at = index + 1;
+        self.tabs.insert(at, copy);
+        self.active = at;
+        Some(at)
+    }
+
+    /// "이름 바꾸기/잠금…": locks tab `index` with `kind` (not `None`) and
+    /// names it. An empty name or the folder name means no given name.
+    pub fn rename_lock(&mut self, index: usize, name: &str, kind: LockKind) {
+        if kind == LockKind::None {
+            return;
+        }
+        let Some(before) = self.tabs.get(index).map(TabState::default_title) else {
+            return;
+        };
+        self.set_lock(index, kind);
+        let tab = &mut self.tabs[index];
+        // The dialog starts with the label: a free lock's folder name is
+        // not a given name after a switch to the fixed lock.
+        let name = name.trim();
+        let plain = name.is_empty() || name == before || name == tab.default_title();
+        tab.name = (!plain).then(|| name.to_owned());
+    }
+
+    /// "모든 탭 닫기": every tab that is not locked, but the active one
+    /// stays (a pane keeps one tab). False: nothing closed.
+    pub fn close_all(&mut self) -> bool {
+        let before = self.tabs.len();
+        self.close_others(self.active);
+        self.tabs.len() != before
+    }
+
+    /// "중복 탭 닫기": of the tabs showing the same folder, keeps the
+    /// locked ones and the active one, else the leftmost. Search result
+    /// tabs are never duplicates. The active tab stays. Returns the number
+    /// closed.
+    pub fn close_duplicates(&mut self) -> usize {
+        let active_id = self.tab().id;
+        let mut drop = Vec::new();
+        for (i, t) in self.tabs.iter().enumerate() {
+            if t.results.is_some() || t.lock.is_locked() || t.id == active_id {
+                continue;
+            }
+            let kept_twin = self.tabs.iter().enumerate().any(|(j, o)| {
+                j != i
+                    && o.results.is_none()
+                    && o.path == t.path
+                    && (o.lock.is_locked() || o.id == active_id || (j < i && !drop.contains(&j)))
+            });
+            if kept_twin {
+                drop.push(i);
+            }
+        }
+        for &i in drop.iter().rev() {
+            self.tabs.remove(i);
+        }
+        self.active = self.index_of(active_id).unwrap_or(0);
+        drop.len()
     }
 
     /// Sets the lock of tab `index`; a new free lock takes the tab's
@@ -134,6 +206,9 @@ impl Pane {
         };
         if LockKind::of(&tab.lock) == kind {
             return;
+        }
+        if kind == LockKind::None {
+            tab.name = None;
         }
         tab.lock = match kind {
             LockKind::None => Lock::None,
@@ -163,7 +238,8 @@ impl LockKind {
     }
 }
 
-/// "Copy to the other pane": same folder and sort, no lock.
+/// "Copy to the other pane", "이 탭 복제": same folder and sort, no lock
+/// or name.
 pub fn copy_of(tab: &TabState) -> TabState {
     let mut copy = TabState::new(tab.path.clone());
     copy.sort = tab.sort;
@@ -174,6 +250,7 @@ pub fn copy_of(tab: &TabState) -> TabState {
 mod tests {
     use super::*;
     use crate::app::history::History;
+    use crate::config::ViewMode;
 
     fn pane(paths: &[&str], active: usize) -> Pane {
         let tabs = paths.iter().map(|p| TabState::new(p.into())).collect();
@@ -321,12 +398,135 @@ mod tests {
     #[test]
     fn tab_bar_with_two_tabs_or_a_lock() {
         let mut p = pane(&["/a"], 0);
-        assert!(!p.shows_tab_bar());
+        assert!(!p.shows_tab_bar(false));
+        assert!(p.shows_tab_bar(true), "⚙ option: also with one tab");
         p.set_lock(0, LockKind::Fixed);
-        assert!(p.shows_tab_bar());
+        assert!(p.shows_tab_bar(false));
         p.set_lock(0, LockKind::None);
         p.open_tab("/b".into(), SortOrder::default());
-        assert!(p.shows_tab_bar());
+        assert!(p.shows_tab_bar(false));
+    }
+
+    #[test]
+    fn duplicate_goes_right_of_its_tab_and_is_active() {
+        let mut p = pane(&["/a", "/b", "/c"], 2);
+        p.set_lock(0, LockKind::Fixed);
+        p.tabs[0].view = ViewMode::List;
+        p.tabs[0].sort.descending = true;
+        assert_eq!(p.duplicate_tab(0), Some(1));
+        assert_eq!(paths(&p), ["/a", "/a", "/b", "/c"]);
+        assert_eq!(p.active, 1);
+        let d = p.tab();
+        assert_eq!(
+            (d.lock.clone(), d.view, d.sort.descending),
+            (Lock::None, ViewMode::List, true)
+        );
+        assert!(d.unlisted());
+        assert_eq!(p.duplicate_tab(9), None);
+        assert_eq!(p.tabs.len(), 4);
+    }
+
+    #[test]
+    fn rename_lock_names_and_locks() {
+        let mut p = pane(&["/home/u/work", "/b"], 0);
+        p.rename_lock(0, "  프로젝트 ", LockKind::Fixed);
+        assert_eq!(p.tabs[0].lock, Lock::Fixed);
+        assert_eq!(p.tabs[0].title(), "프로젝트");
+        // Free lock: the name stays while the folder changes.
+        p.rename_lock(0, "프로젝트", LockKind::Free);
+        p.tabs[0].path = "/tmp".into();
+        assert_eq!(p.tabs[0].title(), "프로젝트");
+        // Empty or the folder name: no given name.
+        p.rename_lock(0, "", LockKind::Free);
+        assert_eq!(
+            (p.tabs[0].name.clone(), p.tabs[0].title()),
+            (None, "work".into())
+        );
+        p.rename_lock(0, "work", LockKind::Free);
+        assert_eq!(p.tabs[0].name, None);
+        // `None` is not a choice of the dialog: nothing changes.
+        p.rename_lock(1, "x", LockKind::None);
+        assert_eq!(
+            (p.tabs[1].lock.clone(), p.tabs[1].name.clone()),
+            (Lock::None, None)
+        );
+        // Out of range: ignored.
+        p.rename_lock(9, "x", LockKind::Fixed);
+    }
+
+    /// Review finding: the dialog's prefilled free-lock label became a
+    /// given name on a switch to the fixed lock.
+    #[test]
+    fn free_lock_label_is_not_a_name_after_switch() {
+        let mut p = pane(&["/work"], 0);
+        p.set_lock(0, LockKind::Free);
+        p.tab_mut().path = "/work/sub".into();
+        let shown = p.tab().title();
+        assert_eq!(shown, "work");
+        p.rename_lock(0, &shown, LockKind::Fixed);
+        assert_eq!(p.tab().name, None);
+        assert_eq!(p.tab().title(), "sub");
+    }
+
+    #[test]
+    fn result_list_is_not_duplicated() {
+        let mut p = pane(&["/a"], 0);
+        p.tabs[0].results = Some("*.txt".into());
+        assert_eq!(p.duplicate_tab(0), None);
+        assert_eq!(p.tabs.len(), 1);
+    }
+
+    #[test]
+    fn unlocking_drops_the_name() {
+        let mut p = pane(&["/a"], 0);
+        p.rename_lock(0, "이름", LockKind::Fixed);
+        p.set_lock(0, LockKind::Free);
+        assert_eq!(p.tab().title(), "이름", "another lock keeps it");
+        p.set_lock(0, LockKind::None);
+        assert_eq!(p.tab().name, None);
+        assert_eq!(p.tab().title(), "a");
+    }
+
+    #[test]
+    fn close_all_keeps_active_and_locked() {
+        let mut p = pane(&["/a", "/b", "/c", "/d"], 2);
+        p.set_lock(0, LockKind::Free);
+        assert!(p.close_all());
+        assert_eq!(paths(&p), ["/a", "/c"]);
+        assert_eq!(p.tab().path.to_str(), Some("/c"));
+        assert!(!p.close_all(), "nothing left to close");
+        let mut one = pane(&["/a"], 0);
+        assert!(!one.close_all());
+        assert_eq!(one.tabs.len(), 1);
+    }
+
+    #[test]
+    fn close_duplicates_keeps_leftmost_active_and_locked() {
+        let mut p = pane(&["/a", "/b", "/a", "/a", "/b", "/c"], 3);
+        // `/a`: the active one (index 3) is the one kept; `/b`: the
+        // leftmost.
+        assert_eq!(p.close_duplicates(), 3);
+        assert_eq!(paths(&p), ["/b", "/a", "/c"]);
+        assert_eq!(p.active, 1);
+
+        let mut p = pane(&["/a", "/a", "/a"], 0);
+        p.set_lock(2, LockKind::Fixed);
+        assert_eq!(p.close_duplicates(), 1);
+        assert_eq!(paths(&p), ["/a", "/a"]);
+        assert_eq!(p.tabs[1].lock, Lock::Fixed);
+        assert_eq!(p.active, 0);
+
+        let mut p = pane(&["/a", "/b"], 1);
+        assert_eq!(p.close_duplicates(), 0);
+        assert_eq!(p.active, 1);
+    }
+
+    #[test]
+    fn search_results_are_never_duplicates() {
+        let mut p = pane(&["/a", "/a"], 0);
+        p.tabs[1].results = Some("*.txt".into());
+        assert_eq!(p.close_duplicates(), 0);
+        assert_eq!(p.tabs.len(), 2);
     }
 
     #[test]

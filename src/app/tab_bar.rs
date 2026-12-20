@@ -25,6 +25,11 @@ pub struct TabInfo {
     /// Full path of the folder shown.
     pub tooltip: String,
     pub lock: LockKind,
+    /// A search result list: "이 탭 복제" is off (a copy would list the
+    /// folder, not the results).
+    pub results: bool,
+    /// The pane's only tab: no `×`, close entries off.
+    pub alone: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +46,14 @@ pub enum TabEvent {
     SetLock(usize, LockKind),
     CloseOthers(usize),
     CopyToOther(usize),
+    /// "이 탭 복제".
+    Duplicate(usize),
+    /// "이름 바꾸기/잠금…": the app asks for the name.
+    RenameLock(usize),
+    /// "모든 탭 닫기" (the active tab and locked ones stay).
+    CloseAll,
+    /// "중복 탭 닫기".
+    CloseDuplicates,
     /// Double click on a free-locked tab: back to its locked folder.
     GoHome(usize),
 }
@@ -176,7 +189,7 @@ fn one_tab(
     }
     // `×` on the active and the hovered tab, never on a locked one.
     let close_size = height * 0.6;
-    let show_close = (is_active || hovered) && info.lock == LockKind::None;
+    let show_close = (is_active || hovered) && info.lock == LockKind::None && !info.alone;
     let mut right = rect.right() - 6.0;
     let mut close_clicked = false;
     if show_close {
@@ -245,38 +258,70 @@ fn one_tab(
     }
 
     let resp = resp.on_hover_text(&info.tooltip);
-    resp.context_menu(|ui| {
-        let mut lock = info.lock;
-        for (kind, label) in [
-            (LockKind::None, "잠금 없음"),
-            (LockKind::Fixed, "잠금"),
-            (LockKind::Free, "잠금 (경로 변경 허용)"),
-        ] {
-            // The selected one reports clicks too: picking it again must
-            // not move a free lock's folder.
-            if ui.radio_value(&mut lock, kind, label).clicked() && kind != info.lock {
-                events.push(TabEvent::SetLock(i, kind));
-                ui.close();
-            }
-        }
-        ui.separator();
-        if ui
-            .add_enabled(info.lock != LockKind::Free, egui::Button::new("닫기"))
-            .clicked()
-        {
-            events.push(TabEvent::Close(i));
-            ui.close();
-        }
-        if ui.button("다른 탭 모두 닫기").clicked() {
-            events.push(TabEvent::CloseOthers(i));
-            ui.close();
-        }
-        if ui.button("상대 pane으로 복사").clicked() {
-            events.push(TabEvent::CopyToOther(i));
-            ui.close();
-        }
-    });
+    resp.context_menu(|ui| tab_menu(ui, i, info, events));
     resp
+}
+
+/// Right-click menu of tab `i`, in Total Commander's order. The two lock
+/// entries are check marks: picking a checked one unlocks the tab.
+fn tab_menu(ui: &mut Ui, i: usize, info: &TabInfo, events: &mut Vec<TabEvent>) {
+    let lock = info.lock;
+    let many = !info.alone;
+    let mut pick = |ui: &mut Ui, event: TabEvent| {
+        events.push(event);
+        ui.close();
+    };
+    if ui
+        .add_enabled(!info.results, egui::Button::new("이 탭 복제"))
+        .on_disabled_hover_text("검색 결과 탭은 복제할 수 없습니다")
+        .clicked()
+    {
+        pick(ui, TabEvent::Duplicate(i));
+    }
+    if ui.button("이름 바꾸기/잠금…").clicked() {
+        pick(ui, TabEvent::RenameLock(i));
+    }
+    for (kind, label) in [
+        (LockKind::Fixed, "이 탭 잠금"),
+        (LockKind::Free, "잠금 (경로 변경 허용)"),
+    ] {
+        let mut on = lock == kind;
+        if ui.checkbox(&mut on, label).clicked() {
+            let to = if on { kind } else { LockKind::None };
+            pick(ui, TabEvent::SetLock(i, to));
+        }
+    }
+    if ui.button("상대 pane으로 복사").clicked() {
+        pick(ui, TabEvent::CopyToOther(i));
+    }
+    ui.separator();
+    if ui
+        .add_enabled(
+            many && lock != LockKind::Free,
+            egui::Button::new("이 탭 닫기"),
+        )
+        .clicked()
+    {
+        pick(ui, TabEvent::Close(i));
+    }
+    if ui
+        .add_enabled(many, egui::Button::new("다른 탭 모두 닫기"))
+        .clicked()
+    {
+        pick(ui, TabEvent::CloseOthers(i));
+    }
+    if ui
+        .add_enabled(many, egui::Button::new("모든 탭 닫기"))
+        .clicked()
+    {
+        pick(ui, TabEvent::CloseAll);
+    }
+    if ui
+        .add_enabled(many, egui::Button::new("중복 탭 닫기"))
+        .clicked()
+    {
+        pick(ui, TabEvent::CloseDuplicates);
+    }
 }
 
 /// A padlock: body and shackle; an open one (free lock) has the shackle
