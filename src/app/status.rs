@@ -68,18 +68,19 @@ pub struct ViewPrefs {
     pub confirm_trash: bool,
 }
 
-/// ⚙ menu entries that open a file dialog.
+/// ⚙ menu entries the app acts on (file dialogs, the "정보" window).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SettingsFile {
+pub enum MenuAction {
     Export,
     Import,
+    About,
 }
 
 /// What the user did in the bar this frame.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StatusOutput {
     pub jobs_clicked: bool,
-    pub settings_file: Option<SettingsFile>,
+    pub menu_action: Option<MenuAction>,
 }
 
 /// Draws the bar; `prefs` is changed by the ⚙ menu. `jobs`: summary text
@@ -120,7 +121,7 @@ pub fn status_bar(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let menu = ui.menu_button("⚙", |ui| prefs_menu(ui, prefs));
             menu.response.on_hover_text("보기 설정");
-            out.settings_file = menu.inner.flatten();
+            out.menu_action = menu.inner.flatten();
             if prefs.show_hidden {
                 ui.label(egui::RichText::new("숨김 표시").color(pal.weak_fg));
             }
@@ -147,7 +148,7 @@ fn zone(ui: &mut egui::Ui, w: f32, h: f32, add: impl FnOnce(&mut egui::Ui)) {
     );
 }
 
-fn prefs_menu(ui: &mut egui::Ui, prefs: &mut ViewPrefs) -> Option<SettingsFile> {
+fn prefs_menu(ui: &mut egui::Ui, prefs: &mut ViewPrefs) -> Option<MenuAction> {
     ui.label("테마");
     ui.radio_value(&mut prefs.theme, Theme::System, "시스템 설정 따름");
     ui.radio_value(&mut prefs.theme, Theme::Light, "라이트");
@@ -161,10 +162,14 @@ fn prefs_menu(ui: &mut egui::Ui, prefs: &mut ViewPrefs) -> Option<SettingsFile> 
     ui.separator();
     let mut chosen = None;
     if ui.button("설정 내보내기…").clicked() {
-        chosen = Some(SettingsFile::Export);
+        chosen = Some(MenuAction::Export);
     }
     if ui.button("설정 가져오기…").clicked() {
-        chosen = Some(SettingsFile::Import);
+        chosen = Some(MenuAction::Import);
+    }
+    ui.separator();
+    if ui.button("정보…").clicked() {
+        chosen = Some(MenuAction::About);
     }
     if chosen.is_some() {
         ui.close();

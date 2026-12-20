@@ -5,6 +5,7 @@
 //! every other disk access ([`jobs`]) run on background threads so slow
 //! drives never freeze the window.
 
+mod about;
 mod clipboard;
 mod context_menu;
 mod dialogs;
@@ -156,6 +157,8 @@ pub struct RustPaneApp {
     notice_tx: Sender<String>,
     notice_rx: Receiver<String>,
     help_open: bool,
+    /// ⚙ "정보…" window.
+    about: Option<about::About>,
 
     // File operations.
     /// `None` if the worker thread could not start (shown at startup).
@@ -346,6 +349,7 @@ impl RustPaneApp {
             previews: Vec::new(),
             external_ask: None,
             import_ask: None,
+            about: None,
             rename_window: None,
             search_window: None,
             last_rename: None,
@@ -1458,6 +1462,7 @@ impl RustPaneApp {
                 || self.properties.is_some()
                 || self.external_ask.is_some()
                 || self.import_ask.is_some()
+                || self.about.is_some()
                 || self.trash_failed.as_ref().is_some_and(|t| !t.just_opened)
                 || (self.conflict_open && self.tasks.waiting().is_some()),
             menu: egui::Popup::is_any_open(ctx) || self.context_menu.is_some(),
@@ -3501,9 +3506,10 @@ impl eframe::App for RustPaneApp {
         self.apply_prefs(ctx, prefs);
         // OS file dialogs block this frame until closed (rfd, main thread:
         // macOS requires it).
-        match status_out.settings_file {
-            Some(status::SettingsFile::Export) => self.export_settings(),
-            Some(status::SettingsFile::Import) => self.pick_import(),
+        match status_out.menu_action {
+            Some(status::MenuAction::Export) => self.export_settings(),
+            Some(status::MenuAction::Import) => self.pick_import(),
+            Some(status::MenuAction::About) => self.about = Some(about::About::default()),
             None => {}
         }
         if status_out.jobs_clicked {
@@ -3534,6 +3540,13 @@ impl eframe::App for RustPaneApp {
         self.close_tab_dialog(ctx);
         self.external_dialog(ctx);
         self.import_dialog(ctx, &pal);
+        if self
+            .about
+            .as_mut()
+            .is_some_and(|a| about::show(ctx, a, &pal))
+        {
+            self.about = None;
+        }
         self.conflict_dialog(ctx, &pal);
         self.trash_failed_dialog(ctx, &pal);
         if self.help_open && help::show(ctx, IS_MAC, &pal) {
