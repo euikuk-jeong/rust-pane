@@ -25,8 +25,8 @@ pub struct TabInfo {
     /// Full path of the folder shown.
     pub tooltip: String,
     pub lock: LockKind,
-    /// A search result list: "이 탭 복제" is off (a copy would list the
-    /// folder, not the results).
+    /// A search result list: duplicate, rename/lock and the locks are off
+    /// (a copy, or the saved tab, would list the folder, not the results).
     pub results: bool,
     /// The pane's only tab: no `×`, close entries off.
     pub alone: bool,
@@ -82,14 +82,20 @@ pub fn tab_bar(
     let height = ui.text_style_height(&TextStyle::Body) + 8.0;
     let font = TextStyle::Body.resolve(ui.style());
     let width = tab_width(ui.available_width() - PLUS_WIDTH - GAP, tabs.len());
-    // Scroll the active tab into view when it changes (new tab, Ctrl+Tab).
+    // Scroll the active tab into view when it changes (new tab, Ctrl+Tab)
+    // or the bar width does (window resized: E2E E1).
     let shown_id = id.with("tab-bar-active");
-    let last_active: Option<usize> = ui.data(|d| d.get_temp(shown_id));
-    let scroll_to_active = last_active != Some(active);
-    ui.data_mut(|d| d.insert_temp(shown_id, active));
+    let shown = (active, ui.available_width().round() as i32);
+    let last: Option<(usize, i32)> = ui.data(|d| d.get_temp(shown_id));
+    let scroll_to_active = last != Some(shown);
+    ui.data_mut(|d| d.insert_temp(shown_id, shown));
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = GAP;
+        // A plain mouse wheel scrolls the tabs (egui scrolls a
+        // horizontal-only area only with Shift otherwise), as in the list
+        // view.
+        ui.style_mut().always_scroll_the_only_direction = true;
         let bar_width = ui.available_width() - PLUS_WIDTH - GAP;
         egui::ScrollArea::horizontal()
             .id_salt(id.with("tab-bar"))
@@ -278,7 +284,14 @@ fn tab_menu(ui: &mut Ui, i: usize, info: &TabInfo, events: &mut Vec<TabEvent>) {
     {
         pick(ui, TabEvent::Duplicate(i));
     }
-    if ui.button("이름 바꾸기/잠금…").clicked() {
+    // Off for result lists: they are saved as their folder, so a lock or
+    // a name would come back on a plain folder tab (E2E E3).
+    const NO_LOCK: &str = "검색 결과 탭은 잠그거나 이름을 붙일 수 없습니다";
+    if ui
+        .add_enabled(!info.results, egui::Button::new("이름 바꾸기/잠금…"))
+        .on_disabled_hover_text(NO_LOCK)
+        .clicked()
+    {
         pick(ui, TabEvent::RenameLock(i));
     }
     for (kind, label) in [
@@ -286,7 +299,8 @@ fn tab_menu(ui: &mut Ui, i: usize, info: &TabInfo, events: &mut Vec<TabEvent>) {
         (LockKind::Free, "잠금 (경로 변경 허용)"),
     ] {
         let mut on = lock == kind;
-        if ui.checkbox(&mut on, label).clicked() {
+        let check = ui.add_enabled(!info.results, egui::Checkbox::new(&mut on, label));
+        if check.on_disabled_hover_text(NO_LOCK).clicked() {
             let to = if on { kind } else { LockKind::None };
             pick(ui, TabEvent::SetLock(i, to));
         }
@@ -385,5 +399,111 @@ mod tests {
         assert!((w * 4.0 + GAP * 3.0 - 500.0).abs() < 0.01, "{w}");
         assert_eq!(tab_width(500.0, 20), MIN_TAB_WIDTH);
         assert_eq!(tab_width(0.0, 0), MIN_TAB_WIDTH);
+    }
+
+    fn infos(n: usize) -> Vec<TabInfo> {
+        (0..n)
+            .map(|i| TabInfo {
+                title: format!("t{i}"),
+                tooltip: format!("/t{i}"),
+                lock: LockKind::None,
+                results: false,
+                alone: false,
+            })
+            .collect()
+    }
+
+    /// One frame `width` wide; returns the bar's events.
+    fn frame(
+        ctx: &egui::Context,
+        width: f32,
+        tabs: &[TabInfo],
+        active: usize,
+        events: Vec<egui::Event>,
+    ) -> Vec<TabEvent> {
+        let pal = Palette::for_visuals(&ctx.style().visuals);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 400.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                out = tab_bar(ui, Id::new("bar"), tabs, active, &pal);
+            });
+        });
+        out
+    }
+
+    fn click(at: Pos2) -> Vec<Vec<egui::Event>> {
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![
+            vec![egui::Event::PointerMoved(at)],
+            vec![button(true)],
+            vec![button(false)],
+        ]
+    }
+
+    /// E2E E1: after the window narrows, the active (last) tab is still
+    /// in view: a click just left of `+` hits it.
+    #[test]
+    fn active_tab_stays_in_view_when_narrowed() {
+        let ctx = egui::Context::default();
+        let tabs = infos(12);
+        for _ in 0..3 {
+            frame(&ctx, 1400.0, &tabs, 11, vec![]);
+        }
+        for _ in 0..30 {
+            frame(&ctx, 600.0, &tabs, 11, vec![]);
+        }
+        // Inside the bar, right end, left of `+` (panel margin ~8).
+        let at = Pos2::new(600.0 - 8.0 - PLUS_WIDTH - GAP - 20.0, 20.0);
+        let mut got = Vec::new();
+        for events in click(at) {
+            got.extend(frame(&ctx, 600.0, &tabs, 11, events));
+        }
+        // A click on the active tab reports `Activate` of it.
+        assert_eq!(got, vec![TabEvent::Activate(11)]);
+    }
+
+    /// E2E E2: a plain (vertical) wheel scrolls the tabs sideways.
+    #[test]
+    fn plain_wheel_scrolls_tabs() {
+        let ctx = egui::Context::default();
+        let tabs = infos(20);
+        for _ in 0..3 {
+            frame(&ctx, 600.0, &tabs, 0, vec![]);
+        }
+        // The left part of a tab (its `×` is on the right).
+        let at = Pos2::new(24.0, 20.0);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -2000.0),
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(
+            &ctx,
+            600.0,
+            &tabs,
+            0,
+            vec![egui::Event::PointerMoved(at), wheel],
+        );
+        for _ in 0..60 {
+            frame(&ctx, 600.0, &tabs, 0, vec![]);
+        }
+        let mut got = Vec::new();
+        for events in click(at) {
+            got.extend(frame(&ctx, 600.0, &tabs, 0, events));
+        }
+        match got.as_slice() {
+            [TabEvent::Activate(i)] => assert!(*i > 0, "scrolled past the first tab"),
+            other => panic!("{other:?}"),
+        }
     }
 }

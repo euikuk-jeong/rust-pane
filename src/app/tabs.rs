@@ -146,7 +146,7 @@ impl Pane {
     /// "이름 바꾸기/잠금…": locks tab `index` with `kind` (not `None`) and
     /// names it. An empty name or the folder name means no given name.
     pub fn rename_lock(&mut self, index: usize, name: &str, kind: LockKind) {
-        if kind == LockKind::None {
+        if kind == LockKind::None || self.tabs.get(index).is_some_and(|t| t.results.is_some()) {
             return;
         }
         let Some(before) = self.tabs.get(index).map(TabState::default_title) else {
@@ -204,7 +204,9 @@ impl Pane {
         let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
-        if LockKind::of(&tab.lock) == kind {
+        // A result list is saved as its folder: a lock would come back on
+        // a plain folder tab. Unlocking stays possible.
+        if LockKind::of(&tab.lock) == kind || (tab.results.is_some() && kind != LockKind::None) {
             return;
         }
         if kind == LockKind::None {
@@ -466,6 +468,21 @@ mod tests {
         p.rename_lock(0, &shown, LockKind::Fixed);
         assert_eq!(p.tab().name, None);
         assert_eq!(p.tab().title(), "sub");
+    }
+
+    /// E2E E3: a locked or named result list came back as a folder tab.
+    #[test]
+    fn result_list_takes_no_lock_or_name() {
+        let mut p = pane(&["/a"], 0);
+        p.tabs[0].results = Some("*.txt".into());
+        p.set_lock(0, LockKind::Fixed);
+        p.set_lock(0, LockKind::Free);
+        p.rename_lock(0, "결과", LockKind::Fixed);
+        assert_eq!(
+            (p.tab().lock.clone(), p.tab().name.clone()),
+            (Lock::None, None)
+        );
+        assert_eq!(p.tab().title(), "검색: *.txt");
     }
 
     #[test]
