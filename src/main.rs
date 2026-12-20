@@ -25,6 +25,13 @@ fn main() -> eframe::Result {
     if let (Some(x), Some(y)) = (geometry.x, geometry.y) {
         viewport = viewport.with_position([x, y]);
     }
+    // Window and taskbar icon while running (the .exe and the macOS bundle
+    // carry their own: build.rs, packaging/macos).
+    if let Ok(icon) =
+        eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/icon-256.png"))
+    {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
         viewport,
         ..Default::default()

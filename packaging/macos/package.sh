@@ -24,6 +24,7 @@ lipo -info "$app/Contents/MacOS/rust-pane"
 
 sed "s/@VERSION@/$version/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
+cp assets/icon/rust-pane.icns "$app/Contents/Resources/rust-pane.icns"
 
 # Ad-hoc signature only: Apple Silicon does not run code without any
 # signature. This is not a Developer ID signature, so Gatekeeper still

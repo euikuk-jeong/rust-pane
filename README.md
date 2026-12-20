@@ -149,6 +149,8 @@ src/
 └── platform/      # OS-specific differences
 tests/             # integration tests (Unicode names, long paths)
 packaging/         # macOS bundle files, release notes footer
+assets/icon/       # app icon: SVG sources and the rendered .png/.ico/.icns
+build.rs           # Windows: puts the icon into the .exe
 ```
 
 ## Releases and versions
