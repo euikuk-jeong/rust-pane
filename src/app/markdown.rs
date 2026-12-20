@@ -109,6 +109,8 @@ struct Builder {
     /// An open code or HTML block.
     code: Option<String>,
     table: Option<TableBuild>,
+    /// Inside an inline `<!-- ... -->` that spans lines.
+    in_comment: bool,
 }
 
 impl Builder {
@@ -116,6 +118,11 @@ impl Builder {
         match event {
             Event::Start(tag) => self.start(tag),
             Event::End(tag) => self.end(tag),
+            Event::Text(t) if self.in_comment => {
+                if t.contains("-->") {
+                    self.in_comment = false;
+                }
+            }
             Event::Text(t) => {
                 if let Some(code) = self.code.as_mut() {
                     code.push_str(&t);
@@ -132,10 +139,24 @@ impl Builder {
                     self.text(&t, true);
                 }
             }
-            Event::Html(t) | Event::InlineHtml(t) => match self.code.as_mut() {
-                Some(code) => code.push_str(&t),
-                None => self.text(&t, false),
-            },
+            Event::Html(t) => {
+                if let Some(code) = self.code.as_mut() {
+                    code.push_str(&t);
+                }
+            }
+            // GitHub hides comments and breaks at `<br>`; other inline
+            // tags show as written.
+            Event::InlineHtml(t) => {
+                let tag = t.trim().to_ascii_lowercase();
+                if self.in_comment || tag.starts_with("<!--") {
+                    self.in_comment = !tag.contains("-->");
+                } else if matches!(tag.as_str(), "<br>" | "<br/>" | "<br />") {
+                    self.text("\n", false);
+                } else {
+                    self.text(&t, false);
+                }
+            }
+            Event::SoftBreak if self.in_comment => {}
             Event::SoftBreak => self.text(" ", false),
             Event::HardBreak => self.text("\n", false),
             Event::Rule => {
@@ -211,10 +232,21 @@ impl Builder {
                     self.push_block(Block::Quote(blocks));
                 }
             }
-            TagEnd::CodeBlock | TagEnd::HtmlBlock => {
+            TagEnd::CodeBlock => {
                 if let Some(code) = self.code.take() {
                     let code = code.trim_end_matches('\n').to_string();
                     self.push_block(Block::Code(code));
+                }
+            }
+            // HTML blocks show as code, without their comments; one that
+            // is only comments shows nothing (as on GitHub).
+            TagEnd::HtmlBlock => {
+                if let Some(html) = self.code.take() {
+                    let html = without_comments(&html);
+                    let html = html.trim_matches('\n');
+                    if !html.trim().is_empty() {
+                        self.push_block(Block::Code(html.to_string()));
+                    }
                 }
             }
             TagEnd::List(_) => {
@@ -334,6 +366,22 @@ impl Builder {
     }
 }
 
+/// `html` without `<!-- ... -->` comments (an unclosed one runs to the
+/// end).
+fn without_comments(html: &str) -> String {
+    let mut out = String::new();
+    let mut rest = html;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        rest = match rest[start + 4..].find("-->") {
+            Some(end) => &rest[start + 4 + end + 3..],
+            None => "",
+        };
+    }
+    out.push_str(rest);
+    out
+}
+
 fn heading_number(level: HeadingLevel) -> u8 {
     match level {
         HeadingLevel::H1 => 1,
@@ -375,6 +423,8 @@ pub fn show(ui: &mut egui::Ui, blocks: &[Block], look: &Look) -> Option<String> 
         has_bold,
         clicked: None,
         tables: 0,
+        #[cfg(test)]
+        widest: 0.0,
     };
     ctx.blocks(ui, blocks);
     ctx.clicked
@@ -387,6 +437,9 @@ struct Draw<'a> {
     /// Tables drawn so far: each table's ids (grid, scroll) are unique
     /// in the document, wherever it is nested.
     tables: usize,
+    /// Widest text laid out (tests: cells must wrap).
+    #[cfg(test)]
+    widest: f32,
 }
 
 impl Draw<'_> {
@@ -569,7 +622,10 @@ impl Draw<'_> {
             chars += n;
             job.append(&span.text, 0.0, format);
         }
-        let label = egui::Label::new(job)
+        // Laid out here: a Label in a horizontal layout (a Grid cell)
+        // would drop the wrap width and stretch the cell to one line.
+        let galley = ui.fonts(|f| f.layout_job(job));
+        let label = egui::Label::new(galley)
             .selectable(false)
             .sense(if links.is_empty() {
                 Sense::hover()
@@ -577,6 +633,10 @@ impl Draw<'_> {
                 Sense::click()
             });
         let (pos, galley, resp) = label.layout_in_ui(ui);
+        #[cfg(test)]
+        {
+            self.widest = self.widest.max(galley.size().x);
+        }
         ui.painter().galley(pos, galley.clone(), look.text);
         if links.is_empty() {
             return;
@@ -711,6 +771,31 @@ mod tests {
     }
 
     #[test]
+    fn comments_hidden_and_br_breaks() {
+        assert_eq!(
+            parse("앞 <!-- 안 --> 뒤"),
+            vec![Block::Paragraph(vec![plain("앞  뒤")])]
+        );
+        assert_eq!(
+            parse("앞 <!-- 여러\n줄 --> 뒤"),
+            vec![Block::Paragraph(vec![plain("앞  뒤")])]
+        );
+        assert_eq!(
+            parse("<!--\n블록\n주석\n-->\n\n본문"),
+            vec![Block::Paragraph(vec![plain("본문")])]
+        );
+        assert_eq!(
+            parse("<div>x</div><!-- c -->\n"),
+            vec![Block::Code("<div>x</div>".into())]
+        );
+        assert_eq!(
+            parse("a<br>b<BR/>c"),
+            vec![Block::Paragraph(vec![plain("a\nb\nc")])]
+        );
+        assert_eq!(without_comments("a<!-- x"), "a");
+    }
+
+    #[test]
     fn headings_get_clearly_bigger() {
         let sizes: Vec<f32> = (1..=6).map(heading_scale).collect();
         assert!(sizes.windows(2).take(4).all(|w| w[0] - w[1] > 0.1));
@@ -742,6 +827,7 @@ mod tests {
             ..Default::default()
         };
         let mut drawn = 0;
+        let mut widest = 0.0;
         for _ in 0..2 {
             let _ = ctx.run(input(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
@@ -750,13 +836,18 @@ mod tests {
                         has_bold: false,
                         clicked: None,
                         tables: 0,
+                        widest: 0.0,
                     };
                     d.blocks(ui, &blocks);
                     drawn = d.tables;
+                    widest = d.widest;
                 });
             });
         }
         assert_eq!(drawn, 3);
+        // The long cell wraps at its share of the 600-point window (E2E
+        // retest R6: it stayed one line and pushed column 2 out).
+        assert!(widest < 300.0, "{widest}");
     }
 
     /// Drawing runs without the bold family (tests) and reports nothing
