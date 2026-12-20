@@ -177,7 +177,11 @@ fn breadcrumb(
     let pieces = crumbs(path);
     let galleys: Vec<_> = pieces
         .iter()
-        .map(|(label, _)| ui.fonts(|f| f.layout_no_wrap(label.clone(), font.clone(), text_color)))
+        // Placeholder color: each piece gets its own color when painted
+        // (a color baked in here wins over the one `painter.galley` gets).
+        .map(|(label, _)| {
+            ui.fonts(|f| f.layout_no_wrap(label.clone(), font.clone(), Color32::PLACEHOLDER))
+        })
         .collect();
     let sep = ui.fonts(|f| f.layout_no_wrap(" › ".into(), font.clone(), pal.weak_fg));
     let ellipsis = ui.fonts(|f| f.layout_no_wrap("… ".into(), font.clone(), pal.weak_fg));
@@ -286,6 +290,9 @@ fn edit_field(
         .id(field_id)
         .text_color(text_color)
         .desired_width(rect.width())
+        // Same height as the field it replaces (E2E paneheader F2).
+        .min_size(rect.size())
+        .vertical_align(egui::Align::Center)
         .lock_focus(true);
     if edit.error {
         field = field.background_color(error_tint(pal));
