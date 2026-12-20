@@ -7,6 +7,10 @@
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-20
+
+앱 아이콘 여백만 다듬었습니다. 기능 변경은 없습니다.
+
 ### 변경
 
 - **앱 아이콘 여백**: macOS 아이콘은 좌우 여백을 Apple 규격(1024 중
@@ -191,7 +195,8 @@ Windows 실기기 E2E 검증에서 찾은 문제를 고치고 화면을 다듬�
 - 앱에서 탐색기·Finder로 끌어 내보내기, 우클릭 메뉴, 탭, 미리보기는 다음
   버전에서.
 
-[Unreleased]: https://github.com/euikuk-jeong/rust-pane/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/euikuk-jeong/rust-pane/compare/v0.3.3...HEAD
+[0.3.3]: https://github.com/euikuk-jeong/rust-pane/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/euikuk-jeong/rust-pane/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/euikuk-jeong/rust-pane/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/euikuk-jeong/rust-pane/compare/v0.2.0...v0.3.0
