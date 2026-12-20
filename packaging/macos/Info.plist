@@ -6,6 +6,8 @@
 	<string>rust-pane</string>
 	<key>CFBundleDisplayName</key>
 	<string>rust-pane</string>
+	<key>CFBundleIconFile</key>
+	<string>rust-pane</string>
 	<key>CFBundleIdentifier</key>
 	<string>io.github.euikuk-jeong.rust-pane</string>
 	<key>CFBundleExecutable</key>
