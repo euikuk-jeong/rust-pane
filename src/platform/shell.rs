@@ -220,7 +220,7 @@ mod win {
     use std::sync::OnceLock;
     use std::sync::mpsc::{Sender, channel};
 
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -246,11 +246,11 @@ mod win {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-        GetCursorPos, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW,
-        PostThreadMessageW, RegisterClassW, SW_SHOWNORMAL, SetForegroundWindow, TPM_RETURNCMD,
-        TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_DRAWITEM, WM_INITMENUPOPUP,
-        WM_MEASUREITEM, WM_MENUCHAR, WM_MOUSEMOVE, WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
-        WindowFromPoint,
+        GetClassNameW, GetClientRect, GetCursorPos, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW,
+        PostMessageW, PostThreadMessageW, RegisterClassW, SW_SHOWNORMAL, SetForegroundWindow,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_DRAWITEM,
+        WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_MOUSEMOVE, WM_NULL, WNDCLASSW,
+        WS_EX_TOOLWINDOW, WS_POPUP, WindowFromPoint,
     };
     use windows::core::{Interface, PCSTR, PCWSTR, PSTR, w};
 
@@ -471,10 +471,26 @@ mod win {
     /// spurious move. Only when the cursor is over the app window.
     fn nudge_pointer(owner: HWND) {
         let mut pt = POINT::default();
-        if unsafe { GetCursorPos(&mut pt) }.is_err() || unsafe { WindowFromPoint(pt) } != owner {
+        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+            return;
+        }
+        // Right after `Esc` the closing menu (it fades out) may still be
+        // the window under the cursor (E2E retest 2: N2 failed whenever
+        // the pointer was over the menu).
+        let under = unsafe { WindowFromPoint(pt) };
+        if under != owner && !is_popup_menu(under) {
             return;
         }
         if !unsafe { ScreenToClient(owner, &mut pt) }.as_bool() {
+            return;
+        }
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(owner, &mut client) }.is_err()
+            || pt.x < client.left
+            || pt.y < client.top
+            || pt.x >= client.right
+            || pt.y >= client.bottom
+        {
             return;
         }
         // MAKELPARAM: x low word, y high word (16-bit each, signed).
@@ -484,6 +500,13 @@ mod win {
         for x in [off, pt.x] {
             let _ = unsafe { PostMessageW(Some(owner), WM_MOUSEMOVE, WPARAM(0), lparam(x, pt.y)) };
         }
+    }
+
+    /// Whether `hwnd` is a popup menu window (system class `#32768`).
+    fn is_popup_menu(hwnd: HWND) -> bool {
+        let mut name = [0u16; 16];
+        let n = unsafe { GetClassNameW(hwnd, &mut name) };
+        n > 0 && String::from_utf16_lossy(&name[..n as usize]) == "#32768"
     }
 
     fn menu_for(
