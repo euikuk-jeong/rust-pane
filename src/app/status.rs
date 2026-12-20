@@ -76,6 +76,7 @@ pub struct ViewPrefs {
     pub show_drive_tabs: bool,
     pub show_tab_bar_always: bool,
     pub confirm_trash: bool,
+    pub right_click_shell_menu: bool,
 }
 
 /// ⚙ menu entries the app acts on (file dialogs, the "정보" window).
@@ -170,6 +171,13 @@ fn prefs_menu(ui: &mut egui::Ui, prefs: &mut ViewPrefs) -> Option<MenuAction> {
     ui.checkbox(&mut prefs.show_hidden, "숨김 파일 표시");
     ui.separator();
     ui.checkbox(&mut prefs.confirm_trash, "휴지통으로 보내기 전에 묻기");
+    if crate::platform::shell::KIND == crate::platform::shell::Kind::Windows {
+        ui.checkbox(
+            &mut prefs.right_click_shell_menu,
+            "우클릭하면 Windows 메뉴 바로 열기",
+        )
+        .on_hover_text("Shift+우클릭은 rust-pane 메뉴");
+    }
     ui.separator();
     let mut chosen = None;
     if ui.button("설정 내보내기…").clicked() {

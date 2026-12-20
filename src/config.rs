@@ -61,6 +61,10 @@ pub struct Settings {
     pub show_tab_bar_always: bool,
     /// Ask before moving to the trash (permanent delete always asks).
     pub confirm_trash: bool,
+    /// Windows: a right click opens Explorer's menu right away (empty
+    /// space: the folder's menu); `Shift+right click` opens the app's.
+    /// Default off: the app's menu, Explorer's under "더 보기".
+    pub right_click_shell_menu: bool,
     pub zoom: f32,
     pub sidebar_width: f32,
     /// Left pane share of the pane area; double-click on the divider = 0.5.
@@ -155,6 +159,7 @@ impl Default for Settings {
             show_drive_tabs: cfg!(windows),
             show_tab_bar_always: true,
             confirm_trash: true,
+            right_click_shell_menu: false,
             zoom: 1.0,
             sidebar_width: 200.0,
             split: 0.5,

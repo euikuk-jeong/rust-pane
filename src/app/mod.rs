@@ -60,11 +60,12 @@ use crate::filesystem::ops::size::{FolderSize, folder_size};
 use crate::filesystem::ops::transfer::{Answer, Choice, Kind, Policy};
 use crate::filesystem::ops::{self, OpError};
 use crate::filesystem::path_input::{self, Resolved};
+use crate::filesystem::sort::SortOrder;
 use crate::filesystem::{self, format, listing, name};
 use crate::platform;
-use crate::platform::shell::Picked;
+use crate::platform::shell::{Picked, ShellTarget};
 use clipboard::FileClip;
-use context_menu::{Command, ContextMenu, Facts, MenuEvent, Target as MenuTarget};
+use context_menu::{BgPick, Command, ContextMenu, Facts, MenuEvent, Target as MenuTarget};
 use dialogs::{
     CloseTabAsk, Confirm, ConflictOutcome, DeleteConfirm, ExternalAsk, ImportAsk, NewFolder,
     Outcome, PanelAction, RenameLockAsk, TrashFailed,
@@ -224,6 +225,7 @@ pub struct RustPaneApp {
     show_drive_tabs: bool,
     show_tab_bar_always: bool,
     confirm_trash: bool,
+    right_click_shell_menu: bool,
     sidebar_width: f32,
     split: f32,
     columns: ColumnWidths,
@@ -369,6 +371,7 @@ impl RustPaneApp {
             show_drive_tabs: s.show_drive_tabs,
             show_tab_bar_always: s.show_tab_bar_always,
             confirm_trash: s.confirm_trash,
+            right_click_shell_menu: s.right_click_shell_menu,
             sidebar_width: s.sidebar_width,
             split: s.split,
             columns: s.columns,
@@ -405,6 +408,7 @@ impl RustPaneApp {
             show_drive_tabs: self.show_drive_tabs,
             show_tab_bar_always: self.show_tab_bar_always,
             confirm_trash: self.confirm_trash,
+            right_click_shell_menu: self.right_click_shell_menu,
             zoom: self.zoom,
             sidebar_width: self.sidebar_width,
             split: self.split,
@@ -534,6 +538,7 @@ impl RustPaneApp {
             show_drive_tabs: self.show_drive_tabs,
             show_tab_bar_always: self.show_tab_bar_always,
             confirm_trash: self.confirm_trash,
+            right_click_shell_menu: self.right_click_shell_menu,
         }
     }
 
@@ -549,6 +554,7 @@ impl RustPaneApp {
         self.show_drive_tabs = prefs.show_drive_tabs;
         self.show_tab_bar_always = prefs.show_tab_bar_always;
         self.confirm_trash = prefs.confirm_trash;
+        self.right_click_shell_menu = prefs.right_click_shell_menu;
     }
 
     fn apply_sidebar_output(&mut self, ctx: &egui::Context, out: SidebarOutput) {
@@ -2157,61 +2163,88 @@ impl RustPaneApp {
             None => MenuTarget::Folder,
         };
         let cursor_name = tab.cursor_name();
+        let shell_first = self.right_click_shell_menu;
         let facts = match &target {
             MenuTarget::Items(names) => Facts {
                 count: names.len(),
                 folders: tab.folder_count(names),
                 can_paste,
                 shell: platform::shell::KIND,
-                same_folder: platform::shell::same_folder(&tab.paths_of(names)),
+                shell_first,
             },
+            // A search result list's empty space is no folder: no
+            // Windows menu for it.
             MenuTarget::Folder => Facts {
                 can_paste,
+                shell: if tab.is_results() {
+                    platform::shell::Kind::None
+                } else {
+                    platform::shell::KIND
+                },
+                shell_first,
                 ..Facts::default()
             },
         };
-        // Windows `Shift+right click` on items: straight to Explorer's
-        // menu (its extended verbs too), as in Explorer.
+        // Windows: straight to Explorer's menu when the setting says so,
+        // or for `Shift+right click` without it (then with its extended
+        // verbs, as in Explorer); `Shift` with the setting gives this menu.
         let shift = !keyboard && ctx.input(|i| i.modifiers.shift);
-        if let MenuTarget::Items(names) = &target {
-            if shift && facts.shell == platform::shell::Kind::Windows {
-                if facts.same_folder {
-                    self.show_shell_menu(ctx, p, names.clone(), pos, true);
-                    return;
-                }
-                self.notice = Some(Notice {
-                    text: "Windows 메뉴는 같은 폴더의 항목만 열 수 있습니다".into(),
-                    error: true,
-                });
-            }
+        if context_menu::shell_menu_first(facts.shell, shell_first, shift) {
+            self.show_shell_menu(ctx, p, target, pos, shift);
+            return;
         }
         let mut menu = ContextMenu::new(p, target, facts, pos, keyboard);
         menu.cursor_name = cursor_name;
         self.context_menu = Some(menu);
     }
 
-    /// Windows: Explorer's menu for `names` of pane `p` at `pos` (in
-    /// points, window coordinates). Runs on the shell menu thread; the app
-    /// keeps drawing, and [`Self::shell_menu_done`] takes the outcome.
+    /// Windows: Explorer's menu for `target` of pane `p` at `pos` (in
+    /// points, window coordinates): the items, or the folder itself with
+    /// the app's view and sort lines on top. Runs on the shell menu
+    /// thread; the app keeps drawing, and [`Self::shell_menu_done`] takes
+    /// the outcome.
     fn show_shell_menu(
         &mut self,
         ctx: &egui::Context,
         p: usize,
-        names: Vec<OsString>,
+        target: MenuTarget,
         pos: egui::Pos2,
         extended: bool,
     ) {
         let Some(hwnd) = self.hwnd else {
             return;
         };
-        let paths = self.panes[p].tab().paths_of(&names);
+        let tab = self.panes[p].tab();
+        let (shell_target, extra, picks, names) = match target {
+            MenuTarget::Items(names) => (
+                ShellTarget::Items(tab.paths_of(&names)),
+                Vec::new(),
+                Vec::new(),
+                names,
+            ),
+            MenuTarget::Folder => {
+                let (extra, picks) = context_menu::background_extras(
+                    tab.view,
+                    self.show_hidden,
+                    tab.sort,
+                    self.clipboard.is_some(),
+                );
+                (
+                    ShellTarget::Background(tab.path.clone()),
+                    extra,
+                    picks,
+                    Vec::new(),
+                )
+            }
+        };
         let ppp = ctx.pixels_per_point();
         let at = ((pos.x * ppp).round() as i32, (pos.y * ppp).round() as i32);
         let (tx, rx) = channel();
         let repaint = ctx.clone();
         platform::shell::shell_menu(
             hwnd,
-            paths,
+            shell_target,
+            extra,
             at,
             extended,
             Box::new(move |out| {
@@ -2219,7 +2252,12 @@ impl RustPaneApp {
                 repaint.request_repaint();
             }),
         );
-        self.shell_pending = Some(ShellPending { pane: p, names, rx });
+        self.shell_pending = Some(ShellPending {
+            pane: p,
+            names,
+            picks,
+            rx,
+        });
     }
 
     /// After the Windows shell menu: while egui has no pointer position,
@@ -2264,7 +2302,13 @@ impl RustPaneApp {
                 return;
             }
         };
-        let Some(ShellPending { pane: p, names, .. }) = self.shell_pending.take() else {
+        let Some(ShellPending {
+            pane: p,
+            names,
+            picks,
+            ..
+        }) = self.shell_pending.take()
+        else {
             return;
         };
         let now = Instant::now();
@@ -2293,11 +2337,35 @@ impl RustPaneApp {
                     tab.menu_names = None;
                 }
             }
+            Ok(Picked::Extra(id)) => {
+                if let Some(&pick) = picks.get(usize::from(id)) {
+                    self.run_background_pick(ctx, p, pick);
+                }
+            }
             Err(e) => {
                 self.notice = Some(Notice {
                     text: format!("Windows 메뉴를 열 수 없습니다: {e}"),
                     error: true,
                 });
+            }
+        }
+    }
+
+    /// One of the app's lines of the Windows menu for empty space.
+    fn run_background_pick(&mut self, ctx: &egui::Context, p: usize, pick: BgPick) {
+        self.set_active(p);
+        let show_hidden = self.show_hidden;
+        let tab = self.panes[p].tab_mut();
+        let sort = tab.sort;
+        match pick {
+            BgPick::Run(cmd) => {
+                if let Some(action) = cmd.action() {
+                    self.apply_action(ctx, action);
+                }
+            }
+            BgPick::Sort(key) => tab.set_sort(SortOrder { key, ..sort }, show_hidden),
+            BgPick::Descending(descending) => {
+                tab.set_sort(SortOrder { descending, ..sort }, show_hidden)
             }
         }
     }
@@ -2423,9 +2491,7 @@ impl RustPaneApp {
                 return;
             }
             Command::ShellMenu => {
-                if let MenuTarget::Items(names) = menu.target {
-                    self.show_shell_menu(ctx, p, names, menu.pos, false);
-                }
+                self.show_shell_menu(ctx, p, menu.target, menu.pos, false);
                 return;
             }
             Command::RevealInFinder => {
@@ -2968,6 +3034,7 @@ impl RustPaneApp {
                 show_drive_tabs: s.show_drive_tabs,
                 show_tab_bar_always: s.show_tab_bar_always,
                 confirm_trash: s.confirm_trash,
+                right_click_shell_menu: s.right_click_shell_menu,
             },
         );
         self.zoom = s.zoom;
@@ -3500,7 +3567,10 @@ fn start_dir() -> PathBuf {
 /// outcome arrives.
 struct ShellPending {
     pane: usize,
+    /// The items (none for the folder's own menu).
     names: Vec<OsString>,
+    /// What the app's lines of the folder menu do, by id.
+    picks: Vec<BgPick>,
     rx: Receiver<std::io::Result<Picked>>,
 }
 
