@@ -99,7 +99,7 @@ pub fn sections(is_mac: bool) -> Vec<Section> {
                     if is_mac {
                         "메뉴"
                     } else {
-                        "메뉴 (Shift+우클릭: Windows 메뉴)"
+                        "메뉴 (Shift+우클릭: Windows 메뉴, 설정에서 반대로)"
                     },
                 ),
                 (k("{C}+J"), "충돌 확인 · 작업 패널"),

@@ -15,7 +15,8 @@ use eframe::egui::{self, Key, Pos2, Rect, Sense, Vec2};
 use super::keys::Action;
 use super::theme::Palette;
 use crate::config::ViewMode;
-use crate::platform::shell::{self, App};
+use crate::filesystem::sort::{SortKey, SortOrder};
+use crate::platform::shell::{self, App, Extra};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
@@ -189,11 +190,12 @@ pub struct Facts {
     pub folders: usize,
     /// The app clipboard holds files (paste can run).
     pub can_paste: bool,
-    /// Which OS items the item menu has.
+    /// Which OS items the menu has (none for a search result list's
+    /// empty space: it is no folder).
     pub shell: shell::Kind,
-    /// All items are in one folder (the Windows shell menu needs it; a
-    /// search results tab may mix folders).
-    pub same_folder: bool,
+    /// Windows: a plain right click opens the Windows menu (setting), so
+    /// this menu came from `Shift+right click`.
+    pub shell_first: bool,
 }
 
 pub fn lines(target: &Target, f: Facts) -> Vec<Line> {
@@ -248,9 +250,110 @@ pub fn lines(target: &Target, f: Facts) -> Vec<Line> {
                 Item(View(ViewMode::Thumbnails)),
             ]);
             v.extend([Separator, Item(CopyFolderPath), Item(FolderProperties)]);
+            if f.shell == shell::Kind::Windows {
+                v.extend([Separator, Item(ShellMenu)]);
+            }
         }
     }
     v
+}
+
+/// Shortcut text of `cmd` in this menu.
+fn keys(cmd: Command, f: Facts, is_mac: bool) -> String {
+    match cmd {
+        Command::ShellMenu if f.shell_first => "우클릭".into(),
+        _ => cmd.shortcut(is_mac),
+    }
+}
+
+/// Whether a right click (or the menu key) opens the Windows menu right
+/// away instead of this one: the setting, turned around by `Shift` (as
+/// in Explorer, `Shift` alone gives its menu with more verbs).
+pub fn shell_menu_first(kind: shell::Kind, setting: bool, shift: bool) -> bool {
+    kind == shell::Kind::Windows && setting != shift
+}
+
+/// One of the app's lines on top of the Windows menu for empty space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BgPick {
+    Run(Command),
+    /// Sort by this key, in the current direction.
+    Sort(SortKey),
+    /// Sort direction, same key.
+    Descending(bool),
+}
+
+/// The app's lines on top of the Windows menu for empty space, laid out
+/// as Explorer's own: `보기 ▸` (also hidden files), `정렬 기준 ▸`,
+/// `새로고침`, and `붙여넣기` when the app clipboard holds files (the
+/// shell's paste reads the OS clipboard only). An [`Extra::Item`] id is an
+/// index into the returned picks.
+pub fn background_extras(
+    view: ViewMode,
+    hidden: bool,
+    sort: SortOrder,
+    can_paste: bool,
+) -> (Vec<Extra>, Vec<BgPick>) {
+    let mut picks = Vec::new();
+    let mut item = |pick: BgPick, label: &str, keys: String, checked: bool| {
+        picks.push(pick);
+        Extra::Item {
+            id: (picks.len() - 1) as u16,
+            label: label.into(),
+            keys,
+            checked,
+        }
+    };
+    let cmd = |c: Command| (BgPick::Run(c), c.label(), c.shortcut(false));
+    let mut view_items = Vec::new();
+    for mode in [ViewMode::Details, ViewMode::List, ViewMode::Thumbnails] {
+        let (pick, label, keys) = cmd(Command::View(mode));
+        view_items.push(item(pick, label, keys, view == mode));
+    }
+    view_items.push(Extra::Separator);
+    let (pick, label, keys) = cmd(Command::ToggleHidden);
+    view_items.push(item(pick, label, keys, hidden));
+
+    let mut sort_items = Vec::new();
+    for (key, label, keys) in [
+        (SortKey::Name, "이름", "Ctrl+F3"),
+        (SortKey::Extension, "확장자", "Ctrl+F4"),
+        (SortKey::Size, "크기", "Ctrl+F6"),
+        (SortKey::Modified, "수정일", "Ctrl+F5"),
+    ] {
+        sort_items.push(item(BgPick::Sort(key), label, keys.into(), sort.key == key));
+    }
+    sort_items.push(Extra::Separator);
+    sort_items.push(item(
+        BgPick::Descending(false),
+        "오름차순",
+        String::new(),
+        !sort.descending,
+    ));
+    sort_items.push(item(
+        BgPick::Descending(true),
+        "내림차순",
+        String::new(),
+        sort.descending,
+    ));
+
+    let mut extras = vec![
+        Extra::Sub {
+            label: "보기".into(),
+            items: view_items,
+        },
+        Extra::Sub {
+            label: "정렬 기준".into(),
+            items: sort_items,
+        },
+    ];
+    let (pick, label, keys) = cmd(Command::Refresh);
+    extras.push(item(pick, label, keys, false));
+    if can_paste {
+        let (pick, label, keys) = cmd(Command::Paste);
+        extras.push(item(pick, label, keys, false));
+    }
+    (extras, picks)
 }
 
 /// An open menu.
@@ -332,12 +435,11 @@ pub enum MenuEvent {
     OpenWithApp(usize),
 }
 
-/// Tooltip of a dimmed item, which does nothing.
+/// Tooltip of a dimmed item, which does nothing. None is dimmed now:
+/// the Windows menu also takes items of several folders.
 pub fn disabled_reason(cmd: Command, f: Facts) -> Option<&'static str> {
-    match cmd {
-        Command::ShellMenu if !f.same_folder => Some("같은 폴더의 항목만 가능"),
-        _ => None,
-    }
+    let _ = (cmd, f);
+    None
 }
 
 impl ContextMenu {
@@ -498,7 +600,8 @@ pub fn ui(
                     }
                     let reason = disabled_reason(cmd, menu.facts);
                     let lit = menu.highlight == Some(i);
-                    let resp = row.show(ui, &label, &cmd.shortcut(is_mac), lit, reason.is_none());
+                    let keys = keys(cmd, menu.facts, is_mac);
+                    let resp = row.show(ui, &label, &keys, lit, reason.is_none());
                     if cmd == Command::OpenWith {
                         menu.sub_anchor = Some(resp.rect);
                     }
@@ -654,10 +757,10 @@ mod tests {
         }
     }
 
-    fn on(shell: shell::Kind, same_folder: bool, f: Facts) -> Facts {
+    fn on(shell: shell::Kind, shell_first: bool, f: Facts) -> Facts {
         Facts {
             shell,
-            same_folder,
+            shell_first,
             ..f
         }
     }
@@ -668,8 +771,11 @@ mod tests {
         let got = items(&lines(&t, on(shell::Kind::Windows, true, facts(1, 0))));
         assert_eq!(got.last(), Some(&ShellMenu));
         assert!(!got.contains(&OpenWith) && !got.contains(&RevealInFinder));
-        // Not in the folder menu (Explorer's background menu is left out).
-        let f = on(shell::Kind::Windows, true, facts(0, 0));
+        // The folder menu ends with it too (Explorer's background menu);
+        // not for a search result list's empty space (no OS kind then).
+        let f = on(shell::Kind::Windows, false, facts(0, 0));
+        assert_eq!(items(&lines(&Target::Folder, f)).last(), Some(&ShellMenu));
+        let f = on(shell::Kind::None, false, facts(0, 0));
         assert!(!items(&lines(&Target::Folder, f)).contains(&ShellMenu));
     }
 
@@ -698,17 +804,97 @@ mod tests {
     }
 
     #[test]
-    fn shell_menu_dimmed_across_folders() {
+    fn shell_menu_runs_for_items_of_several_folders() {
         let t = Target::Items(vec!["a/x.txt".into(), "b/y.txt".into()]);
         let f = on(shell::Kind::Windows, false, facts(2, 0));
-        assert!(disabled_reason(ShellMenu, f).is_some());
-        assert!(disabled_reason(Properties, f).is_none());
+        assert!(disabled_reason(ShellMenu, f).is_none());
         let mut m = ContextMenu::new(0, t, f, Pos2::ZERO, true);
         m.key(Key::End);
-        assert_eq!(m.highlighted(), Some(ShellMenu), "still reachable by keys");
-        assert_eq!(m.key(Key::Enter), None, "but does nothing");
-        let f = on(shell::Kind::Windows, true, facts(2, 0));
-        assert!(disabled_reason(ShellMenu, f).is_none());
+        assert_eq!(m.highlighted(), Some(ShellMenu));
+        assert_eq!(m.key(Key::Enter), Some(MenuEvent::Run(ShellMenu)));
+    }
+
+    #[test]
+    fn setting_and_shift_choose_the_windows_menu() {
+        use shell::Kind::{Mac, None as NoOs, Windows};
+        // Setting off: only Shift opens it; on: Shift opens the app's.
+        assert!(!shell_menu_first(Windows, false, false));
+        assert!(shell_menu_first(Windows, false, true));
+        assert!(shell_menu_first(Windows, true, false));
+        assert!(!shell_menu_first(Windows, true, true));
+        for kind in [Mac, NoOs] {
+            for (setting, shift) in [(true, false), (false, true)] {
+                assert!(!shell_menu_first(kind, setting, shift));
+            }
+        }
+    }
+
+    #[test]
+    fn shell_menu_keys_follow_the_setting() {
+        let off = on(shell::Kind::Windows, false, facts(1, 0));
+        let on_ = on(shell::Kind::Windows, true, facts(1, 0));
+        assert_eq!(keys(ShellMenu, off, false), "Shift+우클릭");
+        assert_eq!(keys(ShellMenu, on_, false), "우클릭");
+        assert_eq!(keys(ClipCopy, on_, false), "Ctrl+C");
+    }
+
+    /// Ids of the items in `extras`, depth first, with their labels and
+    /// checks.
+    fn flat(extras: &[Extra]) -> Vec<(u16, String, bool)> {
+        let mut out = Vec::new();
+        for e in extras {
+            match e {
+                Extra::Item {
+                    id, label, checked, ..
+                } => out.push((*id, label.clone(), *checked)),
+                Extra::Sub { items, .. } => out.extend(flat(items)),
+                Extra::Separator => {}
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn background_lines_like_explorer() {
+        let sort = SortOrder {
+            key: SortKey::Size,
+            descending: true,
+        };
+        let (extras, picks) = background_extras(ViewMode::List, true, sort, false);
+        let labels: Vec<String> = extras
+            .iter()
+            .map(|e| match e {
+                Extra::Sub { label, .. } => format!("{label} ▸"),
+                Extra::Item { label, .. } => label.clone(),
+                Extra::Separator => "-".into(),
+            })
+            .collect();
+        assert_eq!(labels, ["보기 ▸", "정렬 기준 ▸", "새로고침"]);
+        let items = flat(&extras);
+        // Every id indexes its pick, once.
+        assert_eq!(items.len(), picks.len());
+        for (i, (id, _, _)) in items.iter().enumerate() {
+            assert_eq!(usize::from(*id), i);
+        }
+        let checked: Vec<&str> = items
+            .iter()
+            .filter(|(_, _, c)| *c)
+            .map(|(_, l, _)| l.as_str())
+            .collect();
+        assert_eq!(checked, ["목록", "숨김 파일 표시", "크기", "내림차순"]);
+        let at = |pick: BgPick| picks.iter().position(|p| *p == pick).unwrap();
+        assert_eq!(items[at(BgPick::Sort(SortKey::Name))].1, "이름");
+        assert_eq!(items[at(BgPick::Descending(false))].1, "오름차순");
+        assert_eq!(items[at(BgPick::Run(Refresh))].1, "새로고침");
+        assert!(!picks.contains(&BgPick::Run(Paste)));
+    }
+
+    #[test]
+    fn background_paste_only_with_app_clipboard_files() {
+        let (extras, picks) =
+            background_extras(ViewMode::Details, false, SortOrder::default(), true);
+        assert!(matches!(extras.last(), Some(Extra::Item { label, .. }) if label == "붙여넣기"));
+        assert_eq!(picks.last(), Some(&BgPick::Run(Paste)));
     }
 
     #[test]

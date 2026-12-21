@@ -2,8 +2,11 @@
 //!
 //! - Windows: Explorer's own menu for the items (`IContextMenu`), shown
 //!   by the shell and run by the shell (delete, cut, "Open with", zip,
-//!   extensions). Only "rename" comes back, for the app's inline rename:
-//!   the shell's rename needs Explorer's view.
+//!   extensions), also for items of several folders (a search result
+//!   list) and for the folder itself (empty space: new, paste,
+//!   properties). Only "rename" comes back, for the app's inline rename:
+//!   the shell's rename needs Explorer's view. The app may put its own
+//!   lines on top ([`Extra`]: view, sort, refresh, as in Explorer).
 //! - macOS: "Finder에서 보기" (Finder window with the items selected) and
 //!   "다음으로 열기" (apps that can open a file, from Launch Services).
 //! - Linux (development only): none of them.
@@ -48,10 +51,39 @@ pub enum Picked {
     Ran,
     /// "이름 바꾸기": the app's inline rename does it.
     Rename,
+    /// One of the app's lines: its [`Extra::Item`] `id`.
+    Extra(u16),
 }
 
-/// Whether the Windows shell menu can take `paths` at once: one folder
-/// holds them all (the shell builds the menu from one parent folder).
+/// What the Windows menu is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellTarget {
+    /// Files and folders, from one folder or from several.
+    Items(Vec<PathBuf>),
+    /// The folder itself: Explorer's menu for empty space.
+    Background(PathBuf),
+}
+
+/// A line the app puts at the top of the Windows menu (a separator
+/// follows them).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Extra {
+    /// `id` comes back as [`Picked::Extra`]; `keys` shows at the right.
+    Item {
+        id: u16,
+        label: String,
+        keys: String,
+        checked: bool,
+    },
+    Sub {
+        label: String,
+        items: Vec<Extra>,
+    },
+    Separator,
+}
+
+/// Whether one folder holds all of `paths` (the shell's menu is built
+/// from that folder then; items of several folders take another way).
 pub fn same_folder(paths: &[PathBuf]) -> bool {
     let mut parents = paths.iter().map(|p| p.parent());
     match parents.next() {
@@ -63,21 +95,29 @@ pub fn same_folder(paths: &[PathBuf]) -> bool {
 /// Gets what the shell menu ended with (on the shell menu's thread).
 pub type Done = Box<dyn FnOnce(io::Result<Picked>) + Send>;
 
-/// Windows: shows Explorer's menu for `paths` (all in one folder) at
-/// `at`, a point in the client area of `window` in physical pixels, and
-/// runs the choice. `extended`: the menu of `Shift+right click` (more
-/// verbs). Returns at once: the menu runs on its own thread (with its own
-/// hidden window and message loop, so the shell's modal menu loop never
-/// runs inside the app's frame), and `done` gets the outcome there.
-/// Other systems: `done` gets `Unsupported` at once.
-pub fn shell_menu(window: isize, paths: Vec<PathBuf>, at: (i32, i32), extended: bool, done: Done) {
+/// Windows: shows Explorer's menu for `target` with the app's `extra`
+/// lines on top at `at`, a point in the client area of `window` in
+/// physical pixels, and runs the choice. `extended`: the menu of
+/// `Shift+right click` (more verbs). Returns at once: the menu runs on its
+/// own thread (with its own hidden window and message loop, so the
+/// shell's modal menu loop never runs inside the app's frame), and `done`
+/// gets the outcome there. Other systems: `done` gets `Unsupported` at
+/// once.
+pub fn shell_menu(
+    window: isize,
+    target: ShellTarget,
+    extra: Vec<Extra>,
+    at: (i32, i32),
+    extended: bool,
+    done: Done,
+) {
     #[cfg(windows)]
     {
-        win::shell_menu(window, paths, at, extended, done)
+        win::shell_menu(window, target, extra, at, extended, done)
     }
     #[cfg(not(windows))]
     {
-        let _ = (window, paths, at, extended);
+        let _ = (window, target, extra, at, extended);
         done(Err(io::ErrorKind::Unsupported.into()))
     }
 }
@@ -274,6 +314,7 @@ mod win {
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
+        BHID_SFUIObject,
         CMF_CANRENAME,
         CMF_EXTENDEDVERBS,
         CMF_NORMAL,
@@ -289,11 +330,14 @@ mod win {
         // `CMIC_MASK_UNICODE` has the same value; the crate has only this name.
         SEE_MASK_UNICODE as CMIC_MASK_UNICODE,
         SHBindToParent,
+        SHCreateShellItemArrayFromIDLists,
+        SHGetDesktopFolder,
         SHParseDisplayName,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-        GetClientRect, GetCursorPos, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW,
+        GetClientRect, GetCursorPos, GetMessageW, HMENU, InsertMenuW, MF_BYPOSITION, MF_CHECKED,
+        MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW,
         PostThreadMessageW, RegisterClassW, SW_SHOWNORMAL, SetForegroundWindow, TPM_RETURNCMD,
         TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_DRAWITEM, WM_INITMENUPOPUP,
         WM_MEASUREITEM, WM_MENUCHAR, WM_MOUSEMOVE, WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
@@ -301,7 +345,7 @@ mod win {
     };
     use windows::core::{Interface, PCSTR, PCWSTR, PSTR, w};
 
-    use super::{Done, Picked};
+    use super::{Done, Extra, Picked, ShellTarget, same_folder};
 
     /// See [`super::shortcut_folder`]. Runs on the calling (UI) thread:
     /// it reads only the small `.lnk` file.
@@ -353,12 +397,15 @@ mod win {
     /// Command ids the shell may use: `FIRST..=LAST`.
     const FIRST: u32 = 1;
     const LAST: u32 = 0x7FFF;
+    /// The app's lines: `EXTRA_FIRST + id` (menu ids are 16 bits).
+    const EXTRA_FIRST: u32 = 0x8000;
     /// Thread message: requests are waiting in the channel.
     const WM_REQUEST: u32 = WM_APP + 1;
 
     struct Request {
         owner: isize,
-        paths: Vec<PathBuf>,
+        target: ShellTarget,
+        extra: Vec<Extra>,
         at: (i32, i32),
         extended: bool,
         done: Done,
@@ -379,7 +426,8 @@ mod win {
 
     pub fn shell_menu(
         owner: isize,
-        paths: Vec<PathBuf>,
+        target: ShellTarget,
+        extra: Vec<Extra>,
         at: (i32, i32),
         extended: bool,
         done: Done,
@@ -390,7 +438,8 @@ mod win {
         };
         let req = Request {
             owner,
-            paths,
+            target,
+            extra,
             at,
             extended,
             done,
@@ -424,7 +473,7 @@ mod win {
                 while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
                     if msg.message == WM_REQUEST {
                         while let Ok(req) = rx.try_recv() {
-                            let out = show(helper, req.owner, &req.paths, req.at, req.extended);
+                            let out = show(helper, &req);
                             (req.done)(out);
                         }
                         continue;
@@ -540,18 +589,12 @@ mod win {
     /// Shows the menu (on the menu thread), owned by `helper`, at `at` in
     /// the client area of the app window `owner`, and runs the choice.
     /// The app window gets the foreground back afterwards.
-    fn show(
-        helper: HWND,
-        owner: isize,
-        paths: &[PathBuf],
-        at: (i32, i32),
-        extended: bool,
-    ) -> io::Result<Picked> {
-        if paths.is_empty() {
+    fn show(helper: HWND, req: &Request) -> io::Result<Picked> {
+        if matches!(&req.target, ShellTarget::Items(p) if p.is_empty()) {
             return Ok(Picked::Nothing);
         }
-        let owner = HWND(owner as *mut _);
-        let picked = menu_for(helper, owner, paths, at, extended);
+        let owner = HWND(req.owner as *mut _);
+        let picked = menu_for(helper, owner, req);
         // Back to the app (a dialog the command opened comes up on top).
         let _ = unsafe { SetForegroundWindow(owner) };
         picked
@@ -585,42 +628,163 @@ mod win {
         }
     }
 
-    fn menu_for(
-        helper: HWND,
-        owner: HWND,
-        paths: &[PathBuf],
-        at: (i32, i32),
-        extended: bool,
-    ) -> io::Result<Picked> {
-        let mut pidls = Pidls(Vec::with_capacity(paths.len()));
-        for p in paths {
-            let mut pidl = std::ptr::null_mut();
-            unsafe { SHParseDisplayName(PCWSTR(wide(p).as_ptr()), None, &mut pidl, 0, None) }
-                .map_err(err)?;
-            pidls.0.push(pidl);
-        }
-        let folder: IShellFolder = unsafe { SHBindToParent(pidls.0[0], None) }.map_err(err)?;
-        let children: Vec<*const ITEMIDLIST> = pidls
-            .0
-            .iter()
-            .map(|p| unsafe { ILFindLastID(*p) } as *const _)
-            .collect();
-        let menu: IContextMenu =
-            unsafe { folder.GetUIObjectOf(helper, &children, None) }.map_err(err)?;
+    fn parse(path: &Path) -> io::Result<*mut ITEMIDLIST> {
+        let mut pidl = std::ptr::null_mut();
+        unsafe { SHParseDisplayName(PCWSTR(wide(path).as_ptr()), None, &mut pidl, 0, None) }
+            .map_err(err)?;
+        Ok(pidl)
+    }
 
+    /// The shell's menu object for `target`. The id lists are returned
+    /// with it: they must live until the menu is done.
+    fn shell_object(helper: HWND, target: &ShellTarget) -> io::Result<(IContextMenu, Pidls)> {
+        match target {
+            ShellTarget::Background(folder) => {
+                let pidls = Pidls(vec![parse(folder)?]);
+                let desktop = unsafe { SHGetDesktopFolder() }.map_err(err)?;
+                // The desktop's own id list is empty: nothing to bind to.
+                let shell_folder: IShellFolder = if unsafe { (*pidls.0[0]).mkid.cb } == 0 {
+                    desktop
+                } else {
+                    unsafe { desktop.BindToObject(pidls.0[0], None) }.map_err(err)?
+                };
+                // Explorer's own background menu (new, paste, properties,
+                // extensions), as file managers built on the shell get it.
+                let menu = unsafe { shell_folder.CreateViewObject(helper) }.map_err(err)?;
+                Ok((menu, pidls))
+            }
+            ShellTarget::Items(paths) => {
+                let mut pidls = Pidls(Vec::with_capacity(paths.len()));
+                for p in paths {
+                    pidls.0.push(parse(p)?);
+                }
+                let menu = if same_folder(paths) {
+                    let folder: IShellFolder =
+                        unsafe { SHBindToParent(pidls.0[0], None) }.map_err(err)?;
+                    let children: Vec<*const ITEMIDLIST> = pidls
+                        .0
+                        .iter()
+                        .map(|p| unsafe { ILFindLastID(*p) } as *const _)
+                        .collect();
+                    unsafe { folder.GetUIObjectOf(helper, &children, None) }.map_err(err)?
+                } else {
+                    // Several folders (a search result list): a shell item
+                    // array of the whole id lists, as Explorer's search
+                    // results; failing that, the desktop folder, which
+                    // takes whole id lists as its children.
+                    let full: Vec<*const ITEMIDLIST> =
+                        pidls.0.iter().map(|p| *p as *const _).collect();
+                    let by_array = unsafe { SHCreateShellItemArrayFromIDLists(&full) }
+                        .and_then(|a| unsafe { a.BindToHandler(None, &BHID_SFUIObject) });
+                    match by_array {
+                        Ok(menu) => menu,
+                        Err(_) => {
+                            let desktop = unsafe { SHGetDesktopFolder() }.map_err(err)?;
+                            unsafe { desktop.GetUIObjectOf(helper, &full, None) }.map_err(err)?
+                        }
+                    }
+                };
+                Ok((menu, pidls))
+            }
+        }
+    }
+
+    /// Puts the app's lines at the top of `hmenu`, then a separator.
+    fn add_extras(hmenu: HMENU, extras: &[Extra]) -> io::Result<()> {
+        if extras.is_empty() {
+            return Ok(());
+        }
+        for (i, e) in extras.iter().enumerate() {
+            insert_extra(hmenu, i as u32, e)?;
+        }
+        unsafe {
+            InsertMenuW(
+                hmenu,
+                extras.len() as u32,
+                MF_BYPOSITION | MF_SEPARATOR,
+                0,
+                PCWSTR::null(),
+            )
+        }
+        .map_err(err)
+    }
+
+    fn insert_extra(hmenu: HMENU, at: u32, e: &Extra) -> io::Result<()> {
+        let text = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
+        match e {
+            Extra::Item {
+                id,
+                label,
+                keys,
+                checked,
+            } => {
+                // A tab puts the keys in the menu's right column.
+                let shown = if keys.is_empty() {
+                    text(label)
+                } else {
+                    text(&format!("{label}\t{keys}"))
+                };
+                let mut flags = MF_BYPOSITION | MF_STRING;
+                if *checked {
+                    flags |= MF_CHECKED;
+                }
+                let id = (EXTRA_FIRST + u32::from(*id)) as usize;
+                unsafe { InsertMenuW(hmenu, at, flags, id, PCWSTR(shown.as_ptr())) }.map_err(err)
+            }
+            Extra::Sub { label, items } => {
+                let sub = unsafe { CreatePopupMenu() }.map_err(err)?;
+                let filled = items
+                    .iter()
+                    .enumerate()
+                    .try_for_each(|(i, it)| insert_extra(sub, i as u32, it));
+                let shown = text(label);
+                let added = filled.and_then(|()| {
+                    unsafe {
+                        InsertMenuW(
+                            hmenu,
+                            at,
+                            MF_BYPOSITION | MF_POPUP | MF_STRING,
+                            sub.0 as usize,
+                            PCWSTR(shown.as_ptr()),
+                        )
+                    }
+                    .map_err(err)
+                });
+                if added.is_err() {
+                    // Not attached: the parent's `DestroyMenu` misses it.
+                    let _ = unsafe { DestroyMenu(sub) };
+                }
+                added
+            }
+            Extra::Separator => {
+                unsafe { InsertMenuW(hmenu, at, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null()) }
+                    .map_err(err)
+            }
+        }
+    }
+
+    fn menu_for(helper: HWND, owner: HWND, req: &Request) -> io::Result<Picked> {
+        let (menu, pidls) = shell_object(helper, &req.target)?;
         let hmenu = unsafe { CreatePopupMenu() }.map_err(err)?;
         let picked = (|| {
             // `CMF_CANRENAME`: the shell adds "이름 바꾸기" only with it
             // (E2E D2).
-            let mut flags = CMF_NORMAL | CMF_CANRENAME;
-            if extended {
+            let mut flags = CMF_NORMAL;
+            if matches!(req.target, ShellTarget::Items(_)) {
+                flags |= CMF_CANRENAME;
+            }
+            if req.extended {
                 flags |= CMF_EXTENDEDVERBS;
             }
             unsafe { menu.QueryContextMenu(hmenu, 0, FIRST, LAST, flags) }
                 .ok()
                 .map_err(err)?;
+            add_extras(hmenu, &req.extra)?;
 
-            let mut pt = POINT { x: at.0, y: at.1 };
+            let mut pt = POINT {
+                x: req.at.0,
+                y: req.at.1,
+            };
             let _ = unsafe { ClientToScreen(owner, &mut pt) };
 
             CURRENT.with(|c| {
@@ -646,6 +810,9 @@ mod win {
             // Documented follow-up of a menu on a background window.
             let _ = unsafe { PostMessageW(Some(helper), WM_NULL, WPARAM(0), LPARAM(0)) };
             CURRENT.with(|c| *c.borrow_mut() = None);
+            if cmd >= EXTRA_FIRST {
+                return Ok(Picked::Extra((cmd - EXTRA_FIRST) as u16));
+            }
             if cmd < FIRST {
                 return Ok(Picked::Nothing);
             }
@@ -688,9 +855,9 @@ mod win {
             Ok(Picked::Ran)
         })();
         let _ = unsafe { DestroyMenu(hmenu) };
-        // Keep the menu alive until the command ran.
+        // Keep the menu (and the id lists) alive until the command ran.
         drop(menu);
-        drop(folder);
+        drop(pidls);
         picked
     }
 }
