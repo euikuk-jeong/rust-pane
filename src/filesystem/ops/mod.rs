@@ -144,10 +144,36 @@ pub(crate) fn remove_file_or_link(path: &Path) -> io::Result<()> {
     platform::remove_file(path).or_else(|e| fs::remove_dir(path).map_err(|_| e))
 }
 
+/// Every one of `paths` is gone (not found). Any other answer (no
+/// permission, a drive not ready) counts as still there; no paths, not
+/// gone. Cut files moved by another program (Explorer's paste) are told
+/// by this.
+pub fn all_gone(paths: &[PathBuf]) -> bool {
+    !paths.is_empty()
+        && paths
+            .iter()
+            .all(|p| fs::symlink_metadata(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn all_gone_only_when_none_is_found() {
+        let dir = TempDir::new().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        fs::write(&a, b"").unwrap();
+        assert!(!all_gone(&[a.clone(), b.clone()]), "one still there");
+        assert!(all_gone(std::slice::from_ref(&b)));
+        fs::remove_file(&a).unwrap();
+        assert!(all_gone(&[a, b]));
+        assert!(!all_gone(&[]), "nothing is not gone");
+        // A folder counts like a file.
+        assert!(!all_gone(&[dir.path().to_path_buf()]));
+    }
 
     fn names_in(dir: &Path) -> Vec<String> {
         let mut v: Vec<String> = fs::read_dir(dir)

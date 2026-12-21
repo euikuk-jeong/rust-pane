@@ -203,6 +203,8 @@ pub struct RustPaneApp {
     /// The main window's Windows `HWND`, for the shell menu (set every
     /// frame; `None` on other systems).
     hwnd: Option<isize>,
+    /// The main window had the focus last frame.
+    was_focused: bool,
     /// When to re-read both panes after a Windows shell menu command.
     shell_refresh_at: Option<Instant>,
     /// The Windows shell menu that is up (its outcome comes later).
@@ -372,6 +374,7 @@ impl RustPaneApp {
             rename_lock_ask: None,
             context_menu: None,
             hwnd: None,
+            was_focused: true,
             shell_refresh_at: None,
             shell_pending: None,
             pointer_nudge: None,
@@ -1119,6 +1122,20 @@ impl RustPaneApp {
                 self.multi_renamed(ctx, pane, dir, run);
             }
             JobResult::RenameUndone { dir, undone } => self.rename_undone(ctx, dir, undone),
+            JobResult::CutChecked { seq, gone } => {
+                let ours = self.clipboard.as_ref().and_then(|c| c.system_seq) == Some(seq);
+                if gone && ours {
+                    // Moved elsewhere: nothing left to paste, here or in
+                    // Explorer; the lists drop them.
+                    self.clipboard = None;
+                    if let (true, Some(hwnd)) = (file_clipboard::sequence() == seq, self.hwnd) {
+                        file_clipboard::clear(hwnd);
+                    }
+                    for p in 0..2 {
+                        self.refresh(ctx, p);
+                    }
+                }
+            }
         }
     }
 
@@ -2083,6 +2100,25 @@ impl RustPaneApp {
         let mut clip = FileClip::from_paths(kind, &files.paths)?;
         clip.system_seq = Some(seq);
         Some(clip)
+    }
+
+    /// Back in the app with cut files on the OS clipboard (Windows): were
+    /// they moved meanwhile? Explorer's paste moves them without changing
+    /// the clipboard (E2E sysclip S2). Checked off the UI thread.
+    fn check_cut_moved(&mut self, ctx: &egui::Context) {
+        let focused = ctx.input(|i| i.focused);
+        let back = focused && !std::mem::replace(&mut self.was_focused, focused);
+        let Some(c) = self.clipboard.as_ref().filter(|c| c.kind == Kind::Move) else {
+            return;
+        };
+        let (true, Some(seq)) = (back, c.system_seq) else {
+            return;
+        };
+        let sources = c.sources();
+        self.jobs.spawn(ctx, move || JobResult::CutChecked {
+            seq,
+            gone: ops::all_gone(&sources),
+        });
     }
 
     /// The OS clipboard got something else (Windows): the app's files
@@ -3857,6 +3893,7 @@ impl eframe::App for RustPaneApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.note_keys(ctx);
         self.drop_replaced_clip();
+        self.check_cut_moved(ctx);
         self.hwnd = window_handle(frame);
         self.receive_background(ctx);
         self.thumbs.poll(ctx);
