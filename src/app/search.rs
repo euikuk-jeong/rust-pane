@@ -402,7 +402,12 @@ impl SearchWindow {
 
                 ui.label("이름");
                 ui.horizontal(|ui| {
-                    let r = line(ui, &mut f.name, 300.0, "*.rs;*.toml (비우면 모두)");
+                    let r = line(
+                        ui,
+                        &mut f.name,
+                        300.0,
+                        "023 (포함) · *.rs;*.toml · 비우면 모두",
+                    );
                     if focus_name {
                         r.request_focus();
                     }

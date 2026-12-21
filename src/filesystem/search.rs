@@ -5,7 +5,9 @@
 //!
 //! - Names: `;`-separated wildcards (`*.rs;*.toml`, `*` any run, `?` one
 //!   character, `*.*` everything) or a regular expression, matched on the
-//!   whole name (NFC), case ignored unless asked.
+//!   whole name (NFC), case ignored unless asked. A part without `*` or
+//!   `?` is found anywhere in the name: `023` is `*023*` (as Total
+//!   Commander; 2026-12-21, batch 2 item 11).
 //! - Contents: plain text or a regular expression, files only, read to
 //!   the end in pieces; encoding from the first bytes (as `F3`), files
 //!   that start like binary data skipped.
@@ -150,7 +152,7 @@ fn build(pattern: &str, case: bool) -> Result<Regex, String> {
         })
 }
 
-/// `*.rs; a?c` → `^(?:.*\.rs|a.c)$`.
+/// `*.rs; a?c; 023` → `^(?:.*\.rs|a.c|.*023.*)$`.
 fn wildcards(text: &str) -> String {
     let parts: Vec<String> = text
         .split(';')
@@ -159,12 +161,20 @@ fn wildcards(text: &str) -> String {
         .map(|p| {
             let p = if p == "*.*" { "*" } else { p };
             let mut out = String::new();
+            // No wildcard: anywhere in the name.
+            let anywhere = !p.contains(['*', '?']);
+            if anywhere {
+                out.push_str(".*");
+            }
             for c in p.nfc() {
                 match c {
                     '*' => out.push_str(".*"),
                     '?' => out.push('.'),
                     c => out.push_str(&regex::escape(c.encode_utf8(&mut [0; 4]))),
                 }
+            }
+            if anywhere {
+                out.push_str(".*");
             }
             out
         })
@@ -486,6 +496,26 @@ mod tests {
         // `*.*` is everything, `?` one character.
         assert_eq!(run(query(t.path(), "?.rs")).len(), 3);
         assert_eq!(run(query(t.path(), "*.*")).len(), 8);
+    }
+
+    #[test]
+    fn a_part_without_wildcards_is_found_anywhere() {
+        let t = tree();
+        assert_eq!(wildcards("023"), "^(?:.*023.*)$");
+        assert_eq!(wildcards("*.rs; 023"), r"^(?:.*\.rs|.*023.*)$");
+        assert_eq!(
+            run(query(t.path(), "rs")),
+            ["a.rs", "sub/c.rs", "sub/deep/d.rs"]
+        );
+        // Case ignored; a folder too; parts mixed with wildcards.
+        assert_eq!(run(query(t.path(), "txt; deep")), ["b.TXT", "sub/deep"]);
+        assert_eq!(run(query(t.path(), "note;*.TXT")), ["b.TXT", "notes.md"]);
+        // With a wildcard the whole name counts, as before.
+        assert!(run(query(t.path(), "ote*")).is_empty());
+        assert_eq!(run(query(t.path(), "?otes.md")), ["notes.md"]);
+        // Regex characters in plain text are plain.
+        assert!(run(query(t.path(), "a.r.")).is_empty());
+        assert_eq!(run(query(t.path(), ".md")), ["notes.md"]);
     }
 
     #[test]
