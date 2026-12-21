@@ -18,7 +18,7 @@ fn main() -> eframe::Result {
 
     let geometry = startup.settings.window.unwrap_or_default();
     let mut viewport = eframe::egui::ViewportBuilder::default()
-        .with_title("rust-pane")
+        .with_title(app::window_title())
         .with_inner_size([geometry.width, geometry.height])
         .with_min_inner_size([800.0, 500.0])
         .with_maximized(geometry.maximized);
