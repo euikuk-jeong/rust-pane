@@ -67,6 +67,7 @@ use crate::filesystem::path_input::{self, Resolved};
 use crate::filesystem::sort::SortOrder;
 use crate::filesystem::{self, format, listing, name};
 use crate::platform;
+use crate::platform::file_clipboard;
 use crate::platform::shell::{self, Picked, ShellTarget};
 use clipboard::FileClip;
 use context_menu::{BgPick, Command, ContextMenu, Facts, MenuEvent, Target as MenuTarget};
@@ -1993,7 +1994,13 @@ impl RustPaneApp {
                 } else {
                     Kind::Copy
                 };
-                let clip = FileClip::new(kind, tab.path.clone(), names);
+                let mut clip = FileClip::new(kind, tab.path.clone(), names);
+                // Also for Explorer's paste (Windows). If that fails the
+                // app's own paste still works.
+                if let (true, Some(hwnd)) = (file_clipboard::CAN, self.hwnd) {
+                    let cut = kind == Kind::Move;
+                    clip.system_seq = file_clipboard::put(hwnd, &clip.sources(), cut).ok();
+                }
                 self.notice = Some(Notice {
                     text: clip.hint(IS_MAC),
                     error: false,
@@ -2057,8 +2064,45 @@ impl RustPaneApp {
     /// `Cmd/Ctrl+V`: copy or move the clipboard items into the active
     /// pane's folder, no confirm dialog, conflicts asked. Copies pasted
     /// into their own folder are made next to them (`a-복사본.txt`).
+    /// What `Ctrl+V` pastes: the app's files, unless the OS clipboard
+    /// got something newer; then the files on it (copied or cut in
+    /// Explorer), if any.
+    fn clip_to_paste(&mut self) -> Option<FileClip> {
+        if !file_clipboard::CAN {
+            return self.clipboard.clone();
+        }
+        let seq = file_clipboard::sequence();
+        if let Some(c) = &self.clipboard {
+            // Ours is still there, or never went there (put failed).
+            if c.system_seq.is_none_or(|s| s == seq) {
+                return Some(c.clone());
+            }
+        }
+        let files = file_clipboard::take()?;
+        let kind = if files.cut { Kind::Move } else { Kind::Copy };
+        let mut clip = FileClip::from_paths(kind, &files.paths)?;
+        clip.system_seq = Some(seq);
+        Some(clip)
+    }
+
+    /// The OS clipboard got something else (Windows): the app's files
+    /// there are no longer what pastes, nor shown as cut.
+    fn drop_replaced_clip(&mut self) {
+        if !file_clipboard::CAN {
+            return;
+        }
+        let replaced = self
+            .clipboard
+            .as_ref()
+            .and_then(|c| c.system_seq)
+            .is_some_and(|s| s != file_clipboard::sequence());
+        if replaced {
+            self.clipboard = None;
+        }
+    }
+
     fn paste(&mut self) {
-        let Some(clip) = self.clipboard.clone() else {
+        let Some(clip) = self.clip_to_paste() else {
             return;
         };
         if self.refuse_into_results(self.active) {
@@ -2101,6 +2145,10 @@ impl RustPaneApp {
         // Cut items move once; copied ones can be pasted again.
         if clip.kind == Kind::Move {
             self.clipboard = None;
+            // As Explorer after a cut is pasted: nothing left to paste.
+            if let (true, Some(hwnd)) = (clip.system_seq.is_some(), self.hwnd) {
+                file_clipboard::clear(hwnd);
+            }
         }
     }
 
@@ -2279,7 +2327,8 @@ impl RustPaneApp {
         keyboard: bool,
     ) {
         self.recent_popup = None;
-        let can_paste = self.clipboard.is_some();
+        self.drop_replaced_clip();
+        let can_paste = self.clipboard.is_some() || file_clipboard::has_files();
         let tab = self.panes[p].tab_mut();
         // From the keyboard the menu acts like the shortcuts: on the
         // selection, else the cursor entry (review finding: it took the
@@ -2358,7 +2407,7 @@ impl RustPaneApp {
                     tab.view,
                     self.show_hidden,
                     tab.sort,
-                    self.clipboard.is_some(),
+                    self.clipboard.is_some() || file_clipboard::has_files(),
                 );
                 (
                     ShellTarget::Background(tab.path.clone()),
@@ -3807,6 +3856,7 @@ fn window_handle(frame: &eframe::Frame) -> Option<isize> {
 impl eframe::App for RustPaneApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.note_keys(ctx);
+        self.drop_replaced_clip();
         self.hwnd = window_handle(frame);
         self.receive_background(ctx);
         self.thumbs.poll(ctx);

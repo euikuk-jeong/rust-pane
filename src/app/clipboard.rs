@@ -1,6 +1,7 @@
-//! The app's own file clipboard (`Cmd/Ctrl+C`, `X`, `V`) and the text
-//! copies of names and paths (`Cmd/Ctrl+Shift+C`, `Cmd/Ctrl+Alt+C`).
-//! Files never go to the OS clipboard; text does.
+//! The app's file clipboard (`Cmd/Ctrl+C`, `X`, `V`) and the text copies
+//! of names and paths (`Cmd/Ctrl+Shift+C`, `Cmd/Ctrl+Alt+C`). On Windows
+//! the files also go to the OS clipboard, for Explorer, and files copied
+//! in Explorer can be pasted ([`crate::platform::file_clipboard`]).
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -17,6 +18,11 @@ pub struct FileClip {
     /// In list order.
     pub names: Vec<OsString>,
     set: HashSet<OsString>,
+    /// The OS clipboard's sequence number once these files were put
+    /// there (or found there): something newer replaces them.
+    pub system_seq: Option<u32>,
+    /// Taken from the OS clipboard (copied or cut in another program).
+    pub from_system: bool,
 }
 
 impl FileClip {
@@ -27,7 +33,31 @@ impl FileClip {
             parent,
             names,
             set,
+            system_seq: None,
+            from_system: false,
         }
+    }
+
+    /// Files from the OS clipboard: their deepest common folder and the
+    /// paths below it (as items of a search result list). `None` without
+    /// paths or a common folder (different drives).
+    pub fn from_paths(kind: Kind, paths: &[PathBuf]) -> Option<Self> {
+        let first = paths.first()?;
+        let mut parent = first.parent()?.to_path_buf();
+        while !paths.iter().all(|p| p.starts_with(&parent) && p != &parent) {
+            parent = parent.parent()?.to_path_buf();
+        }
+        let names = paths
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&parent)
+                    .map(|r| r.as_os_str().to_os_string())
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        let mut clip = Self::new(kind, parent, names);
+        clip.from_system = true;
+        Some(clip)
     }
 
     pub fn sources(&self) -> Vec<PathBuf> {
@@ -102,6 +132,24 @@ mod tests {
 
     fn names(list: &[&str]) -> Vec<OsString> {
         list.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn from_os_clipboard_paths() {
+        let clip = FileClip::from_paths(Kind::Copy, &["/w/a.txt".into(), "/w/sub".into()]).unwrap();
+        assert_eq!(clip.parent, PathBuf::from("/w"));
+        assert_eq!(clip.names, [OsString::from("a.txt"), "sub".into()]);
+        assert!(clip.from_system && clip.system_seq.is_none());
+        assert_eq!(clip.sources(), [PathBuf::from("/w/a.txt"), "/w/sub".into()]);
+        // Different folders: the common one, names below it.
+        let clip = FileClip::from_paths(Kind::Move, &["/w/x/a".into(), "/w/y/z/b".into()]).unwrap();
+        assert_eq!(clip.parent, PathBuf::from("/w"));
+        assert_eq!(clip.sources(), [PathBuf::from("/w/x/a"), "/w/y/z/b".into()]);
+        // One inside the other: the outer one's folder.
+        let clip = FileClip::from_paths(Kind::Copy, &["/w/x".into(), "/w/x/a".into()]).unwrap();
+        assert_eq!(clip.parent, PathBuf::from("/w"));
+        assert!(FileClip::from_paths(Kind::Copy, &[]).is_none());
+        assert!(FileClip::from_paths(Kind::Copy, &["/".into()]).is_none());
     }
 
     #[test]
