@@ -1341,17 +1341,6 @@ impl RustPaneApp {
     /// Opens a newly waiting conflict question when the user is not busy;
     /// otherwise looks again once the keyboard has rested.
     fn auto_open_conflict(&mut self, ctx: &egui::Context) {
-        let typed = ctx.input(|i| {
-            i.events.iter().any(|e| {
-                matches!(
-                    e,
-                    egui::Event::Key { pressed: true, .. } | egui::Event::Text(_)
-                )
-            })
-        });
-        if typed {
-            self.last_key = Instant::now();
-        }
         let Some(key) = self
             .tasks
             .waiting()
@@ -1377,6 +1366,24 @@ impl RustPaneApp {
                     .saturating_sub(rested)
                     .max(Duration::from_millis(200)),
             );
+        }
+    }
+
+    /// Notes a key or text input for the auto-open quiet time. Called at
+    /// the start of the frame: widgets consume the keys they use (the copy
+    /// dialog's `Enter`), so later in the frame they are gone (E2E
+    /// conflictauto C3).
+    fn note_keys(&mut self, ctx: &egui::Context) {
+        let typed = ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key { pressed: true, .. } | egui::Event::Text(_)
+                )
+            })
+        });
+        if typed {
+            self.last_key = Instant::now();
         }
     }
 
@@ -3653,6 +3660,7 @@ fn window_handle(frame: &eframe::Frame) -> Option<isize> {
 
 impl eframe::App for RustPaneApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.note_keys(ctx);
         self.hwnd = window_handle(frame);
         self.receive_background(ctx);
         self.thumbs.poll(ctx);
