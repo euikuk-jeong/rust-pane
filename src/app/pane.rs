@@ -177,6 +177,16 @@ impl TabState {
         self.generation == 0
     }
 
+    /// A free-locked tab away from its locked folder: that folder, to go
+    /// back to when the tab is shown again or the app starts (2026-12-21,
+    /// batch 2 items 8·9). Other tabs keep where they were.
+    pub fn home_to_return(&self) -> Option<PathBuf> {
+        match &self.lock {
+            Lock::Free { home } if *home != self.path => Some(home.clone()),
+            _ => None,
+        }
+    }
+
     /// The folder the tab is named after: a free lock keeps its locked
     /// folder's name.
     pub fn title_path(&self) -> &Path {
@@ -1299,12 +1309,17 @@ mod tests {
         ));
 
         let mut tab = loaded(false);
+        assert_eq!(tab.home_to_return(), None, "not locked");
+        tab.lock = Lock::Fixed;
+        assert_eq!(tab.home_to_return(), None, "fixed lock never moves");
         tab.lock = Lock::Free {
             home: "/home/u".into(),
         };
+        assert_eq!(tab.home_to_return(), None, "at home");
         tab.refresh(2);
         tab.apply(2, listing("/home", vec![]), false);
         assert_eq!(tab.path, Path::new("/home"));
+        assert_eq!(tab.home_to_return(), Some(PathBuf::from("/home/u")));
     }
 
     #[test]
