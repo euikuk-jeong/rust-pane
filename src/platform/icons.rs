@@ -79,19 +79,64 @@ pub fn content_extent(icon: &Rgba) -> usize {
     extent
 }
 
+/// Shortcut files: Explorer draws its arrow over their icon.
+const LINK_EXT: [&str; 2] = ["lnk", "url"];
+
+/// Whether `key` gets the shortcut arrow over its icon.
+pub fn has_link_overlay(key: &IconKey) -> bool {
+    match key {
+        IconKey::File(p) => p
+            .extension()
+            .is_some_and(|e| LINK_EXT.contains(&e.to_string_lossy().to_lowercase().as_str())),
+        _ => false,
+    }
+}
+
+/// Draws `top` over `base` (same size, straight alpha); a different size
+/// leaves `base` as it is.
+pub fn blend_over(base: &mut Rgba, top: &Rgba) {
+    if base.size != top.size {
+        return;
+    }
+    for (b, t) in base
+        .pixels
+        .chunks_exact_mut(4)
+        .zip(top.pixels.chunks_exact(4))
+    {
+        let ta = f32::from(t[3]) / 255.0;
+        if ta == 0.0 {
+            continue;
+        }
+        let ba = f32::from(b[3]) / 255.0;
+        let out_a = ta + ba * (1.0 - ta);
+        for i in 0..3 {
+            let c = (f32::from(t[i]) * ta + f32::from(b[i]) * ba * (1.0 - ta)) / out_a;
+            b[i] = c.round().clamp(0.0, 255.0) as u8;
+        }
+        b[3] = (out_a * 255.0).round() as u8;
+    }
+}
+
 /// The icon of `key` at a [`bucket`] size; `None` when the system has
 /// none (or no OS icons at all). A per-file key that fails falls back to
-/// its extension's icon.
+/// its extension's icon. Shortcuts get Explorer's arrow (E2E uibatch U7).
 pub fn load(key: &IconKey, px: u32) -> Option<Rgba> {
     #[cfg(windows)]
     {
-        let icon = win::load(key, px).or_else(|| match key {
+        let mut icon = win::load(key, px).or_else(|| match key {
             IconKey::File(p) => win::load(&self::key(p, false).by_ext(), px),
             _ => None,
         })?;
         // A jumbo icon that is a small picture in a corner: the 48 px one.
         if px > 48 && content_extent(&icon) <= 48 {
-            return win::load(key, 48).or(Some(icon));
+            if let Some(small) = win::load(key, 48) {
+                icon = small;
+            }
+        }
+        if has_link_overlay(key) {
+            if let Some(arrow) = win::link_overlay(bucket(icon.size[0] as f32)) {
+                blend_over(&mut icon, &arrow);
+            }
         }
         Some(icon)
     }
@@ -131,8 +176,9 @@ mod win {
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
     use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
     use windows::Win32::UI::Shell::{
-        SHFILEINFOW, SHGFI_FLAGS, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
-        SHGetImageList, SHIL_EXTRALARGE, SHIL_JUMBO, SHIL_LARGE, SHIL_SMALL,
+        IDO_SHGIOI_LINK, SHFILEINFOW, SHGFI_FLAGS, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES,
+        SHGetFileInfoW, SHGetIconOverlayIndexW, SHGetImageList, SHIL_EXTRALARGE, SHIL_JUMBO,
+        SHIL_LARGE, SHIL_SMALL,
     };
     use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
     use windows::core::PCWSTR;
@@ -191,7 +237,19 @@ mod win {
 
     pub fn load(key: &IconKey, px: u32) -> Option<Rgba> {
         COM.with(|_| {});
-        let index = index(key)?;
+        image(index(key)?, px)
+    }
+
+    /// The shortcut arrow at `px` (transparent but the arrow): the
+    /// system image list holds it like any icon.
+    pub fn link_overlay(px: u32) -> Option<Rgba> {
+        COM.with(|_| {});
+        let index = unsafe { SHGetIconOverlayIndexW(PCWSTR::null(), IDO_SHGIOI_LINK as i32) };
+        (index >= 0).then(|| image(index, px)).flatten()
+    }
+
+    /// Image `index` of the system image list of size `px`.
+    fn image(index: i32, px: u32) -> Option<Rgba> {
         let list = match px {
             16 => SHIL_SMALL,
             32 => SHIL_LARGE,
@@ -314,6 +372,47 @@ mod tests {
         assert_eq!(key(app, false).by_ext(), IconKey::Ext("exe".into()));
         // A folder named like an app is still a folder.
         assert_eq!(key(Path::new("/a/x.exe"), true), IconKey::Folder);
+    }
+
+    #[test]
+    fn shortcuts_get_the_arrow() {
+        assert!(has_link_overlay(&key(Path::new("/a/Calc.LNK"), false)));
+        assert!(has_link_overlay(&key(Path::new("/a/site.url"), false)));
+        assert!(!has_link_overlay(&key(Path::new("/a/app.exe"), false)));
+        assert!(!has_link_overlay(&key(Path::new("/a/x.lnk"), true)));
+        assert!(!has_link_overlay(&IconKey::Ext("lnk".into())));
+    }
+
+    #[test]
+    fn blend_puts_top_over_base() {
+        let px = |p: [u8; 4]| Rgba {
+            size: [1, 1],
+            pixels: p.to_vec(),
+        };
+        // Clear top: base stays.
+        let mut b = px([10, 20, 30, 255]);
+        blend_over(&mut b, &px([255, 255, 255, 0]));
+        assert_eq!(b.pixels, [10, 20, 30, 255]);
+        // Solid top: top wins.
+        blend_over(&mut b, &px([200, 0, 0, 255]));
+        assert_eq!(b.pixels, [200, 0, 0, 255]);
+        // Half top on solid base: halfway, still solid.
+        let mut b = px([0, 0, 0, 255]);
+        blend_over(&mut b, &px([255, 255, 255, 128]));
+        assert_eq!(b.pixels[3], 255);
+        assert!((127..=129).contains(&b.pixels[0]));
+        // Over a clear base: the top as it is.
+        let mut b = px([0, 0, 0, 0]);
+        blend_over(&mut b, &px([50, 60, 70, 100]));
+        assert_eq!(b.pixels, [50, 60, 70, 100]);
+        // Sizes differ: nothing.
+        let mut b = px([1, 2, 3, 4]);
+        let wide = Rgba {
+            size: [2, 1],
+            pixels: vec![255; 8],
+        };
+        blend_over(&mut b, &wide);
+        assert_eq!(b.pixels, [1, 2, 3, 4]);
     }
 
     #[test]
