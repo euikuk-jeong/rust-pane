@@ -1127,7 +1127,7 @@ impl RustPaneApp {
                 if gone && ours {
                     // Moved elsewhere: nothing left to paste, here or in
                     // Explorer; the lists drop them.
-                    self.clipboard = None;
+                    self.forget_clip();
                     if let (true, Some(hwnd)) = (file_clipboard::sequence() == seq, self.hwnd) {
                         file_clipboard::clear(hwnd);
                     }
@@ -2123,6 +2123,20 @@ impl RustPaneApp {
 
     /// The OS clipboard got something else (Windows): the app's files
     /// there are no longer what pastes, nor shown as cut.
+    /// No files to paste any more; the hint about them goes too, if it
+    /// is still what the status bar says (E2E sysclip retest).
+    fn forget_clip(&mut self) {
+        if let Some(c) = self.clipboard.take() {
+            if self
+                .notice
+                .as_ref()
+                .is_some_and(|n| n.text == c.hint(IS_MAC))
+            {
+                self.notice = None;
+            }
+        }
+    }
+
     fn drop_replaced_clip(&mut self) {
         if !file_clipboard::CAN {
             return;
@@ -2133,7 +2147,7 @@ impl RustPaneApp {
             .and_then(|c| c.system_seq)
             .is_some_and(|s| s != file_clipboard::sequence());
         if replaced {
-            self.clipboard = None;
+            self.forget_clip();
         }
     }
 
@@ -2180,7 +2194,7 @@ impl RustPaneApp {
         self.submit_job(spec, clip.kind.into(), sources.len(), Some(dest), stamp);
         // Cut items move once; copied ones can be pasted again.
         if clip.kind == Kind::Move {
-            self.clipboard = None;
+            self.forget_clip();
             // As Explorer after a cut is pasted: nothing left to paste.
             if let (true, Some(hwnd)) = (clip.system_seq.is_some(), self.hwnd) {
                 file_clipboard::clear(hwnd);
