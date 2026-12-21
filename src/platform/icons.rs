@@ -92,6 +92,14 @@ pub fn has_link_overlay(key: &IconKey) -> bool {
     }
 }
 
+/// Whether `image` looks like an overlay (mostly clear): a whole icon
+/// drawn "over" another would hide it instead.
+pub fn is_overlay_like(image: &Rgba) -> bool {
+    let total = image.pixels.len() / 4;
+    let solid = image.pixels.chunks_exact(4).filter(|p| p[3] > 0).count();
+    total > 0 && solid * 2 < total
+}
+
 /// Draws `top` over `base` (same size, straight alpha); a different size
 /// leaves `base` as it is.
 pub fn blend_over(base: &mut Rgba, top: &Rgba) {
@@ -134,7 +142,9 @@ pub fn load(key: &IconKey, px: u32) -> Option<Rgba> {
             }
         }
         if has_link_overlay(key) {
-            if let Some(arrow) = win::link_overlay(bucket(icon.size[0] as f32)) {
+            if let Some(arrow) =
+                win::link_overlay(bucket(icon.size[0] as f32)).filter(is_overlay_like)
+            {
                 blend_over(&mut icon, &arrow);
             }
         }
@@ -244,19 +254,30 @@ mod win {
     /// system image list holds it like any icon.
     pub fn link_overlay(px: u32) -> Option<Rgba> {
         COM.with(|_| {});
-        let index = unsafe { SHGetIconOverlayIndexW(PCWSTR::null(), IDO_SHGIOI_LINK as i32) };
+        // An overlay *number* (2 for the arrow), not an image index:
+        // using it as one gave the plain program icon (E2E uibatch retest).
+        let overlay = unsafe { SHGetIconOverlayIndexW(PCWSTR::null(), IDO_SHGIOI_LINK as i32) };
+        if overlay <= 0 {
+            return None;
+        }
+        let index = unsafe { list(px)?.GetOverlayImage(overlay) }.ok()?;
         (index >= 0).then(|| image(index, px)).flatten()
     }
 
-    /// Image `index` of the system image list of size `px`.
-    fn image(index: i32, px: u32) -> Option<Rgba> {
+    /// The system image list of size `px`.
+    fn list(px: u32) -> Option<IImageList> {
         let list = match px {
             16 => SHIL_SMALL,
             32 => SHIL_LARGE,
             48 => SHIL_EXTRALARGE,
             _ => SHIL_JUMBO,
         };
-        let list: IImageList = unsafe { SHGetImageList(list as i32) }.ok()?;
+        unsafe { SHGetImageList(list as i32) }.ok()
+    }
+
+    /// Image `index` of the system image list of size `px`.
+    fn image(index: i32, px: u32) -> Option<Rgba> {
+        let list = list(px)?;
         let icon = unsafe { list.GetIcon(index, ILD_TRANSPARENT.0) }.ok()?;
         let rgba = icon_rgba(icon);
         let _ = unsafe { DestroyIcon(icon) };
@@ -381,6 +402,24 @@ mod tests {
         assert!(!has_link_overlay(&key(Path::new("/a/app.exe"), false)));
         assert!(!has_link_overlay(&key(Path::new("/a/x.lnk"), true)));
         assert!(!has_link_overlay(&IconKey::Ext("lnk".into())));
+    }
+
+    #[test]
+    fn only_mostly_clear_images_are_overlays() {
+        let img = |solid: usize| Rgba {
+            size: [4, 1],
+            pixels: (0..4)
+                .flat_map(|i| [9, 9, 9, if i < solid { 255 } else { 0 }])
+                .collect(),
+        };
+        assert!(is_overlay_like(&img(1)), "an arrow in a corner");
+        assert!(!is_overlay_like(&img(2)), "half covered");
+        assert!(!is_overlay_like(&img(4)), "a whole icon");
+        let empty = Rgba {
+            size: [0, 0],
+            pixels: vec![],
+        };
+        assert!(!is_overlay_like(&empty));
     }
 
     #[test]
