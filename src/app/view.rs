@@ -61,8 +61,14 @@ pub struct PaneOutput {
     /// Where the list is (IME candidate window placement).
     pub list_rect: Rect,
     pub rename: Option<RenameEvent>,
-    /// Rows dragged from the other pane and released on this one.
-    pub dropped: Option<DragFiles>,
+    /// Rows dropped on this pane: on a folder row (into it, also from
+    /// this pane) or on the list (into its folder, from the other pane).
+    pub dropped: Option<(DragFiles, PathBuf)>,
+    /// The folder a drop would go into now, while rows are dragged over
+    /// this pane (the pointer hint says copy or move for it).
+    pub drop_hover: Option<PathBuf>,
+    /// The folder row under a drag, to outline after the rows.
+    drop_row: Option<Rect>,
     /// Middle click on a row: a folder opens in a new tab.
     pub middle_clicked_row: Option<usize>,
     /// Right click in the list: on a row (`Some`) or empty space, and
@@ -105,6 +111,8 @@ impl Default for PaneOutput {
             list_rect: Rect::NOTHING,
             rename: None,
             dropped: None,
+            drop_hover: None,
+            drop_row: None,
             middle_clicked_row: None,
             context_menu: None,
             cursor_rect: None,
@@ -565,6 +573,27 @@ fn item_input(
         let paths = names.iter().map(|n| tab.path.join(n)).collect();
         resp.dnd_set_drag_payload(DragFiles { from: id, paths });
     }
+    // A folder row takes a drop into it, also from this pane; not one of
+    // the dragged items themselves.
+    let folder = match tab.row(index) {
+        Some(Row::Entry(e)) if e.is_dir() => Some(tab.path.join(&e.name)),
+        Some(Row::Parent) => tab.path.parent().map(Path::to_path_buf),
+        _ => None,
+    };
+    let Some(folder) = folder else {
+        return;
+    };
+    if resp
+        .dnd_hover_payload::<DragFiles>()
+        .is_some_and(|f| !f.paths.contains(&folder))
+    {
+        out.drop_hover = Some(folder.clone());
+        out.drop_row = Some(rect);
+    }
+    if let Some(files) = resp.dnd_release_payload::<DragFiles>() {
+        out.dropped = Some(((*files).clone(), folder));
+        out.interacted = true;
+    }
 }
 
 /// The rename field over `rect` when `row` is the entry being renamed.
@@ -617,16 +646,25 @@ fn finish_area(
             }
         }
     }
+    // Folder rows took theirs first (`take_payload`).
     if let Some(files) = bg.dnd_release_payload::<DragFiles>() {
         if files.from != id {
-            out.dropped = Some((*files).clone());
+            out.dropped = Some(((*files).clone(), tab.path.clone()));
             out.interacted = true;
         }
     }
-    if bg
+    if let Some(row) = out.drop_row {
+        ui.painter().rect_stroke(
+            row.shrink(1.0),
+            CornerRadius::same(3),
+            Stroke::new(2.0_f32, pal.active_border),
+            StrokeKind::Inside,
+        );
+    } else if bg
         .dnd_hover_payload::<DragFiles>()
         .is_some_and(|f| f.from != id)
     {
+        out.drop_hover = Some(tab.path.clone());
         ui.painter().rect_stroke(
             area.shrink(1.0),
             CornerRadius::same(2),

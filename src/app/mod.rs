@@ -10,6 +10,7 @@ mod buttons;
 mod clipboard;
 mod context_menu;
 mod dialogs;
+mod drop;
 mod elide;
 mod fonts;
 mod glyphs;
@@ -66,7 +67,7 @@ use crate::filesystem::path_input::{self, Resolved};
 use crate::filesystem::sort::SortOrder;
 use crate::filesystem::{self, format, listing, name};
 use crate::platform;
-use crate::platform::shell::{Picked, ShellTarget};
+use crate::platform::shell::{self, Picked, ShellTarget};
 use clipboard::FileClip;
 use context_menu::{BgPick, Command, ContextMenu, Facts, MenuEvent, Target as MenuTarget};
 use dialogs::{
@@ -163,6 +164,12 @@ pub struct RustPaneApp {
     notice_tx: Sender<String>,
     notice_rx: Receiver<String>,
     help_open: bool,
+    /// While rows are dragged: the folder a drop would go into now, set
+    /// by the place under the pointer each frame.
+    drop_hover: Option<PathBuf>,
+    /// The pointer hint's kind for (folder, keys), `None` = refused there:
+    /// saves disk looks every frame.
+    drop_kind_memo: Option<(PathBuf, drop::Keys, Option<Kind>)>,
     /// ⚙ "정보…" window.
     about: Option<about::About>,
 
@@ -347,6 +354,8 @@ impl RustPaneApp {
             notice_tx,
             notice_rx,
             help_open: false,
+            drop_hover: None,
+            drop_kind_memo: None,
             queue,
             tasks: Tasks::default(),
             panel_open: false,
@@ -572,6 +581,12 @@ impl RustPaneApp {
 
     fn apply_sidebar_output(&mut self, ctx: &egui::Context, out: SidebarOutput) {
         let p = self.active;
+        if out.drop_hover.is_some() {
+            self.drop_hover = out.drop_hover;
+        }
+        if let Some((files, dest)) = out.dropped {
+            self.drop_files(ctx, files, dest, None);
+        }
         if let Some(path) = out.navigate {
             self.quick_search.end();
             self.notice = None;
@@ -799,6 +814,14 @@ impl RustPaneApp {
                     self.new_tab(ctx, p, path);
                 }
                 TabEvent::Move { from, to } => self.panes[p].move_tab(from, to),
+                TabEvent::DropHover(i) => {
+                    self.drop_hover = self.panes[p].tabs.get(i).map(|t| t.path.clone());
+                }
+                TabEvent::DropFiles(i, files) => {
+                    if let Some(dest) = self.panes[p].tabs.get(i).map(|t| t.path.clone()) {
+                        self.drop_files(ctx, files, dest, None);
+                    }
+                }
                 TabEvent::SetLock(i, kind) => self.panes[p].set_lock(i, kind),
                 TabEvent::CloseOthers(keep) => {
                     let active_id = self.panes[p].tab().id;
@@ -1170,27 +1193,40 @@ impl RustPaneApp {
         }
     }
 
-    /// Rows dragged from the other pane onto `pane`. Shift at release = move.
-    fn drop_files(&mut self, ctx: &egui::Context, pane: usize, files: DragFiles) {
-        if self.refuse_into_results(pane) {
+    /// Rows dropped into folder `dest` (a pane's list or folder row, a
+    /// tab, a sidebar place): the copy/move dialog, the kind as Explorer
+    /// picks it ([`drop::kind`]). `list_of`: dropped on that pane's list
+    /// itself (a result list has no folder to take them).
+    fn drop_files(
+        &mut self,
+        ctx: &egui::Context,
+        files: DragFiles,
+        dest: PathBuf,
+        list_of: Option<usize>,
+    ) {
+        if list_of.is_some_and(|p| self.refuse_into_results(p)) {
             return;
         }
-        let from = (0..2).find(|&q| egui::Id::new(("pane", q)) == files.from);
-        let kind = if ctx.input(|i| i.modifiers.shift) {
-            Kind::Move
-        } else {
-            Kind::Copy
-        };
-        let stamp = from.map(|q| self.stamp(q));
-        let dest = self.panes[pane].tab().path.clone();
+        if let Some(why) = drop::refusal(&files.paths, &dest) {
+            self.notice = Some(Notice {
+                text: why.into(),
+                error: true,
+            });
+            return;
+        }
         if self.refuse_clash(&files.paths) {
             return;
         }
+        let from = (0..2).find(|&q| egui::Id::new(("pane", q)) == files.from);
+        let keys = drop::Keys::from(&ctx.input(|i| i.modifiers), IS_MAC);
+        let kind = drop::kind(&files.paths, &dest, keys);
+        let stamp = from.map(|q| self.stamp(q));
         self.confirm = Some(Confirm::new(kind, files.paths, stamp, dest));
     }
 
-    /// Files dropped from Explorer/Finder: copy into the pane under the
-    /// pointer (the OS does not tell the modifiers, so always the default).
+    /// Files dropped from Explorer/Finder: into the pane under the pointer
+    /// (the OS does not tell the modifiers: move on the same volume, else
+    /// copy).
     fn drop_os_files(&mut self, ctx: &egui::Context) {
         let (paths, pos) = ctx.input(|i| {
             let paths: Vec<PathBuf> = i
@@ -1214,6 +1250,14 @@ impl RustPaneApp {
             });
             return;
         }
+        // The OS cursor first: after a drag out and back in, egui's pointer
+        // is where the drag left the window.
+        let ppp = ctx.pixels_per_point();
+        let pos = self
+            .hwnd
+            .and_then(shell::cursor_in)
+            .map(|(x, y)| egui::pos2(x as f32 / ppp, y as f32 / ppp))
+            .or(pos);
         let pane = pos
             .and_then(|pos| (0..2).find(|&q| self.list_rect[q].contains(pos)))
             .unwrap_or(self.active);
@@ -1221,7 +1265,17 @@ impl RustPaneApp {
             return;
         }
         let dest = self.panes[pane].tab().path.clone();
-        self.confirm = Some(Confirm::new(Kind::Copy, paths, None, dest));
+        // Also rows dragged out and back in (the drag went to Windows).
+        if let Some(why) = drop::refusal(&paths, &dest) {
+            self.notice = Some(Notice {
+                text: why.into(),
+                error: true,
+            });
+            return;
+        }
+        // The OS does not tell the keys: by volume only.
+        let kind = drop::kind(&paths, &dest, drop::Keys::default());
+        self.confirm = Some(Confirm::new(kind, paths, None, dest));
     }
 
     fn confirm_dialog(&mut self, ctx: &egui::Context, pal: &Palette) {
@@ -2187,8 +2241,12 @@ impl RustPaneApp {
             Some(RenameEvent::Cancel) => self.end_rename(ctx),
             None => {}
         }
-        if let Some(files) = out.dropped {
-            self.drop_files(ctx, p, files);
+        if out.drop_hover.is_some() {
+            self.drop_hover = out.drop_hover;
+        }
+        if let Some((files, dest)) = out.dropped {
+            let list = dest == self.panes[p].tab().path;
+            self.drop_files(ctx, files, dest, list.then_some(p));
         }
         // A folder row only; the cursor stays where it is.
         if let Some(row) = out.middle_clicked_row {
@@ -3347,25 +3405,103 @@ impl RustPaneApp {
         }
     }
 
-    /// While rows are dragged: what and how, next to the pointer.
-    fn drag_tooltip(&self, ctx: &egui::Context) {
+    /// Rows dragged out of the window (Windows): the shell's drag takes
+    /// over, so Explorer, the desktop and other apps can take them. It
+    /// runs until the button is released; then both panes are read again
+    /// (a move into Explorer removes the items here).
+    fn drag_out(&mut self, ctx: &egui::Context) {
+        if !shell::CAN_DRAG_OUT {
+            return;
+        }
         let Some(files) = egui::DragAndDrop::payload::<DragFiles>(ctx) else {
             return;
         };
-        let move_ = ctx.input(|i| i.modifiers.shift);
-        let text = format!(
-            "{}개 항목 {} (Shift: 이동)",
-            files.paths.len(),
-            if move_ { "이동" } else { "복사" }
-        );
-        egui::Tooltip::always_open(
-            ctx.clone(),
-            egui::LayerId::background(),
+        let (down, pos) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
+        let inside = pos.is_some_and(|p| ctx.screen_rect().contains(p));
+        let Some(window) = self.hwnd.filter(|_| down && !inside) else {
+            return;
+        };
+        egui::DragAndDrop::clear_payload(ctx);
+        ctx.stop_dragging();
+        self.drop_kind_memo = None;
+        match shell::drag_out(window, &files.paths) {
+            Ok(shell::DragOut::Dropped) => {
+                for p in 0..2 {
+                    self.refresh(ctx, p);
+                }
+                // Explorer moves on its own thread after the drop: read
+                // again once it is done (E2E dragdrop D13).
+                self.shell_refresh_at = Some(Instant::now() + SHELL_REFRESH_DELAY);
+                // The timer is looked at early in the frame, before this:
+                // without a frame due, an idle app never reads again
+                // (E2E dragdrop retest R6).
+                ctx.request_repaint_after(SHELL_REFRESH_DELAY);
+            }
+            Ok(shell::DragOut::Cancelled) => {}
+            Err(e) => {
+                self.notice = Some(Notice {
+                    text: format!("밖으로 끌 수 없습니다: {e}"),
+                    error: true,
+                });
+            }
+        }
+    }
+
+    /// While rows are dragged: what and how, next to the pointer.
+    fn drag_tooltip(&mut self, ctx: &egui::Context) {
+        let Some(files) = egui::DragAndDrop::payload::<DragFiles>(ctx) else {
+            self.drop_kind_memo = None;
+            return;
+        };
+        let keys = drop::Keys::from(&ctx.input(|i| i.modifiers), IS_MAC);
+        let kind = self
+            .drop_hover
+            .clone()
+            .and_then(|dest| match &self.drop_kind_memo {
+                Some((d, k, kind)) if *d == dest && *k == keys => *kind,
+                _ => {
+                    let kind = drop::refusal(&files.paths, &dest)
+                        .is_none()
+                        .then(|| drop::kind(&files.paths, &dest, keys));
+                    self.drop_kind_memo = Some((dest, keys, kind));
+                    kind
+                }
+            });
+        let text = drop::tip(files.paths.len(), kind, IS_MAC);
+        let Some(pointer) = ctx.input(|i| i.pointer.latest_pos()) else {
+            return;
+        };
+        // Painted, not a tooltip widget: one line (a tooltip wrapped it in
+        // a tall column), and nothing over the pointer that could take the
+        // drop from the place under it (E2E dragdrop D9, the home item).
+        let style = ctx.style();
+        let visuals = &style.visuals;
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
             egui::Id::new("drag-tip"),
-            egui::PopupAnchor::Pointer,
-        )
-        .gap(12.0)
-        .show(|ui| ui.label(text));
+        ));
+        let font = egui::TextStyle::Body.resolve(&style);
+        let galley = painter.layout_no_wrap(text, font, visuals.text_color());
+        let pad = egui::vec2(8.0, 4.0);
+        let size = galley.size() + pad * 2.0;
+        let screen = ctx.screen_rect();
+        let gap = 16.0;
+        let mut min = pointer + egui::vec2(gap, gap);
+        if min.x + size.x > screen.right() {
+            min.x = (pointer.x - gap - size.x).max(screen.left());
+        }
+        if min.y + size.y > screen.bottom() {
+            min.y = (pointer.y - gap - size.y).max(screen.top());
+        }
+        let rect = egui::Rect::from_min_size(min, size);
+        painter.rect(
+            rect,
+            egui::CornerRadius::same(4),
+            visuals.window_fill,
+            visuals.window_stroke,
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(rect.min + pad, galley, visuals.text_color());
     }
 
     /// Draws the status bar; returns the ⚙ menu's settings and whether the
@@ -3401,6 +3537,7 @@ impl RustPaneApp {
 
     /// Sidebar, then the two panes with the divider between them.
     fn main_area(&mut self, ctx: &egui::Context, pal: &Palette) {
+        self.drop_hover = None;
         let window_w = ctx.screen_rect().width() * ctx.zoom_factor();
         if layout::sidebar_shown(self.show_sidebar, window_w) {
             let (lo, hi) = config::SIDEBAR_WIDTH_RANGE;
@@ -3762,6 +3899,7 @@ impl eframe::App for RustPaneApp {
         // What the thumbnail views asked for this frame becomes the queue.
         self.thumbs.end_frame(ctx);
         self.drop_os_files(ctx);
+        self.drag_out(ctx);
         self.drag_tooltip(ctx);
         self.recent_popup_ui(ctx, &pal);
         self.context_menu_ui(ctx, &pal);

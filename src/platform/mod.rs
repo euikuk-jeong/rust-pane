@@ -58,6 +58,14 @@ pub fn same_entry(a: &Path, b: &Path) -> bool {
     imp::same_entry(a, b)
 }
 
+/// Whether `a` and `b` are on one volume, so a move there is a rename
+/// (drag and drop moves by default then, as Explorer). Windows: the
+/// drive letter or the UNC share. Unix: the device of the existing paths
+/// (links followed); `false` when one cannot be read.
+pub fn same_volume(a: &Path, b: &Path) -> bool {
+    imp::same_volume(a, b)
+}
+
 /// Whether `path` is on a network drive (thumbnails stay off there by
 /// default). Windows: UNC paths and mapped network drives. macOS and
 /// Linux: always `false` for now. May wait on the network: call it off
@@ -163,6 +171,13 @@ mod imp {
 
     pub fn symlink(_original: &Path, target: &Path, link: &Path) -> io::Result<()> {
         std::os::unix::fs::symlink(target, link)
+    }
+
+    pub fn same_volume(a: &Path, b: &Path) -> bool {
+        match (fs::metadata(a), fs::metadata(b)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev(),
+            _ => false,
+        }
     }
 
     pub fn same_entry(a: &Path, b: &Path) -> bool {
@@ -291,6 +306,28 @@ mod imp {
 
     /// No stable file id in std on Windows; the final path from the OS
     /// carries the stored letter case, so one file gives one path.
+    pub fn same_volume(a: &Path, b: &Path) -> bool {
+        matches!((volume_key(a), volume_key(b)), (Some(x), Some(y)) if x == y)
+    }
+
+    /// `C:` or `\\server\share`, lowercased; `None` for a relative path.
+    pub(super) fn volume_key(path: &Path) -> Option<String> {
+        use std::path::{Component, Prefix};
+        let Some(Component::Prefix(p)) = path.components().next() else {
+            return None;
+        };
+        let key = match p.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => format!("{}:", d as char),
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => format!(
+                "\\\\{}\\{}",
+                server.to_string_lossy(),
+                share.to_string_lossy()
+            ),
+            _ => p.as_os_str().to_string_lossy().into_owned(),
+        };
+        Some(key.to_lowercase())
+    }
+
     pub fn same_entry(a: &Path, b: &Path) -> bool {
         match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
             (Ok(a), Ok(b)) => a == b,
@@ -353,6 +390,40 @@ mod tests {
         let path = dir.path().join(name);
         let meta = fs::symlink_metadata(&path).unwrap();
         is_hidden(OsStr::new(name), Some(&meta))
+    }
+
+    #[test]
+    fn same_volume_for_paths_in_one_temp_dir() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir(dir.path().join("a")).unwrap();
+        fs::write(dir.path().join("f.txt"), "").unwrap();
+        assert!(same_volume(
+            &dir.path().join("a"),
+            &dir.path().join("f.txt")
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn volume_keys_by_drive_or_share() {
+        use std::path::Path;
+        let k = |p: &str| imp::volume_key(Path::new(p));
+        assert_eq!(k(r"C:\a\b"), Some("c:".into()));
+        assert_eq!(k(r"c:\x"), k(r"C:\y"));
+        assert_ne!(k(r"C:\a"), k(r"D:\a"));
+        assert_eq!(k(r"\\?\C:\a"), Some("c:".into()));
+        assert_eq!(k(r"\\Srv\Share\a"), Some(r"\\srv\share".into()));
+        assert_ne!(k(r"\\srv\one\a"), k(r"\\srv\two\a"));
+        assert_eq!(k(r"relative\path"), None);
+        assert!(same_volume(Path::new(r"C:\a"), Path::new(r"c:\b\c")));
+        assert!(!same_volume(Path::new(r"C:\a"), Path::new(r"D:\a")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_path_is_not_same_volume() {
+        let dir = TempDir::new().unwrap();
+        assert!(!same_volume(dir.path(), &dir.path().join("missing")));
     }
 
     #[test]

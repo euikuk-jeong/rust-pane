@@ -9,6 +9,7 @@ use eframe::egui;
 use super::glyphs::{self, Glyph};
 use super::layout;
 use super::theme::Palette;
+use super::view::DragFiles;
 use crate::filesystem::name;
 
 #[derive(Debug, Default)]
@@ -17,6 +18,10 @@ pub struct SidebarOutput {
     pub add_favorite: bool,
     pub remove_favorite: Option<usize>,
     pub collapse: bool,
+    /// Rows dragged over a place now: its path (the pointer hint).
+    pub drop_hover: Option<PathBuf>,
+    /// Rows dropped on a place: into its path.
+    pub dropped: Option<(DragFiles, PathBuf)>,
 }
 
 pub struct Places<'a> {
@@ -71,6 +76,18 @@ pub fn sidebar_ui(
             .on_hover_text(name::display(path.as_os_str()));
         if resp.clicked() {
             out.navigate = Some(path.to_path_buf());
+        }
+        if resp.dnd_hover_payload::<DragFiles>().is_some() {
+            out.drop_hover = Some(path.to_path_buf());
+            ui.painter().rect_stroke(
+                resp.rect,
+                egui::CornerRadius::same(4),
+                egui::Stroke::new(2.0_f32, pal.active_border),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if let Some(files) = resp.dnd_release_payload::<DragFiles>() {
+            out.dropped = Some(((*files).clone(), path.to_path_buf()));
         }
         resp
     };
