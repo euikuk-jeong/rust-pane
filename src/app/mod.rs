@@ -3432,6 +3432,10 @@ impl RustPaneApp {
                 // Explorer moves on its own thread after the drop: read
                 // again once it is done (E2E dragdrop D13).
                 self.shell_refresh_at = Some(Instant::now() + SHELL_REFRESH_DELAY);
+                // The timer is looked at early in the frame, before this:
+                // without a frame due, an idle app never reads again
+                // (E2E dragdrop retest R6).
+                ctx.request_repaint_after(SHELL_REFRESH_DELAY);
             }
             Ok(shell::DragOut::Cancelled) => {}
             Err(e) => {
