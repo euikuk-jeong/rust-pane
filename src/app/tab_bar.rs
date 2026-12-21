@@ -5,13 +5,14 @@
 //! scrolls sideways and keeps the active tab in view.
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Id, Pos2, Rect, Sense, Shape, Stroke, TextStyle,
-    Ui, Vec2,
+    self, Align2, Color32, CornerRadius, FontId, Id, Pos2, Rect, Sense, Shape, Stroke, StrokeKind,
+    TextStyle, Ui, Vec2,
 };
 
 use super::elide;
 use super::tabs::LockKind;
 use super::theme::Palette;
+use super::view::DragFiles;
 
 const MIN_TAB_WIDTH: f32 = 80.0;
 const MAX_TAB_WIDTH: f32 = 200.0;
@@ -32,7 +33,7 @@ pub struct TabInfo {
     pub alone: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TabEvent {
     Activate(usize),
     /// `×`, middle click or the menu; the app applies the lock rules.
@@ -56,6 +57,10 @@ pub enum TabEvent {
     CloseDuplicates,
     /// Double click on a free-locked tab: back to its locked folder.
     GoHome(usize),
+    /// Rows dragged over tab `i` now (the pointer hint).
+    DropHover(usize),
+    /// Rows dropped on tab `i`: into its folder.
+    DropFiles(usize, DragFiles),
 }
 
 /// Drag payload: tab `index` of the bar `bar`.
@@ -267,6 +272,23 @@ fn one_tab(
                 from: drag.index,
                 to: i,
             });
+        }
+    }
+
+    // Files dragged from a list: into this tab's folder (not a result
+    // list, which has no folder of its own).
+    if !info.results {
+        if resp.dnd_hover_payload::<DragFiles>().is_some() {
+            events.push(TabEvent::DropHover(i));
+            ui.painter().rect_stroke(
+                rect.shrink(1.0),
+                CornerRadius::same(4),
+                Stroke::new(2.0_f32, pal.active_border),
+                StrokeKind::Inside,
+            );
+        }
+        if let Some(files) = resp.dnd_release_payload::<DragFiles>() {
+            events.push(TabEvent::DropFiles(i, (*files).clone()));
         }
     }
 

@@ -10,6 +10,7 @@ mod buttons;
 mod clipboard;
 mod context_menu;
 mod dialogs;
+mod drop;
 mod elide;
 mod fonts;
 mod glyphs;
@@ -163,6 +164,12 @@ pub struct RustPaneApp {
     notice_tx: Sender<String>,
     notice_rx: Receiver<String>,
     help_open: bool,
+    /// While rows are dragged: the folder a drop would go into now, set
+    /// by the place under the pointer each frame.
+    drop_hover: Option<PathBuf>,
+    /// The pointer hint's kind for (folder, keys), `None` = refused there:
+    /// saves disk looks every frame.
+    drop_kind_memo: Option<(PathBuf, drop::Keys, Option<Kind>)>,
     /// ⚙ "정보…" window.
     about: Option<about::About>,
 
@@ -341,6 +348,8 @@ impl RustPaneApp {
             notice_tx,
             notice_rx,
             help_open: false,
+            drop_hover: None,
+            drop_kind_memo: None,
             queue,
             tasks: Tasks::default(),
             panel_open: false,
@@ -564,6 +573,12 @@ impl RustPaneApp {
 
     fn apply_sidebar_output(&mut self, ctx: &egui::Context, out: SidebarOutput) {
         let p = self.active;
+        if out.drop_hover.is_some() {
+            self.drop_hover = out.drop_hover;
+        }
+        if let Some((files, dest)) = out.dropped {
+            self.drop_files(ctx, files, dest, None);
+        }
         if let Some(path) = out.navigate {
             self.quick_search.end();
             self.notice = None;
@@ -791,6 +806,14 @@ impl RustPaneApp {
                     self.new_tab(ctx, p, path);
                 }
                 TabEvent::Move { from, to } => self.panes[p].move_tab(from, to),
+                TabEvent::DropHover(i) => {
+                    self.drop_hover = self.panes[p].tabs.get(i).map(|t| t.path.clone());
+                }
+                TabEvent::DropFiles(i, files) => {
+                    if let Some(dest) = self.panes[p].tabs.get(i).map(|t| t.path.clone()) {
+                        self.drop_files(ctx, files, dest, None);
+                    }
+                }
                 TabEvent::SetLock(i, kind) => self.panes[p].set_lock(i, kind),
                 TabEvent::CloseOthers(keep) => {
                     let active_id = self.panes[p].tab().id;
@@ -1162,27 +1185,40 @@ impl RustPaneApp {
         }
     }
 
-    /// Rows dragged from the other pane onto `pane`. Shift at release = move.
-    fn drop_files(&mut self, ctx: &egui::Context, pane: usize, files: DragFiles) {
-        if self.refuse_into_results(pane) {
+    /// Rows dropped into folder `dest` (a pane's list or folder row, a
+    /// tab, a sidebar place): the copy/move dialog, the kind as Explorer
+    /// picks it ([`drop::kind`]). `list_of`: dropped on that pane's list
+    /// itself (a result list has no folder to take them).
+    fn drop_files(
+        &mut self,
+        ctx: &egui::Context,
+        files: DragFiles,
+        dest: PathBuf,
+        list_of: Option<usize>,
+    ) {
+        if list_of.is_some_and(|p| self.refuse_into_results(p)) {
             return;
         }
-        let from = (0..2).find(|&q| egui::Id::new(("pane", q)) == files.from);
-        let kind = if ctx.input(|i| i.modifiers.shift) {
-            Kind::Move
-        } else {
-            Kind::Copy
-        };
-        let stamp = from.map(|q| self.stamp(q));
-        let dest = self.panes[pane].tab().path.clone();
+        if let Some(why) = drop::refusal(&files.paths, &dest) {
+            self.notice = Some(Notice {
+                text: why.into(),
+                error: true,
+            });
+            return;
+        }
         if self.refuse_clash(&files.paths) {
             return;
         }
+        let from = (0..2).find(|&q| egui::Id::new(("pane", q)) == files.from);
+        let keys = drop::Keys::from(&ctx.input(|i| i.modifiers), IS_MAC);
+        let kind = drop::kind(&files.paths, &dest, keys);
+        let stamp = from.map(|q| self.stamp(q));
         self.confirm = Some(Confirm::new(kind, files.paths, stamp, dest));
     }
 
-    /// Files dropped from Explorer/Finder: copy into the pane under the
-    /// pointer (the OS does not tell the modifiers, so always the default).
+    /// Files dropped from Explorer/Finder: into the pane under the pointer
+    /// (the OS does not tell the modifiers: move on the same volume, else
+    /// copy).
     fn drop_os_files(&mut self, ctx: &egui::Context) {
         let (paths, pos) = ctx.input(|i| {
             let paths: Vec<PathBuf> = i
@@ -1213,7 +1249,9 @@ impl RustPaneApp {
             return;
         }
         let dest = self.panes[pane].tab().path.clone();
-        self.confirm = Some(Confirm::new(Kind::Copy, paths, None, dest));
+        // The OS does not tell the keys: by volume only.
+        let kind = drop::kind(&paths, &dest, drop::Keys::default());
+        self.confirm = Some(Confirm::new(kind, paths, None, dest));
     }
 
     fn confirm_dialog(&mut self, ctx: &egui::Context, pal: &Palette) {
@@ -2120,8 +2158,12 @@ impl RustPaneApp {
             Some(RenameEvent::Cancel) => self.end_rename(ctx),
             None => {}
         }
-        if let Some(files) = out.dropped {
-            self.drop_files(ctx, p, files);
+        if out.drop_hover.is_some() {
+            self.drop_hover = out.drop_hover;
+        }
+        if let Some((files, dest)) = out.dropped {
+            let list = dest == self.panes[p].tab().path;
+            self.drop_files(ctx, files, dest, list.then_some(p));
         }
         // A folder row only; the cursor stays where it is.
         if let Some(row) = out.middle_clicked_row {
@@ -3281,16 +3323,26 @@ impl RustPaneApp {
     }
 
     /// While rows are dragged: what and how, next to the pointer.
-    fn drag_tooltip(&self, ctx: &egui::Context) {
+    fn drag_tooltip(&mut self, ctx: &egui::Context) {
         let Some(files) = egui::DragAndDrop::payload::<DragFiles>(ctx) else {
+            self.drop_kind_memo = None;
             return;
         };
-        let move_ = ctx.input(|i| i.modifiers.shift);
-        let text = format!(
-            "{}개 항목 {} (Shift: 이동)",
-            files.paths.len(),
-            if move_ { "이동" } else { "복사" }
-        );
+        let keys = drop::Keys::from(&ctx.input(|i| i.modifiers), IS_MAC);
+        let kind = self
+            .drop_hover
+            .clone()
+            .and_then(|dest| match &self.drop_kind_memo {
+                Some((d, k, kind)) if *d == dest && *k == keys => *kind,
+                _ => {
+                    let kind = drop::refusal(&files.paths, &dest)
+                        .is_none()
+                        .then(|| drop::kind(&files.paths, &dest, keys));
+                    self.drop_kind_memo = Some((dest, keys, kind));
+                    kind
+                }
+            });
+        let text = drop::tip(files.paths.len(), kind, IS_MAC);
         egui::Tooltip::always_open(
             ctx.clone(),
             egui::LayerId::background(),
@@ -3334,6 +3386,7 @@ impl RustPaneApp {
 
     /// Sidebar, then the two panes with the divider between them.
     fn main_area(&mut self, ctx: &egui::Context, pal: &Palette) {
+        self.drop_hover = None;
         let window_w = ctx.screen_rect().width() * ctx.zoom_factor();
         if layout::sidebar_shown(self.show_sidebar, window_w) {
             let (lo, hi) = config::SIDEBAR_WIDTH_RANGE;
