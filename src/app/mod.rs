@@ -203,8 +203,6 @@ pub struct RustPaneApp {
     /// The main window's Windows `HWND`, for the shell menu (set every
     /// frame; `None` on other systems).
     hwnd: Option<isize>,
-    /// The main window had the focus last frame.
-    was_focused: bool,
     /// When to re-read both panes after a Windows shell menu command.
     shell_refresh_at: Option<Instant>,
     /// The Windows shell menu that is up (its outcome comes later).
@@ -374,7 +372,6 @@ impl RustPaneApp {
             rename_lock_ask: None,
             context_menu: None,
             hwnd: None,
-            was_focused: true,
             shell_refresh_at: None,
             shell_pending: None,
             pointer_nudge: None,
@@ -2110,8 +2107,13 @@ impl RustPaneApp {
     /// they moved meanwhile? Explorer's paste moves them without changing
     /// the clipboard (E2E sysclip S2). Checked off the UI thread.
     fn check_cut_moved(&mut self, ctx: &egui::Context) {
-        let focused = ctx.input(|i| i.focused);
-        let back = focused && !std::mem::replace(&mut self.was_focused, focused);
+        // The same signal as the re-read on return below: tracking
+        // `i.focused` missed it on Windows (E2E sysclip retest 3).
+        let back = ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::WindowFocused(true)))
+        });
         let Some(c) = self.clipboard.as_ref().filter(|c| c.kind == Kind::Move) else {
             return;
         };
