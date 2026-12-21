@@ -16,9 +16,15 @@ const MARGIN: f32 = 24.0;
 
 pub struct JobsWindow {
     viewport: egui::ViewportId,
-    /// Where it first opens (screen points), fixed once: a builder that
-    /// changes every frame would move the window back each frame.
-    at: Option<Pos2>,
+    /// Where it opens (screen points) and its size, fixed while it is
+    /// shown: a builder that changes every frame would move the window
+    /// back each frame.
+    place: Option<(Pos2, Vec2)>,
+    /// Where it was last seen, kept for the next opening (E2E jobswindow
+    /// J3: a moved window came back at the first place).
+    seen: Option<(Pos2, Vec2)>,
+    /// Shown last frame.
+    open: bool,
     /// Bring it to the front on the next frame (badge, `Ctrl+J`).
     raise: bool,
 }
@@ -27,7 +33,9 @@ impl JobsWindow {
     pub fn new() -> Self {
         Self {
             viewport: egui::ViewportId::from_hash_of("jobs-window"),
-            at: None,
+            place: None,
+            seen: None,
+            open: false,
             raise: false,
         }
     }
@@ -37,18 +45,30 @@ impl JobsWindow {
         self.raise = true;
     }
 
+    /// Not drawn this frame: the window is gone, and opens next time
+    /// where it was last.
+    pub fn hide(&mut self) {
+        self.open = false;
+    }
+
     /// Draws the window; the actions of its buttons, `Hide` when closed
     /// (its `×` or `Esc`).
     pub fn show(&mut self, ctx: &egui::Context, tasks: &Tasks, pal: &Palette) -> Vec<PanelAction> {
-        let main = ctx.input(|i| i.viewport().outer_rect);
-        let at = *self.at.get_or_insert_with(|| first_position(main, SIZE));
+        if !std::mem::replace(&mut self.open, true) || self.place.is_none() {
+            let main = ctx.input(|i| i.viewport().outer_rect);
+            self.place = Some(
+                self.seen
+                    .unwrap_or_else(|| (first_position(main, SIZE), SIZE)),
+            );
+        }
+        let (at, size) = self.place.unwrap_or((Pos2::ZERO, SIZE));
         if std::mem::take(&mut self.raise) {
             ctx.send_viewport_cmd_to(self.viewport, egui::ViewportCommand::Focus);
         }
         let title = format!("작업 ({})", tasks.list.len());
         let builder = egui::ViewportBuilder::default()
             .with_title(&title)
-            .with_inner_size(SIZE)
+            .with_inner_size(size)
             .with_min_inner_size(MIN_SIZE)
             .with_position(at)
             // Opening must not take the keyboard from the list.
@@ -66,6 +86,10 @@ impl JobsWindow {
                     actions.push(PanelAction::Hide);
                 }
                 return;
+            }
+            let info = ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect));
+            if let (Some(outer), Some(inner)) = info {
+                self.seen = Some((outer.min, inner.size()));
             }
             if ctx.input(|i| i.viewport().close_requested())
                 || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))

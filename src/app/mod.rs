@@ -3898,9 +3898,14 @@ impl eframe::App for RustPaneApp {
                 self.jobs_window.raise();
             }
         }
-        if self.panel_open && !self.tasks.is_empty() {
+        // Not over the conflict question: on Windows the jobs window stays
+        // above the main one and hid its buttons (E2E jobswindow J6 note);
+        // it comes back, where it was, once answered.
+        if self.panel_open && !self.tasks.is_empty() && !self.conflict_open {
             let actions = self.jobs_window.show(ctx, &self.tasks, &pal);
             self.apply_panel_actions(ctx, actions);
+        } else {
+            self.jobs_window.hide();
         }
         self.main_area(ctx, &pal);
         // What the thumbnail views asked for this frame becomes the queue.
