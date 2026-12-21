@@ -502,6 +502,15 @@ impl TabState {
     }
 
     /// `Cmd/Ctrl+click`: toggle that row and move the cursor there.
+    /// A plain click on `row` (as Explorer): that item alone, the
+    /// selection of others dropped. With no selection the cursor item is
+    /// what operations act on (2026-12-21, batch 2 item 4; was: cursor
+    /// only, selection kept).
+    pub fn click_row(&mut self, row: usize) {
+        self.selection.clear();
+        self.set_cursor(row);
+    }
+
     pub fn toggle_row(&mut self, row: usize) {
         self.set_cursor(row);
         self.toggle_cursor();
@@ -894,6 +903,26 @@ mod tests {
             Row::Parent => "..".into(),
             Row::Entry(e) => e.name.to_string_lossy().into_owned(),
         }
+    }
+
+    #[test]
+    fn plain_click_leaves_that_item_alone() {
+        let mut tab = loaded(false);
+        tab.toggle_row(1);
+        tab.toggle_row(2);
+        assert_eq!(tab.selection_len(), 2);
+        tab.click_row(3);
+        assert_eq!(tab.selection_len(), 0);
+        assert_eq!(cursor_name(&tab), "b.txt");
+        assert_eq!(tab.operation_names(), [std::ffi::OsString::from("b.txt")]);
+        // Ctrl+click still adds to it.
+        tab.toggle_row(2);
+        assert_eq!(tab.operation_names().len(), 1);
+        tab.toggle_row(3);
+        assert_eq!(tab.selection_len(), 2);
+        // A click on a selected item: only it too.
+        tab.click_row(2);
+        assert_eq!(tab.operation_names(), [std::ffi::OsString::from("a.txt")]);
     }
 
     #[test]
