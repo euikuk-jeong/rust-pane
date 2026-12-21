@@ -62,14 +62,40 @@ impl From<io::Error> for OpError {
 /// ... (Windows Explorer style). The number goes before the extension of
 /// a file; a folder or a dotfile such as `.bashrc` gets it at the end.
 pub fn unique_name(dir: &Path, name: &OsStr, is_dir: bool) -> io::Result<OsString> {
+    free_name(dir, name, is_dir, "", false)
+}
+
+/// What a copy pasted into its own folder is named: `report-복사본.pdf`,
+/// then `report-복사본 (2).pdf`, `report-복사본 (3).pdf`, ... The suffix
+/// goes where [`unique_name`] puts the number.
+pub const COPY_SUFFIX: &str = "-복사본";
+
+/// A free name in `dir` for a copy of `name` next to it.
+pub fn copy_name(dir: &Path, name: &OsStr, is_dir: bool) -> io::Result<OsString> {
+    free_name(dir, name, is_dir, COPY_SUFFIX, true)
+}
+
+/// `stem` + `suffix` [+ ` (n)`] + `.ext`: the first free one, trying the
+/// bare suffix first when `bare_first`.
+fn free_name(
+    dir: &Path,
+    name: &OsStr,
+    is_dir: bool,
+    suffix: &str,
+    bare_first: bool,
+) -> io::Result<OsString> {
     let path = Path::new(name);
     let (stem, ext) = match (is_dir, path.file_stem(), path.extension()) {
         (false, Some(stem), Some(ext)) => (stem, Some(ext)),
         _ => (name, None),
     };
-    for n in 2..10_000u32 {
+    let first = if bare_first { 1 } else { 2 };
+    for n in first..10_000u32 {
         let mut candidate = stem.to_os_string();
-        candidate.push(format!(" ({n})"));
+        candidate.push(suffix);
+        if n > 1 {
+            candidate.push(format!(" ({n})"));
+        }
         if let Some(ext) = ext {
             candidate.push(".");
             candidate.push(ext);
@@ -142,6 +168,33 @@ mod tests {
         fs::write(d.join(&n), b"").unwrap();
         let n = unique_name(d, OsStr::new("report.pdf"), false).unwrap();
         assert_eq!(n, "report (3).pdf");
+    }
+
+    #[test]
+    fn copy_name_suffix_then_numbers() {
+        let dir = TempDir::new().unwrap();
+        let c = |n: &str, is_dir| copy_name(dir.path(), OsStr::new(n), is_dir).unwrap();
+        assert_eq!(c("report.pdf", false), "report-복사본.pdf");
+        fs::write(dir.path().join("report-복사본.pdf"), "").unwrap();
+        assert_eq!(c("report.pdf", false), "report-복사본 (2).pdf");
+        fs::write(dir.path().join("report-복사본 (2).pdf"), "").unwrap();
+        assert_eq!(c("report.pdf", false), "report-복사본 (3).pdf");
+        // A copy of a copy gets its own suffix.
+        assert_eq!(c("report-복사본.pdf", false), "report-복사본-복사본.pdf");
+        assert_eq!(c("photos.2024", true), "photos.2024-복사본");
+        assert_eq!(c(".bashrc", false), ".bashrc-복사본");
+        assert_eq!(c("archive.tar.gz", false), "archive.tar-복사본.gz");
+        assert_eq!(c("README", false), "README-복사본");
+        // A folder taking the name counts too.
+        fs::create_dir(dir.path().join("notes-복사본.txt")).unwrap();
+        assert_eq!(c("notes.txt", false), "notes-복사본 (2).txt");
+    }
+
+    #[test]
+    fn copy_name_in_missing_folder() {
+        // A missing folder: every name is free, the first one wins.
+        let n = copy_name(Path::new("/no/such/dir"), OsStr::new("a.txt"), false).unwrap();
+        assert_eq!(n, "a-복사본.txt");
     }
 
     #[test]

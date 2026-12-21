@@ -344,6 +344,7 @@ mod win {
     use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Ole::{OleFlushClipboard, OleInitialize};
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
@@ -502,8 +503,11 @@ mod win {
         std::thread::Builder::new()
             .name("shell-menu".into())
             .spawn(move || {
-                // Never uninitialized: the thread lasts as long as the app.
-                let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+                // OLE, not only COM: the shell's Copy/Cut/Copy as path call
+                // `OleSetClipboard`, which fails without it (E2E shellmenu
+                // S13). Never uninitialized: the thread lasts as long as
+                // the app.
+                let _ = unsafe { OleInitialize(None) };
                 let mut msg = MSG::default();
                 // Makes the thread's message queue before its id is used.
                 let _ = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE) };
@@ -973,6 +977,10 @@ mod win {
             };
             unsafe { menu.InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO) }
                 .map_err(err)?;
+            // A Copy/Cut put its data object on the clipboard: render it
+            // now so it outlives the app (as Explorer does). Nothing to do
+            // (and harmless) when the clipboard is not ours.
+            let _ = unsafe { OleFlushClipboard() };
             Ok(Picked::Ran)
         })();
         let _ = unsafe { DestroyMenu(hmenu) };

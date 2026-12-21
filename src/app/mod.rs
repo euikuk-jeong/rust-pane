@@ -59,7 +59,7 @@ use crate::filesystem::external::{self, Launch};
 use crate::filesystem::matcher::PatternSet;
 use crate::filesystem::ops::delete::Mode;
 use crate::filesystem::ops::dest;
-use crate::filesystem::ops::queue::{JobSpec, Queue};
+use crate::filesystem::ops::queue::{JobId, JobSpec, Queue};
 use crate::filesystem::ops::size::{FolderSize, folder_size};
 use crate::filesystem::ops::transfer::{Answer, Choice, Kind, Policy};
 use crate::filesystem::ops::{self, OpError};
@@ -182,9 +182,15 @@ pub struct RustPaneApp {
     confirm: Option<Confirm>,
     new_folder: Option<NewFolder>,
     rename: Option<RenameEdit>,
-    /// The user asked to see the waiting conflict (badge, `Cmd/Ctrl+J`).
-    /// It never opens by itself: no focus stealing.
+    /// The conflict dialog is shown: opened by the user (badge,
+    /// `Cmd/Ctrl+J`) or by itself when nothing else is going on
+    /// ([`layers::may_auto_open`]).
     conflict_open: bool,
+    /// The question last shown (job, ask): hidden with `Esc`, it does not
+    /// open by itself again; the next question does.
+    conflict_shown: Option<(JobId, u64)>,
+    /// Last key or text input, for the auto-open quiet time.
+    last_key: Instant,
     conflict_apply_rest: bool,
     delete: Option<DeleteConfirm>,
     /// "Close the locked tab?"
@@ -357,6 +363,8 @@ impl RustPaneApp {
             new_folder: None,
             rename: None,
             conflict_open: false,
+            conflict_shown: None,
+            last_key: Instant::now(),
             conflict_apply_rest: false,
             delete: None,
             close_tab_ask: None,
@@ -1376,6 +1384,55 @@ impl RustPaneApp {
         }
     }
 
+    /// Opens a newly waiting conflict question when the user is not busy;
+    /// otherwise looks again once the keyboard has rested.
+    fn auto_open_conflict(&mut self, ctx: &egui::Context) {
+        let Some(key) = self
+            .tasks
+            .waiting()
+            .and_then(|t| t.ask.as_ref().map(|(ask, _)| (t.id, *ask)))
+        else {
+            return;
+        };
+        if self.conflict_open || self.conflict_shown == Some(key) {
+            return;
+        }
+        let busy = ctx.wants_keyboard_input()
+            || ctx.input(|i| i.pointer.any_down())
+            || self.search_window.is_some()
+            || self.rename_window.is_some();
+        let rested = self.last_key.elapsed();
+        let quiet = rested >= layers::AUTO_OPEN_QUIET;
+        if layers::may_auto_open(&self.open_layers(ctx), busy, quiet) {
+            self.conflict_open = true;
+        } else {
+            // Nothing else may repaint: look again later.
+            ctx.request_repaint_after(
+                layers::AUTO_OPEN_QUIET
+                    .saturating_sub(rested)
+                    .max(Duration::from_millis(200)),
+            );
+        }
+    }
+
+    /// Notes a key or text input for the auto-open quiet time. Called at
+    /// the start of the frame: widgets consume the keys they use (the copy
+    /// dialog's `Enter`), so later in the frame they are gone (E2E
+    /// conflictauto C3).
+    fn note_keys(&mut self, ctx: &egui::Context) {
+        let typed = ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key { pressed: true, .. } | egui::Event::Text(_)
+                )
+            })
+        });
+        if typed {
+            self.last_key = Instant::now();
+        }
+    }
+
     fn conflict_dialog(&mut self, ctx: &egui::Context, pal: &Palette) {
         if !self.conflict_open {
             return;
@@ -1387,6 +1444,7 @@ impl RustPaneApp {
         else {
             return;
         };
+        self.conflict_shown = Some((id, ask));
         match dialogs::conflict_ui(ctx, &conflict, &mut self.conflict_apply_rest, pal) {
             None => {}
             Some(ConflictOutcome::Hide) => self.conflict_open = false,
@@ -1989,7 +2047,8 @@ impl RustPaneApp {
     }
 
     /// `Cmd/Ctrl+V`: copy or move the clipboard items into the active
-    /// pane's folder, no confirm dialog, conflicts asked.
+    /// pane's folder, no confirm dialog, conflicts asked. Copies pasted
+    /// into their own folder are made next to them (`a-복사본.txt`).
     fn paste(&mut self) {
         let Some(clip) = self.clipboard.clone() else {
             return;
@@ -2013,6 +2072,14 @@ impl RustPaneApp {
             .map(|q| self.stamp(q));
         let sources = clip.sources();
         if self.refuse_clash(&sources) {
+            return;
+        }
+        if clip.kind == Kind::Copy && clip.all_in(&dest) {
+            let spec = JobSpec::Duplicate {
+                sources: sources.clone(),
+                dir: dest.clone(),
+            };
+            self.submit_job(spec, TaskKind::Copy, sources.len(), Some(dest), stamp);
             return;
         }
         let spec = JobSpec::Transfer {
@@ -3698,6 +3765,7 @@ fn window_handle(frame: &eframe::Frame) -> Option<isize> {
 
 impl eframe::App for RustPaneApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.note_keys(ctx);
         self.hwnd = window_handle(frame);
         self.receive_background(ctx);
         self.thumbs.poll(ctx);
@@ -3810,6 +3878,7 @@ impl eframe::App for RustPaneApp {
         {
             self.about = None;
         }
+        self.auto_open_conflict(ctx);
         self.conflict_dialog(ctx, &pal);
         self.trash_failed_dialog(ctx, &pal);
         if self.help_open && help::show(ctx, IS_MAC, &pal) {

@@ -100,10 +100,13 @@ raw-window-handle = "0.6"
 # `Win32_UI_Controls`: `IImageList`, the shell's file icons (system image
 # list, as Explorer shows them). Alternative: `SHGetFileInfoW` icons only
 # (16/32 px, blurry in the thumbnail view).
-# `Win32_System_Ole` + `Win32_System_SystemServices`: drag out to Explorer
-# (`DoDragDrop`, an `IDropSource` watching `MK_LBUTTON`) with the shell's
-# own data object. Alternative: the `drag` crate (its own data object,
-# not the shell's; pulls GTK on Linux).
+# `Win32_System_Ole`: `OleInitialize`/`OleFlushClipboard` on the shell menu
+# thread: its Copy/Cut/Copy as path put data on the clipboard with OLE,
+# which needs it. No alternative: plain COM init makes them fail silently.
+# Also drag out to Explorer (`DoDragDrop`), with `Win32_System_SystemServices`
+# for the `IDropSource`'s `MK_LBUTTON`, the shell's own data object.
+# Alternative: the `drag` crate (its own data object, not the shell's;
+# pulls GTK on Linux).
 windows = { version = "0.62", features = ["Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 # `#[implement]` (the drag-out `IDropSource`) expands to `windows_core`
 # paths: the crate itself must be a direct dependency. Already in the tree

@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 use super::OpError;
 use super::delete::{Mode, delete};
 use super::transfer::{
-    Answer, Choice, Conflict, Failure, Kind, Observer, Policy, Progress, Report, transfer,
+    Answer, Choice, Conflict, Failure, Kind, Observer, Policy, Progress, Report, duplicate,
+    transfer,
 };
 
 pub type JobId = u64;
@@ -38,6 +39,12 @@ pub enum JobSpec {
     Delete {
         mode: Mode,
         sources: Vec<PathBuf>,
+    },
+    /// Copies of `sources`, all in `dir`, next to them (`a-복사본.txt`):
+    /// a paste into the folder they were copied from.
+    Duplicate {
+        sources: Vec<PathBuf>,
+        dir: PathBuf,
     },
 }
 
@@ -82,6 +89,7 @@ impl JobSpec {
                 transfer(*kind, sources, dest, *policy, obs)
             }
             JobSpec::Delete { mode, sources } => delete(*mode, sources, obs),
+            JobSpec::Duplicate { sources, dir } => duplicate(sources, dir, obs),
         }
     }
 }

@@ -39,15 +39,17 @@ impl FileClip {
         (self.kind == Kind::Move && self.parent == dir).then_some(&self.set)
     }
 
-    /// Why pasting into `dest` cannot work, if it cannot.
+    /// All items are in `dest` already. Items of a search result list are
+    /// named by their path from the list's root: each one's real folder
+    /// counts.
+    pub fn all_in(&self, dest: &Path) -> bool {
+        self.sources().iter().all(|s| s.parent() == Some(dest))
+    }
+
+    /// Why pasting into `dest` cannot work, if it cannot. Copies into
+    /// their own folder work: they get `-복사본` names.
     pub fn paste_problem(&self, dest: &Path) -> Option<&'static str> {
-        // Items of a search result list are named by their path from the
-        // list's root: compare each one's real folder.
-        let all_here = self.sources().iter().all(|s| s.parent() == Some(dest));
-        all_here.then_some(match self.kind {
-            Kind::Copy => "원본과 같은 폴더에는 붙여넣을 수 없습니다",
-            Kind::Move => "이미 이 폴더에 있습니다",
-        })
+        (self.kind == Kind::Move && self.all_in(dest)).then_some("이미 이 폴더에 있습니다")
     }
 
     /// Status bar hint while items wait to be pasted.
@@ -117,10 +119,14 @@ mod tests {
     }
 
     #[test]
-    fn paste_into_same_folder_refused() {
+    fn cut_paste_into_same_folder_refused_copy_not() {
         let clip = FileClip::new(Kind::Copy, "/a".into(), names(&["x"]));
-        assert!(clip.paste_problem(Path::new("/a")).is_some());
+        assert!(clip.all_in(Path::new("/a")));
+        assert!(clip.paste_problem(Path::new("/a")).is_none(), "duplicates");
         assert!(clip.paste_problem(Path::new("/b")).is_none());
+        let cut = FileClip::new(Kind::Move, "/a".into(), names(&["x"]));
+        assert!(cut.paste_problem(Path::new("/a")).is_some());
+        assert!(!cut.all_in(Path::new("/b")));
         // From a search result list: names are paths below its root.
         let sub = Path::new("sub").join("b.rs").into_os_string();
         let fed = FileClip::new(Kind::Move, "/a".into(), vec![sub]);
