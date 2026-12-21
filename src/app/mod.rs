@@ -2001,7 +2001,8 @@ impl RustPaneApp {
     }
 
     /// `Cmd/Ctrl+V`: copy or move the clipboard items into the active
-    /// pane's folder, no confirm dialog, conflicts asked.
+    /// pane's folder, no confirm dialog, conflicts asked. Copies pasted
+    /// into their own folder are made next to them (`a-복사본.txt`).
     fn paste(&mut self) {
         let Some(clip) = self.clipboard.clone() else {
             return;
@@ -2025,6 +2026,14 @@ impl RustPaneApp {
             .map(|q| self.stamp(q));
         let sources = clip.sources();
         if self.refuse_clash(&sources) {
+            return;
+        }
+        if clip.kind == Kind::Copy && clip.all_in(&dest) {
+            let spec = JobSpec::Duplicate {
+                sources: sources.clone(),
+                dir: dest.clone(),
+            };
+            self.submit_job(spec, TaskKind::Copy, sources.len(), Some(dest), stamp);
             return;
         }
         let spec = JobSpec::Transfer {

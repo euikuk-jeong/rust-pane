@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use super::{OpError, remove_file_or_link, unique_name};
+use super::{OpError, copy_name, remove_file_or_link, unique_name};
 use crate::platform;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +145,15 @@ pub fn transfer(
     Run::new(kind, policy, obs, true).execute(sources, dest)
 }
 
+/// Copies each of `sources`, all in folder `dir`, next to itself under a
+/// [`copy_name`] (`a-복사본.txt`): a paste into the folder they came
+/// from. The new name is always free, so nothing is asked.
+pub fn duplicate(sources: &[PathBuf], dir: &Path, obs: &mut impl Observer) -> Report {
+    let mut run = Run::new(Kind::Copy, Policy::Ask, obs, true);
+    run.duplicate = true;
+    run.execute(sources, dir)
+}
+
 const CHUNK: usize = 1 << 20;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -162,6 +171,9 @@ struct Run<'a, O: Observer> {
     /// The current top-level item had no skip and no failure so far.
     clean: bool,
     buf: Vec<u8>,
+    /// Each top-level item is copied into its own folder under a
+    /// [`copy_name`] ([`duplicate`]).
+    duplicate: bool,
 }
 
 impl<'a, O: Observer> Run<'a, O> {
@@ -175,6 +187,7 @@ impl<'a, O: Observer> Run<'a, O> {
             report: Report::default(),
             clean: true,
             buf: Vec::new(),
+            duplicate: false,
         }
     }
 
@@ -267,6 +280,16 @@ impl<'a, O: Observer> Run<'a, O> {
             self.fail(src, OpError::NoName);
             return Ok(None);
         };
+        if self.duplicate {
+            let is_dir = fs::symlink_metadata(src).is_ok_and(|m| m.is_dir());
+            return match copy_name(dest, name, is_dir) {
+                Ok(free) => self.entry(src, &dest.join(free), false),
+                Err(e) => {
+                    self.fail(src, e.into());
+                    Ok(None)
+                }
+            };
+        }
         if into_itself(src, dest) {
             self.fail(src, OpError::IntoItself);
             return Ok(None);
@@ -868,6 +891,46 @@ mod tests {
         );
         assert_eq!(r.targets, [f.dst.join("x (2)")]);
         assert_eq!(read(&f.dst.join("x (2)/inner")), "i");
+    }
+
+    #[test]
+    fn duplicate_copies_next_to_source_with_suffix() {
+        let f = fixture();
+        write(&f.src.join("a.txt"), "A");
+        write(&f.src.join("d/inner"), "i");
+        let sources = [f.src.join("a.txt"), f.src.join("d")];
+        let mut obs = Script::default();
+        let r = duplicate(&sources, &f.src, &mut obs);
+        assert!(obs.asked.is_empty(), "nothing to ask");
+        assert!(r.failed.is_empty(), "{:?}", r.failed);
+        assert_eq!(r.done, sources);
+        assert_eq!(
+            r.targets,
+            [f.src.join("a-복사본.txt"), f.src.join("d-복사본")]
+        );
+        assert_eq!(read(&f.src.join("a-복사본.txt")), "A");
+        assert_eq!(read(&f.src.join("d-복사본/inner")), "i");
+        // Originals stay.
+        assert_eq!(read(&f.src.join("a.txt")), "A");
+        assert_eq!(read(&f.src.join("d/inner")), "i");
+        // Again: numbered, the first copies untouched.
+        write(&f.src.join("a-복사본.txt"), "first copy");
+        let r = duplicate(&sources[..1], &f.src, &mut Script::default());
+        assert_eq!(r.targets, [f.src.join("a-복사본 (2).txt")]);
+        assert_eq!(read(&f.src.join("a-복사본 (2).txt")), "A");
+        assert_eq!(read(&f.src.join("a-복사본.txt")), "first copy");
+    }
+
+    #[test]
+    fn duplicate_missing_source_fails_others_go_on() {
+        let f = fixture();
+        write(&f.src.join("b.txt"), "B");
+        let sources = [f.src.join("gone.txt"), f.src.join("b.txt")];
+        let r = duplicate(&sources, &f.src, &mut Script::default());
+        assert_eq!(r.failed.len(), 1);
+        assert_eq!(r.failed[0].path, f.src.join("gone.txt"));
+        assert_eq!(read(&f.src.join("b-복사본.txt")), "B");
+        assert!(!f.src.join("gone-복사본.txt").exists());
     }
 
     #[test]
