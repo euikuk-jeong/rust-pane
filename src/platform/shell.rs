@@ -712,9 +712,9 @@ mod win {
                 .and_then(|a| unsafe { a.BindToHandler(None, &BHID_DataObject) })
                 .map_err(err)?
         };
-        // Let the target do the work on its own thread (Explorer does):
-        // the drop returns at once, and the app is not frozen while, say,
-        // Explorer's overwrite question is up (E2E dragdrop retest 2).
+        // Offer the target to work on its own thread (async drop). Known
+        // limit: Explorer's overwrite question still holds the app until
+        // answered (E2E dragdrop retest 3 R2; user: leave it, 2026-12-21).
         if let Ok(async_op) = data.cast::<IDataObjectAsyncCapability>() {
             let _ = unsafe { async_op.SetAsyncMode(true) };
         }
