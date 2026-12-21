@@ -34,7 +34,7 @@ pub fn sections(is_mac: bool) -> Vec<Section> {
                 (k("{A}+← / {A}+→"), "뒤로 / 앞으로"),
                 (k("{A}+↓"), "최근 폴더"),
                 (k("{A}+D"), "경로 편집"),
-                (k("{C}+R"), "새로고침"),
+                (k("F5 / {C}+R"), "새로고침"),
             ],
         },
         Section {
@@ -55,8 +55,8 @@ pub fn sections(is_mac: bool) -> Vec<Section> {
             rows: vec![
                 (k("F3"), "미리보기 (별도 창, Markdown은 서식 · M 원문)"),
                 (k("F4"), "외부 앱으로 열기"),
-                (k("F5 / F6"), "다른 pane으로 복사 / 이동 (확인창)"),
-                (k("F2 / Shift+F6"), "이름 변경 (F2 다시: 선택 범위 바꾸기)"),
+                (k("F6 / Shift+F6"), "다른 pane으로 복사 / 이동 (확인창)"),
+                (k("F2"), "이름 변경 (F2 다시: 선택 범위 바꾸기)"),
                 (
                     // The physical Control key on both OS (mac Cmd+M minimizes).
                     if is_mac {

@@ -31,7 +31,7 @@ pub enum Outcome {
     Run,
 }
 
-/// `F5`/`F6`/drop: what goes where, before it starts.
+/// `F6`/`Shift+F6`/drop: what goes where, before it starts.
 #[derive(Debug, Clone)]
 pub struct Confirm {
     pub kind: Kind,
