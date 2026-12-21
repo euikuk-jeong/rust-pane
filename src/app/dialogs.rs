@@ -498,7 +498,7 @@ pub fn delete_ui(ctx: &egui::Context, d: &mut DeleteConfirm, pal: &Palette) -> O
     // `Y`/`N` answer (also a Korean keyboard's `ㅛ`/`ㅜ`), in both dialogs.
     // Not on the frame it opened: the key that opened it is not an answer.
     if outcome == Outcome::Open && !first {
-        match ctx.input(|i| yes_no(&i.events)) {
+        match ctx.input(|i| yes_no(&i.events, i.modifiers)) {
             Some(true) => outcome = Outcome::Run,
             Some(false) => outcome = Outcome::Cancel,
             None => {}
@@ -512,7 +512,13 @@ pub fn delete_ui(ctx: &egui::Context, d: &mut DeleteConfirm, pal: &Palette) -> O
 
 /// A `Y` (yes) or `N` (no) press without modifiers among `events`: the
 /// key, or the typed letter (a Korean layout types `ㅛ`/`ㅜ` there).
-fn yes_no(events: &[egui::Event]) -> Option<bool> {
+/// `held`: the modifiers down now. A typed letter carries none of its
+/// own, and `Shift+Y` types `Y`: with any held, no answer (E2E
+/// deletekeys K7, `Shift+Delete` then `Shift+Y` deleted for good).
+fn yes_no(events: &[egui::Event], held: egui::Modifiers) -> Option<bool> {
+    if held.any() {
+        return None;
+    }
     events.iter().find_map(|e| match e {
         egui::Event::Key {
             key,
@@ -1063,16 +1069,19 @@ mod tests {
             modifiers: m,
         };
         let none = egui::Modifiers::NONE;
-        assert_eq!(yes_no(&[key(egui::Key::Y, none)]), Some(true));
-        assert_eq!(yes_no(&[key(egui::Key::N, none)]), Some(false));
-        assert_eq!(yes_no(&[key(egui::Key::Y, egui::Modifiers::CTRL)]), None);
-        assert_eq!(yes_no(&[key(egui::Key::A, none)]), None);
+        assert_eq!(yes_no(&[key(egui::Key::Y, none)], none), Some(true));
+        assert_eq!(yes_no(&[key(egui::Key::N, none)], none), Some(false));
+        assert_eq!(
+            yes_no(&[key(egui::Key::Y, egui::Modifiers::CTRL)], none),
+            None
+        );
+        assert_eq!(yes_no(&[key(egui::Key::A, none)], none), None);
         let text = |t: &str| egui::Event::Text(t.into());
-        assert_eq!(yes_no(&[text("ㅛ")]), Some(true));
-        assert_eq!(yes_no(&[text("ㅜ")]), Some(false));
-        assert_eq!(yes_no(&[text("Y")]), Some(true));
-        assert_eq!(yes_no(&[text("yes")]), None);
-        assert_eq!(yes_no(&[]), None);
+        assert_eq!(yes_no(&[text("ㅛ")], none), Some(true));
+        assert_eq!(yes_no(&[text("ㅜ")], none), Some(false));
+        assert_eq!(yes_no(&[text("Y")], none), Some(true));
+        assert_eq!(yes_no(&[text("yes")], none), None);
+        assert_eq!(yes_no(&[], none), None);
         let released = egui::Event::Key {
             key: egui::Key::Y,
             physical_key: None,
@@ -1080,7 +1089,16 @@ mod tests {
             repeat: false,
             modifiers: none,
         };
-        assert_eq!(yes_no(&[released]), None);
+        assert_eq!(yes_no(&[released], none), None);
+        // Shift+Y / Alt+Y type a letter too: held modifiers block it.
+        for held in [
+            egui::Modifiers::SHIFT,
+            egui::Modifiers::ALT,
+            egui::Modifiers::CTRL,
+        ] {
+            assert_eq!(yes_no(&[text("Y")], held), None, "{held:?}");
+            assert_eq!(yes_no(&[key(egui::Key::Y, held)], held), None);
+        }
     }
 
     #[test]
