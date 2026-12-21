@@ -2226,7 +2226,7 @@ impl RustPaneApp {
             } else if mods.shift {
                 tab.extend_to(row);
             } else {
-                tab.set_cursor(row);
+                tab.click_row(row);
             }
         }
         if out.clicked_empty {
