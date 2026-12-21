@@ -28,6 +28,9 @@ pub struct Palette {
     pub window_bg: Color32,
     /// List background (the pane card).
     pub list_bg: Color32,
+    /// Top band of a pane card (drive and folder tabs) and the path field:
+    /// between `list_bg` and `window_bg`, so the card's parts read apart.
+    pub band_bg: Color32,
     /// Every other list row.
     pub stripe_bg: Color32,
     pub text_fg: Color32,
@@ -62,6 +65,7 @@ impl Palette {
         pane_border: Color32::from_rgb(0xD6, 0xD6, 0xDB),
         window_bg: Color32::from_rgb(0xEC, 0xEC, 0xEF),
         list_bg: Color32::WHITE,
+        band_bg: Color32::from_rgb(0xF3, 0xF3, 0xF6),
         stripe_bg: Color32::from_rgb(0xF4, 0xF5, 0xF7),
         text_fg: Color32::from_rgb(0x1D, 0x1D, 0x1F),
         // #6E6E73 on #F4F5F7 ≈ 4.7:1.
@@ -84,6 +88,7 @@ impl Palette {
         pane_border: Color32::from_rgb(0x3A, 0x3A, 0x3E),
         window_bg: Color32::from_rgb(0x28, 0x28, 0x2B),
         list_bg: Color32::from_rgb(0x1E, 0x1E, 0x20),
+        band_bg: Color32::from_rgb(0x2A, 0x2A, 0x2D),
         stripe_bg: Color32::from_rgb(0x24, 0x24, 0x27),
         text_fg: Color32::from_rgb(0xE8, 0xE8, 0xED),
         // #98989D on #242427 ≈ 6:1.

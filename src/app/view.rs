@@ -161,11 +161,7 @@ pub fn pane_ui(
     look: PaneLook,
     pal: &Palette,
 ) -> PaneOutput {
-    let PaneLook {
-        columns: widths,
-        active,
-        ..
-    } = look;
+    let active = look.active;
     let mut out = PaneOutput::default();
     // A card per pane; the accent outline marks the active one.
     let border = if active {
@@ -176,60 +172,138 @@ pub fn pane_ui(
     egui::Frame::new()
         .fill(pal.list_bg)
         .stroke(border)
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(4.0)
+        .corner_radius(CornerRadius::same(CARD_RADIUS))
+        .inner_margin(CARD_INSET)
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
-            // Drive buttons, then the folder tabs, then the path bar.
-            if let Some(drives) = drives {
-                drive_tabs(ui, drives, &tab.path, &mut out);
+            let gap = ui.spacing().item_spacing.y;
+            ui.spacing_mut().item_spacing.y = 0.0;
+            // Top band (drive buttons, folder tabs) on its own fill with a
+            // hairline under it; the path field and the list below.
+            if drives.is_some() || tabs.is_some() {
+                let band = egui::Frame::new()
+                    .fill(pal.band_bg)
+                    .corner_radius(CornerRadius {
+                        nw: CARD_RADIUS - CARD_INSET as u8,
+                        ne: CARD_RADIUS - CARD_INSET as u8,
+                        sw: 0,
+                        se: 0,
+                    })
+                    .inner_margin(egui::Margin {
+                        left: BODY_INSET,
+                        right: BODY_INSET,
+                        top: 4,
+                        bottom: 4,
+                    })
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = gap;
+                        ui.set_width(ui.available_width());
+                        if let Some(drives) = drives {
+                            drive_tabs(ui, drives, &tab.path, pal, &mut out);
+                        }
+                        if let Some((infos, active_tab)) = tabs {
+                            out.tab_events = tab_bar::tab_bar(ui, id, infos, active_tab, pal);
+                            if !out.tab_events.is_empty() {
+                                out.interacted = true;
+                            }
+                        }
+                    });
+                let r = band.response.rect;
+                ui.painter().hline(
+                    r.x_range(),
+                    r.bottom() - 0.5,
+                    Stroke::new(1.0_f32, pal.pane_border),
+                );
             }
-            if let Some((infos, active_tab)) = tabs {
-                out.tab_events = tab_bar::tab_bar(ui, id, infos, active_tab, pal);
-                if !out.tab_events.is_empty() {
-                    out.interacted = true;
-                }
-            }
-            let (events, rect) = path_bar::path_bar(ui, id, &tab.path, edit, active, pal);
-            if events.contains(&PathBarEvent::Activated) {
-                out.interacted = true;
-            }
-            out.path_events = events;
-            out.path_bar_rect = rect;
-            let items = Items {
-                id,
-                cut_names,
-                active,
-                pal,
-            };
-            match tab.view {
-                ViewMode::Details => {
-                    header(ui, id, tab, widths, pal, &mut out);
-                    list(ui, &items, tab, rename, widths, &mut out);
-                }
-                ViewMode::List => {
-                    sort_bar(ui, id, tab, pal, &mut out);
-                    list_view(ui, &items, tab, rename, &mut out);
-                }
-                ViewMode::Thumbnails => {
-                    sort_bar(ui, id, tab, pal, &mut out);
-                    thumb_view(ui, &items, tab, rename, thumbs, look, &mut out);
-                }
-            }
+            egui::Frame::new()
+                .inner_margin(egui::Margin {
+                    left: BODY_INSET,
+                    right: BODY_INSET,
+                    top: 4,
+                    bottom: 0,
+                })
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = gap;
+                    ui.set_min_size(ui.available_size());
+                    body(
+                        ui, id, tab, edit, rename, cut_names, thumbs, look, pal, &mut out,
+                    );
+                });
         });
     out
 }
 
-/// One button per volume (path, label); the one holding the pane's folder
-/// is selected.
-fn drive_tabs(ui: &mut Ui, drives: &[(PathBuf, String)], current: &Path, out: &mut PaneOutput) {
+/// Card corner radius and the gap between the card's edge and its band.
+const CARD_RADIUS: u8 = 8;
+const CARD_INSET: i8 = 2;
+/// Side margin of the band and the body inside the card inset: together
+/// the old 4 px around the list.
+const BODY_INSET: i8 = 2;
+
+/// Path field and the list in the current view mode.
+#[allow(clippy::too_many_arguments)]
+fn body(
+    ui: &mut Ui,
+    id: Id,
+    tab: &mut TabState,
+    edit: Option<&mut PathEdit>,
+    rename: Option<&mut RenameEdit>,
+    cut_names: Option<&HashSet<OsString>>,
+    thumbs: &mut Thumbs,
+    look: PaneLook,
+    pal: &Palette,
+    out: &mut PaneOutput,
+) {
+    let PaneLook {
+        columns: widths,
+        active,
+        ..
+    } = look;
+    let (events, rect) = path_bar::path_bar(ui, id, &tab.path, edit, active, pal);
+    if events.contains(&PathBarEvent::Activated) {
+        out.interacted = true;
+    }
+    out.path_events = events;
+    out.path_bar_rect = rect;
+    ui.add_space(2.0);
+    let items = Items {
+        id,
+        cut_names,
+        active,
+        pal,
+    };
+    match tab.view {
+        ViewMode::Details => {
+            header(ui, id, tab, widths, pal, out);
+            list(ui, &items, tab, rename, widths, out);
+        }
+        ViewMode::List => {
+            sort_bar(ui, id, tab, pal, out);
+            list_view(ui, &items, tab, rename, out);
+        }
+        ViewMode::Thumbnails => {
+            sort_bar(ui, id, tab, pal, out);
+            thumb_view(ui, &items, tab, rename, thumbs, look, out);
+        }
+    }
+}
+
+/// One chip per volume (path, label); the one holding the pane's folder
+/// is raised (list fill, outline). Neutral colors: the accent belongs to
+/// the active pane's outline only.
+fn drive_tabs(
+    ui: &mut Ui,
+    drives: &[(PathBuf, String)],
+    current: &Path,
+    pal: &Palette,
+    out: &mut PaneOutput,
+) {
     let paths: Vec<PathBuf> = drives.iter().map(|(p, _)| p.clone()).collect();
     let selected = layout::best_match(&paths, current);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         for (i, (drive, label)) in drives.iter().enumerate() {
-            let resp = ui
-                .add(egui::Button::selectable(selected == Some(i), label.as_str()).small())
+            let resp = drive_chip(ui, label, selected == Some(i), pal)
                 .on_hover_text(name::display(drive.as_os_str()));
             if resp.clicked() {
                 out.drive_clicked = Some(drive.clone());
@@ -237,6 +311,47 @@ fn drive_tabs(ui: &mut Ui, drives: &[(PathBuf, String)], current: &Path, out: &m
             }
         }
     });
+}
+
+fn drive_chip(ui: &mut Ui, label: &str, selected: bool, pal: &Palette) -> egui::Response {
+    let font = TextStyle::Body.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+    let size = galley.size() + Vec2::new(16.0, 6.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::CLICK);
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label)
+    });
+    let (fill, stroke, fg) = if selected {
+        (
+            pal.list_bg,
+            Stroke::new(1.0_f32, pal.pane_border),
+            pal.text_fg,
+        )
+    } else if resp.hovered() {
+        (pal.header_bg, Stroke::NONE, pal.text_fg)
+    } else {
+        (Color32::TRANSPARENT, Stroke::NONE, pal.weak_fg)
+    };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(5),
+        fill,
+        stroke,
+        StrokeKind::Inside,
+    );
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(5),
+            Stroke::new(1.5_f32, pal.active_border),
+            StrokeKind::Inside,
+        );
+    }
+    painter.galley(rect.center() - galley.size() / 2.0, galley, fg);
+    resp
 }
 
 fn header(
