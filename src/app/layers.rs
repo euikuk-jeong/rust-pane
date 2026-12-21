@@ -65,9 +65,54 @@ pub fn top(o: &Open) -> Layer {
     .unwrap_or(Layer::List)
 }
 
+/// How long the keyboard must rest before a waiting conflict question
+/// opens by itself: a key meant for the list must not answer it.
+pub const AUTO_OPEN_QUIET: std::time::Duration = std::time::Duration::from_millis(600);
+
+/// Whether a newly waiting conflict question may open by itself: only
+/// over the bare list, with no text field, no other window being typed
+/// in, no mouse button held, and a resting keyboard.
+pub fn may_auto_open(o: &Open, busy: bool, quiet: bool) -> bool {
+    top(o) == Layer::List && !busy && quiet
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflict_opens_only_over_a_resting_list() {
+        let bare = Open::default();
+        assert!(may_auto_open(&bare, false, true));
+        assert!(!may_auto_open(&bare, true, true), "typing elsewhere");
+        assert!(!may_auto_open(&bare, false, false), "a key just now");
+        for o in [
+            Open {
+                dialog: true,
+                ..bare
+            },
+            Open { menu: true, ..bare },
+            Open { help: true, ..bare },
+            Open {
+                path_edit: true,
+                ..bare
+            },
+            Open {
+                rename: true,
+                ..bare
+            },
+            Open {
+                quick_search: true,
+                ..bare
+            },
+            Open {
+                recent_popup: true,
+                ..bare
+            },
+        ] {
+            assert!(!may_auto_open(&o, false, true), "{o:?}");
+        }
+    }
 
     #[test]
     fn nothing_open_is_list() {
