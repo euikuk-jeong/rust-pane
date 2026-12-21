@@ -12,7 +12,9 @@ use std::thread;
 use eframe::egui::{self, Align2, Color32, Key, Modifiers, Rect, Sense, TextStyle, Vec2};
 
 use super::buttons;
+use super::glyphs::{self, Glyph};
 use super::theme::Palette;
+use crate::config::{SEARCH_HISTORY_MAX, SavedSearch, SearchKind};
 use crate::filesystem::listing::Entry;
 use crate::filesystem::search::{self, Compiled, Hit, KindFilter, Query, Summary};
 use crate::filesystem::{format, name, path_input};
@@ -113,6 +115,56 @@ impl Form {
     }
 
     /// Short text for the result tab: what was searched for.
+    /// The fields to keep in the history (not the start folder).
+    pub fn saved(&self) -> SavedSearch {
+        SavedSearch {
+            name: self.name.clone(),
+            name_regex: self.name_regex,
+            name_case: self.name_case,
+            content: self.content.clone(),
+            content_regex: self.content_regex,
+            content_case: self.content_case,
+            subfolders: self.subfolders,
+            depth: self.depth.clone(),
+            hidden: self.hidden,
+            kind: match self.kind {
+                KindFilter::Any => SearchKind::Any,
+                KindFilter::Files => SearchKind::Files,
+                KindFilter::Folders => SearchKind::Folders,
+            },
+            min_size: self.min_size.clone(),
+            max_size: self.max_size.clone(),
+            after: self.after.clone(),
+            before: self.before.clone(),
+        }
+    }
+
+    /// Fills the fields from a kept search; the start folder stays.
+    pub fn load(&mut self, s: &SavedSearch) {
+        let root = std::mem::take(&mut self.root);
+        *self = Self {
+            root,
+            name: s.name.clone(),
+            name_regex: s.name_regex,
+            name_case: s.name_case,
+            content: s.content.clone(),
+            content_regex: s.content_regex,
+            content_case: s.content_case,
+            subfolders: s.subfolders,
+            depth: s.depth.clone(),
+            hidden: s.hidden,
+            kind: match s.kind {
+                SearchKind::Any => KindFilter::Any,
+                SearchKind::Files => KindFilter::Files,
+                SearchKind::Folders => KindFilter::Folders,
+            },
+            min_size: s.min_size.clone(),
+            max_size: s.max_size.clone(),
+            after: s.after.clone(),
+            before: s.before.clone(),
+        };
+    }
+
     pub fn label(&self) -> String {
         match (self.name.trim(), self.content.is_empty()) {
             ("", true) => "*".into(),
@@ -130,6 +182,35 @@ fn progress_bar(field: Rect, done: f32) -> Rect {
         .max(4.0)
         .min(field.width());
     Rect::from_min_size(field.min, Vec2::new(w, field.height()))
+}
+
+/// Puts `s` first in `history` (newest first), without a copy further
+/// down, keeping at most [`SEARCH_HISTORY_MAX`].
+pub fn remember(history: &mut Vec<SavedSearch>, s: SavedSearch) {
+    history.retain(|h| *h != s);
+    history.insert(0, s);
+    history.truncate(SEARCH_HISTORY_MAX);
+}
+
+/// One line of the history list: the name and contents searched, and
+/// "+ 조건" when other fields were set too.
+fn history_label(s: &SavedSearch) -> String {
+    let mut text = match (s.name.trim(), s.content.is_empty()) {
+        ("", true) => "(모든 이름)".to_string(),
+        ("", false) => format!("내용 \"{}\"", s.content),
+        (n, true) => n.to_string(),
+        (n, false) => format!("{n} · 내용 \"{}\"", s.content),
+    };
+    let plain = SavedSearch {
+        name: s.name.clone(),
+        content: s.content.clone(),
+        hidden: s.hidden,
+        ..SavedSearch::default()
+    };
+    if *s != plain {
+        text.push_str(" + 조건");
+    }
+    text
 }
 
 enum Msg {
@@ -169,12 +250,18 @@ pub struct SearchWindow {
     viewport: egui::ViewportId,
     /// About how much of the tree a running search looked at, 0 to 1.
     done: f32,
+    /// Last searches, newest first (the app keeps them in the settings).
+    pub history: Vec<SavedSearch>,
+    /// `history` changed since the app last took it.
+    pub history_changed: bool,
 }
 
 impl SearchWindow {
-    pub fn new(root: &Path, hidden: bool) -> Self {
+    pub fn new(root: &Path, hidden: bool, history: Vec<SavedSearch>) -> Self {
         Self {
             form: Form::new(root, hidden),
+            history,
+            history_changed: false,
             anchor: (name::display(root.as_os_str()), root.to_path_buf()),
             root: root.to_path_buf(),
             label: String::new(),
@@ -218,6 +305,8 @@ impl SearchWindow {
                 return;
             }
         };
+        remember(&mut self.history, self.form.saved());
+        self.history_changed = true;
         self.root = root.clone();
         self.label = self.form.label();
         self.hits.clear();
@@ -338,7 +427,7 @@ impl SearchWindow {
     }
 
     fn body(&mut self, ui: &mut egui::Ui, pal: &Palette) -> Option<Event> {
-        let mut start = self.fields(ui);
+        let mut start = self.fields(ui, pal);
         ui.separator();
         let mut event = None;
         ui.horizontal(|ui| {
@@ -399,11 +488,13 @@ impl SearchWindow {
     }
 
     /// The fields; `true` when Enter was pressed in one.
-    fn fields(&mut self, ui: &mut egui::Ui) -> bool {
+    fn fields(&mut self, ui: &mut egui::Ui, pal: &Palette) -> bool {
         let mut enter = false;
         let focus_name = std::mem::take(&mut self.focus_name);
         let progress = self.running().then_some(self.done);
         let mut root_enter = false;
+        let history = &self.history;
+        let mut picked = None;
         let f = &mut self.form;
         let mut line = |ui: &mut egui::Ui, text: &mut String, width: f32, hint: &str| {
             let r = ui.add(
@@ -448,10 +539,33 @@ impl SearchWindow {
 
                 ui.label("이름");
                 ui.horizontal(|ui| {
-                    let r = line(ui, &mut f.name, 300.0, "*.rs;*.toml (비우면 모두)");
+                    let r = line(
+                        ui,
+                        &mut f.name,
+                        300.0,
+                        "023 (포함) · *.rs;*.toml · 비우면 모두",
+                    );
                     if focus_name {
                         r.request_focus();
                     }
+                    // The last searches: picking one fills the fields.
+                    // Painted arrow: `▾` is not in every font (E2E
+                    // searchhistory: a box on Windows).
+                    ui.add_enabled_ui(!history.is_empty(), |ui| {
+                        glyphs::menu_button(ui, Glyph::Down, pal, |ui| {
+                            // One line per search, however long.
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                            for (i, h) in history.iter().enumerate() {
+                                if ui.button(history_label(h)).clicked() {
+                                    picked = Some(i);
+                                    ui.close();
+                                }
+                            }
+                        })
+                        .0
+                        .on_hover_text("최근 검색")
+                        .on_disabled_hover_text("최근 검색 없음");
+                    });
                     ui.checkbox(&mut f.name_regex, "정규식");
                     ui.checkbox(&mut f.name_case, "대소문자 구분");
                 });
@@ -493,6 +607,10 @@ impl SearchWindow {
                 });
                 ui.end_row();
             });
+        if let Some(h) = picked.and_then(|i| self.history.get(i)).cloned() {
+            self.form.load(&h);
+            self.focus_name = true;
+        }
         enter || root_enter
     }
 
@@ -657,6 +775,69 @@ mod tests {
         assert_eq!(progress_bar(field, f32::NAN).width(), 4.0);
         assert_eq!(progress_bar(field, 0.5).height(), 20.0);
     }
+
+    #[test]
+    fn history_newest_first_no_copies_at_most_ten() {
+        let s = |n: &str| SavedSearch {
+            name: n.into(),
+            ..SavedSearch::default()
+        };
+        let mut h = Vec::new();
+        for i in 0..12 {
+            remember(&mut h, s(&i.to_string()));
+        }
+        assert_eq!(h.len(), SEARCH_HISTORY_MAX);
+        assert_eq!((h[0].name.as_str(), h[9].name.as_str()), ("11", "2"));
+        // The same search again moves up, not twice.
+        remember(&mut h, s("5"));
+        assert_eq!(h[0].name, "5");
+        assert_eq!(h.iter().filter(|x| x.name == "5").count(), 1);
+        assert_eq!(h.len(), SEARCH_HISTORY_MAX);
+        // Same name, other options: another entry.
+        remember(
+            &mut h,
+            SavedSearch {
+                name_case: true,
+                ..s("5")
+            },
+        );
+        assert_eq!((h[0].name_case, h[1].name.as_str()), (true, "5"));
+    }
+
+    #[test]
+    fn history_fills_the_form_but_not_the_folder() {
+        let mut f = Form::new(Path::new("/start"), false);
+        f.name = "023".into();
+        f.content = "x".into();
+        f.kind = KindFilter::Folders;
+        f.subfolders = false;
+        f.min_size = "1K".into();
+        let kept = f.saved();
+        let mut g = Form::new(Path::new("/other"), true);
+        g.load(&kept);
+        assert_eq!(g.root, "/other");
+        assert_eq!(g.saved(), kept);
+        assert_eq!(g.kind, KindFilter::Folders);
+    }
+
+    #[test]
+    fn history_labels() {
+        let s = SavedSearch::default();
+        assert_eq!(history_label(&s), "(모든 이름)");
+        let s = SavedSearch {
+            name: "*.rs".into(),
+            content: "fn".into(),
+            hidden: true,
+            ..SavedSearch::default()
+        };
+        assert_eq!(history_label(&s), "*.rs · 내용 \"fn\"");
+        let s = SavedSearch {
+            content: "fn".into(),
+            min_size: "1K".into(),
+            ..SavedSearch::default()
+        };
+        assert_eq!(history_label(&s), "내용 \"fn\" + 조건");
+    }
     use std::time::{Duration, Instant};
     use tempfile::TempDir;
 
@@ -694,9 +875,13 @@ mod tests {
         fs::write(t.path().join("sub/b.rs"), "x").unwrap();
         let ctx = egui::Context::default();
         let pal = Palette::for_visuals(&ctx.style().visuals);
-        let mut w = SearchWindow::new(t.path(), false);
+        let mut w = SearchWindow::new(t.path(), false, Vec::new());
         w.form.name = "*.rs".into();
         w.start(&ctx);
+        // A started search is kept for the app to save.
+        assert!(std::mem::take(&mut w.history_changed));
+        assert_eq!(w.history.len(), 1);
+        assert_eq!(w.history[0].name, "*.rs");
         let until = Instant::now() + Duration::from_secs(10);
         while w.running() && Instant::now() < until {
             w.poll();
@@ -722,5 +907,8 @@ mod tests {
         w.form.root = t.path().join("none").to_string_lossy().into_owned();
         w.start(&ctx);
         assert!(matches!(w.state, State::Error(_)));
+        // One that does not start is not kept.
+        assert!(!w.history_changed);
+        assert_eq!(w.history.len(), 1);
     }
 }
