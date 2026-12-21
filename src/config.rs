@@ -88,6 +88,63 @@ pub struct Settings {
     pub external_apps: ExternalApps,
     /// `Ctrl+M`: the last rules used and saved presets (in the export).
     pub multi_rename: MultiRenameSettings,
+    /// `Alt+F7`: the last searches, newest first, at most
+    /// [`SEARCH_HISTORY_MAX`] (2026-12-21, batch 2 item 12). Left out of
+    /// the export (device-specific, like the last folders).
+    pub search_history: Vec<SavedSearch>,
+}
+
+/// Searches kept in [`Settings::search_history`].
+pub const SEARCH_HISTORY_MAX: usize = 10;
+
+/// One search's fields as typed (not its start folder).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedSearch {
+    pub name: String,
+    pub name_regex: bool,
+    pub name_case: bool,
+    pub content: String,
+    pub content_regex: bool,
+    pub content_case: bool,
+    pub subfolders: bool,
+    pub depth: String,
+    pub hidden: bool,
+    pub kind: SearchKind,
+    pub min_size: String,
+    pub max_size: String,
+    pub after: String,
+    pub before: String,
+}
+
+impl Default for SavedSearch {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            name_regex: false,
+            name_case: false,
+            content: String::new(),
+            content_regex: false,
+            content_case: false,
+            subfolders: true,
+            depth: String::new(),
+            hidden: false,
+            kind: SearchKind::Any,
+            min_size: String::new(),
+            max_size: String::new(),
+            after: String::new(),
+            before: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchKind {
+    #[default]
+    Any,
+    Files,
+    Folders,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -172,6 +229,7 @@ impl Default for Settings {
             panes: Vec::new(),
             external_apps: ExternalApps::default(),
             multi_rename: MultiRenameSettings::default(),
+            search_history: Vec::new(),
         }
     }
 }
@@ -370,6 +428,8 @@ pub struct Parsed {
 const EXTERNAL_APPS: &str = "external_apps";
 /// Holds hand-made patterns (presets): a bad one must not cost the rest.
 const MULTI_RENAME: &str = "multi_rename";
+/// Typed search fields: a bad entry must not cost the rest of the file.
+const SEARCH_HISTORY: &str = "search_history";
 
 #[derive(Debug)]
 pub enum ConfigError {
@@ -404,12 +464,15 @@ pub fn parse(text: &str) -> Result<Parsed, ConfigError> {
     let mut table: toml::Table = toml::from_str(text).map_err(ConfigError::Parse)?;
     let mut invalid_keys = Vec::new();
     type Parses = fn(&toml::Value) -> bool;
-    let sections: [(&str, Parses); 2] = [
+    let sections: [(&str, Parses); 3] = [
         (EXTERNAL_APPS, |v| {
             ExternalApps::deserialize(v.clone()).is_ok()
         }),
         (MULTI_RENAME, |v| {
             MultiRenameSettings::deserialize(v.clone()).is_ok()
+        }),
+        (SEARCH_HISTORY, |v| {
+            Vec::<SavedSearch>::deserialize(v.clone()).is_ok()
         }),
     ];
     for (key, parses) in sections {
@@ -468,8 +531,14 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
 
 /// Top-level keys left out of an export, and kept from the running app on
 /// import: they belong to one device (window place, last folders, tabs
-/// and history, active pane, `F4` program paths).
-const DEVICE_KEYS: [&str; 4] = ["window", "panes", "active_pane", EXTERNAL_APPS];
+/// and history, active pane, `F4` program paths, the search history).
+const DEVICE_KEYS: [&str; 5] = [
+    "window",
+    "panes",
+    "active_pane",
+    EXTERNAL_APPS,
+    SEARCH_HISTORY,
+];
 
 /// `settings` without [`DEVICE_KEYS`], as an export file holds it.
 pub fn export_toml(settings: &Settings) -> String {
@@ -530,6 +599,7 @@ pub fn read_import(path: &Path, current: &Settings) -> Result<Import, ImportErro
     settings.panes = current.panes.clone();
     settings.active_pane = current.active_pane;
     settings.external_apps = current.external_apps.clone();
+    settings.search_history = current.search_history.clone();
     Ok(Import {
         settings,
         unknown_keys: parsed.unknown_keys,
@@ -740,6 +810,21 @@ mod tests {
                     },
                 }],
             },
+            search_history: vec![
+                SavedSearch {
+                    name: "023".into(),
+                    content: "본문".into(),
+                    content_regex: true,
+                    kind: SearchKind::Files,
+                    min_size: "1 KB".into(),
+                    ..SavedSearch::default()
+                },
+                SavedSearch {
+                    subfolders: false,
+                    kind: SearchKind::Folders,
+                    ..SavedSearch::default()
+                },
+            ],
             ..Settings::default()
         }
     }
@@ -800,6 +885,27 @@ mod tests {
         assert_eq!(parsed.settings.theme, Theme::Dark);
         assert_eq!(parsed.settings.multi_rename, MultiRenameSettings::default());
         assert_eq!(parsed.invalid_keys, ["multi_rename"]);
+    }
+
+    #[test]
+    fn search_history_by_hand_and_broken() {
+        // Fields left out take their defaults (subfolders on).
+        let parsed = parse("[[search_history]]\nname = \"x\"\nkind = \"files\"\n").unwrap();
+        assert_eq!(
+            parsed.settings.search_history,
+            [SavedSearch {
+                name: "x".into(),
+                kind: SearchKind::Files,
+                ..SavedSearch::default()
+            }]
+        );
+        assert!(parsed.settings.search_history[0].subfolders);
+        // A bad entry drops the history only.
+        let text = "theme = \"dark\"\n\n[[search_history]]\nkind = \"files only\"\n";
+        let parsed = parse(text).unwrap();
+        assert_eq!(parsed.settings.theme, Theme::Dark);
+        assert!(parsed.settings.search_history.is_empty());
+        assert_eq!(parsed.invalid_keys, ["search_history"]);
     }
 
     #[test]
@@ -1089,6 +1195,10 @@ mod tests {
                 }),
                 apps: Vec::new(),
             },
+            search_history: vec![SavedSearch {
+                name: "other".into(),
+                ..SavedSearch::default()
+            }],
             ..Settings::default()
         };
         let got = read_import(&file, &other).unwrap();
@@ -1098,6 +1208,7 @@ mod tests {
             panes: other.panes.clone(),
             active_pane: other.active_pane,
             external_apps: other.external_apps.clone(),
+            search_history: other.search_history.clone(),
             ..source
         };
         assert_eq!(got.settings, expected);

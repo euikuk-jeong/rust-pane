@@ -256,6 +256,8 @@ pub struct RustPaneApp {
     external_apps: config::ExternalApps,
     /// `Ctrl+M` last rules and presets.
     multi_rename: config::MultiRenameSettings,
+    /// `Alt+F7` searches, newest first (saved).
+    search_history: Vec<config::SavedSearch>,
     /// `None`: do not write (no config folder, or a file we must not
     /// overwrite: unreadable, or from a newer version).
     saver: Option<Saver>,
@@ -405,6 +407,11 @@ impl RustPaneApp {
             window: s.window,
             external_apps: s.external_apps.clone(),
             multi_rename: s.multi_rename.clone(),
+            search_history: {
+                let mut h = s.search_history.clone();
+                h.truncate(config::SEARCH_HISTORY_MAX);
+                h
+            },
             saver,
             settings_path,
             last_saved: Some(s),
@@ -445,6 +452,7 @@ impl RustPaneApp {
             window: self.window,
             external_apps: self.external_apps.clone(),
             multi_rename: self.multi_rename.clone(),
+            search_history: self.search_history.clone(),
             panes: self
                 .panes
                 .iter()
@@ -2863,7 +2871,11 @@ impl RustPaneApp {
             return;
         }
         let root = self.panes[p].tab().path.clone();
-        self.search_window = Some(search::SearchWindow::new(&root, self.show_hidden));
+        self.search_window = Some(search::SearchWindow::new(
+            &root,
+            self.show_hidden,
+            self.search_history.clone(),
+        ));
     }
 
     fn search_window(&mut self, ctx: &egui::Context, pal: &Palette) {
@@ -2871,6 +2883,9 @@ impl RustPaneApp {
             return;
         };
         let event = w.show(ctx, pal);
+        if std::mem::take(&mut w.history_changed) {
+            self.search_history = w.history.clone();
+        }
         if w.close {
             self.search_window = None;
         }
