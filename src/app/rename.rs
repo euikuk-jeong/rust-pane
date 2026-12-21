@@ -152,7 +152,7 @@ fn keep_original_form(original: &str, shown: &str, edited: &str) -> String {
 
 /// Char index of the extension dot, as [`Path::extension`] sees it (none
 /// for folders and dotfiles such as `.bashrc`).
-fn ext_start(text: &str, is_dir: bool) -> Option<usize> {
+pub(super) fn ext_start(text: &str, is_dir: bool) -> Option<usize> {
     if is_dir {
         return None;
     }

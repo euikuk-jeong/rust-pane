@@ -2,12 +2,14 @@
 //! failures, conflict) and the job panel. Each draws and reports what the user chose; the app
 //! changes state.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use eframe::egui::{self, Id, Key, Modifiers, RichText};
 
 use super::buttons::{self, Kind as B};
 use super::path_bar;
+use super::rename;
 use super::tabs::LockKind;
 use super::tasks::{self, PaneStamp, Tasks};
 use super::theme::{self, Palette};
@@ -67,16 +69,33 @@ pub struct Confirm {
     focus_run: bool,
     /// The run button had the focus last frame: `Enter` is a press of it.
     run_focused: bool,
+    /// One source: its own name and how it shows. The target field then
+    /// holds folder and name, and the name can be edited (2026-12-21,
+    /// batch 2 item 7).
+    single: Option<(OsString, String)>,
+    /// That one source is a folder: the whole name is selected on open,
+    /// not only up to the extension.
+    pub is_dir: bool,
 }
 
 impl Confirm {
     pub fn new(kind: Kind, sources: Vec<PathBuf>, stamp: Option<PaneStamp>, dest: PathBuf) -> Self {
         let text = name::display(dest.as_os_str());
+        let single = match sources.as_slice() {
+            [one] => one
+                .file_name()
+                .map(|n| (n.to_os_string(), name::display(n))),
+            _ => None,
+        };
+        let target = match &single {
+            Some((_, shown)) => join_target(&text, shown),
+            None => text.clone(),
+        };
         Self {
             kind,
             sources,
             stamp,
-            target: text.clone(),
+            target,
             base_text: text,
             base: dest,
             policy: Policy::Ask,
@@ -88,6 +107,47 @@ impl Confirm {
             run_for: None,
             focus_run: false,
             run_focused: false,
+            single,
+            is_dir: false,
+        }
+    }
+
+    /// The folder part of the target text (the whole text for several
+    /// sources).
+    pub fn folder_text(&self) -> &str {
+        match self.single {
+            Some(_) => split_target(&self.target, &self.base_text).0,
+            None => &self.target,
+        }
+    }
+
+    /// The edited name of the one source: `Ok(None)` when it keeps its
+    /// own (also for several sources, or a target ending in a separator),
+    /// `Err` with the reason when it cannot be a name.
+    pub fn new_name(&self) -> Result<Option<OsString>, String> {
+        let Some((_, shown)) = &self.single else {
+            return Ok(None);
+        };
+        match split_target(&self.target, &self.base_text).1 {
+            None => Ok(None),
+            Some(n) if n == shown => Ok(None),
+            Some(n) => check_name(std::ffi::OsStr::new(n))
+                .map(|()| Some(OsString::from(n)))
+                .map_err(tasks::name_problem),
+        }
+    }
+
+    /// Chars of the target text to select on open: the name without its
+    /// extension (one source), else all.
+    fn first_selection(&self) -> (usize, usize) {
+        let len = self.target.chars().count();
+        match &self.single {
+            Some((_, shown)) => {
+                let start = len - shown.chars().count();
+                let end = rename::ext_start(shown, self.is_dir).map_or(len, |d| start + d);
+                (start, end)
+            }
+            None => (0, len),
         }
     }
 
@@ -151,6 +211,9 @@ impl Confirm {
     /// after it would otherwise make a folder before the hint shows (a
     /// local check is done within a frame; Windows E2E D6).
     pub fn request_run(&mut self, on_run: bool) -> bool {
+        if self.new_name().is_err() {
+            return false;
+        }
         match self.fresh() {
             None => {
                 self.run_for = Some(self.target.clone());
@@ -171,12 +234,47 @@ impl Confirm {
     }
 
     fn blocked(&self) -> bool {
-        self.fresh() == Some(&Dest::NotFolder)
+        self.fresh() == Some(&Dest::NotFolder) || self.new_name().is_err()
     }
 
     fn waiting(&self) -> bool {
         self.run_for.as_deref() == Some(self.target.as_str())
     }
+}
+
+fn is_separator(c: char) -> bool {
+    c == '/' || (cfg!(windows) && c == '\\')
+}
+
+/// `folder` and `name` as one target text.
+fn join_target(folder: &str, name: &str) -> String {
+    if folder.is_empty() || folder.ends_with(is_separator) {
+        format!("{folder}{name}")
+    } else {
+        format!("{folder}{}{name}", std::path::MAIN_SEPARATOR)
+    }
+}
+
+/// A one-item target text as folder and name: the last part is the name,
+/// unless the text ends in a separator (then it is all folder and the
+/// item keeps its name). A name alone goes into `base_text`. The folder
+/// keeps its separator where it is a root (`/`, `C:\`).
+fn split_target<'a>(text: &'a str, base_text: &'a str) -> (&'a str, Option<&'a str>) {
+    let Some(i) = text.rfind(is_separator) else {
+        return if text.is_empty() {
+            (base_text, None)
+        } else {
+            (base_text, Some(text))
+        };
+    };
+    let name = &text[i + 1..];
+    let before = &text[..i];
+    let folder = if before.is_empty() || before.ends_with(':') || before.ends_with(is_separator) {
+        &text[..=i]
+    } else {
+        before
+    };
+    (folder, (!name.is_empty()).then_some(name))
 }
 
 fn policy_label(p: Policy) -> &'static str {
@@ -203,7 +301,11 @@ pub fn confirm_ui(ctx: &egui::Context, c: &mut Confirm, pal: &Palette) -> Outcom
             ui.selectable_value(&mut c.kind, Kind::Copy, "복사");
             ui.selectable_value(&mut c.kind, Kind::Move, "이동");
         });
-        ui.label("대상 폴더");
+        ui.label(if c.single.is_some() {
+            "대상 (폴더와 이름)"
+        } else {
+            "대상 폴더"
+        });
         // Taken before the field sees it (a single-line field would drop
         // the focus), decided after it: text typed in this same frame
         // must be checked before it runs.
@@ -217,7 +319,8 @@ pub fn confirm_ui(ctx: &egui::Context, c: &mut Confirm, pal: &Palette) -> Outcom
         }
         let output = field.show(ui);
         if std::mem::take(&mut c.just_opened) {
-            path_bar::focus_select_all(ui.ctx(), &output, field_id, &c.target);
+            let (start, end) = c.first_selection();
+            path_bar::focus_select(ui.ctx(), &output, field_id, start, end);
         }
         if enter && c.request_run(c.run_focused) {
             outcome = Outcome::Run;
@@ -226,7 +329,11 @@ pub fn confirm_ui(ctx: &egui::Context, c: &mut Confirm, pal: &Palette) -> Outcom
             Some(Dest::Missing { first }) => Some(first),
             _ => None,
         };
+        let new_name = c.new_name();
         match missing {
+            _ if new_name.is_err() => ui.label(
+                RichText::new(new_name.clone().err().unwrap_or_default()).color(pal.error_fg),
+            ),
             Some(first) => ui.label(
                 RichText::new(format!(
                     "새 폴더를 만듭니다: {}",
@@ -238,7 +345,12 @@ pub fn confirm_ui(ctx: &egui::Context, c: &mut Confirm, pal: &Palette) -> Outcom
                 ui.label(RichText::new("대상이 폴더가 아닙니다").color(pal.error_fg))
             }
             None if c.waiting() => ui.label(RichText::new("대상 폴더 확인 중…").color(pal.weak_fg)),
-            None => ui.label(" "),
+            None => match &new_name {
+                Ok(Some(n)) => ui.label(
+                    RichText::new(format!("새 이름: {}", name::display(n))).color(pal.weak_fg),
+                ),
+                _ => ui.label(" "),
+            },
         };
         let run_label = match (missing.is_some(), c.kind) {
             (true, Kind::Copy) => "만들고 복사",
@@ -1029,6 +1141,70 @@ pub fn job_list(ui: &mut egui::Ui, tasks: &Tasks, pal: &Palette) -> Vec<PanelAct
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_item_target_is_folder_and_name() {
+        assert_eq!(split_target("/b/x.txt", "/b"), ("/b", Some("x.txt")));
+        assert_eq!(split_target("/b/c/", "/b"), ("/b/c", None));
+        assert_eq!(split_target("/x.txt", "/b"), ("/", Some("x.txt")));
+        assert_eq!(split_target("/", "/b"), ("/", None));
+        assert_eq!(split_target("y.txt", "/b"), ("/b", Some("y.txt")));
+        assert_eq!(split_target("", "/b"), ("/b", None));
+        assert_eq!(split_target("~/x", "/b"), ("~", Some("x")));
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                split_target(r"C:\b\x.txt", r"C:\b"),
+                (r"C:\b", Some("x.txt"))
+            );
+            assert_eq!(split_target(r"C:\x.txt", r"C:\b"), (r"C:\", Some("x.txt")));
+            assert_eq!(
+                split_target(r"\\s\share\x", r"C:\b"),
+                (r"\\s\share", Some("x"))
+            );
+        }
+        assert_eq!(
+            join_target("/b", "x"),
+            format!("/b{}x", std::path::MAIN_SEPARATOR)
+        );
+        assert_eq!(join_target("/", "x"), "/x");
+    }
+
+    #[test]
+    fn one_item_confirm_name_and_selection() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let mut c = Confirm::new(
+            Kind::Copy,
+            vec![PathBuf::from("/a/x.tar.gz")],
+            None,
+            "/b".into(),
+        );
+        assert_eq!(c.target, format!("/b{sep}x.tar.gz"));
+        assert_eq!(c.folder_text(), "/b");
+        assert_eq!(c.new_name(), Ok(None));
+        // The name up to its extension.
+        assert_eq!(c.first_selection(), (3, 8));
+        c.is_dir = true;
+        assert_eq!(c.first_selection(), (3, 11));
+        c.target = "/b/y.txt".into();
+        assert_eq!(c.new_name(), Ok(Some(OsString::from("y.txt"))));
+        c.target = "/c/".into();
+        assert_eq!((c.folder_text(), c.new_name()), ("/c", Ok(None)));
+        // Not a name: refused, with the reason.
+        c.target = "/b/..".into();
+        assert!(c.new_name().is_err());
+        assert!(!c.request_run(true));
+        // Several sources: the folder alone, all selected.
+        let c = Confirm::new(
+            Kind::Move,
+            vec![PathBuf::from("/a/x"), PathBuf::from("/a/y")],
+            None,
+            "/b".into(),
+        );
+        assert_eq!((c.target.as_str(), c.folder_text()), ("/b", "/b"));
+        assert_eq!(c.first_selection(), (0, 2));
+        assert_eq!(c.new_name(), Ok(None));
+    }
 
     #[test]
     fn yes_no_only_bare_key_presses() {

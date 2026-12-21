@@ -361,12 +361,23 @@ pub fn focus_select_all(
     id: Id,
     text: &str,
 ) {
+    focus_select(ctx, output, id, 0, text.chars().count());
+}
+
+/// Focuses a text field and selects chars `start..end` of it.
+pub fn focus_select(
+    ctx: &egui::Context,
+    output: &egui::text_edit::TextEditOutput,
+    id: Id,
+    start: usize,
+    end: usize,
+) {
     output.response.request_focus();
     let mut state = output.state.clone();
-    let len = text.chars().count();
-    state
-        .cursor
-        .set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(len))));
+    state.cursor.set_char_range(Some(CCursorRange::two(
+        CCursor::new(start),
+        CCursor::new(end),
+    )));
     state.store(ctx, id);
 }
 
