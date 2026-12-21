@@ -405,7 +405,7 @@ mod win {
         IDropSource, IDropSource_Impl,
     };
     use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
-    use windows::Win32::UI::Shell::BHID_DataObject;
+    use windows::Win32::UI::Shell::{BHID_DataObject, IDataObjectAsyncCapability};
     use windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP;
     use windows::core::{BOOL, HRESULT, implement};
 
@@ -712,6 +712,12 @@ mod win {
                 .and_then(|a| unsafe { a.BindToHandler(None, &BHID_DataObject) })
                 .map_err(err)?
         };
+        // Let the target do the work on its own thread (Explorer does):
+        // the drop returns at once, and the app is not frozen while, say,
+        // Explorer's overwrite question is up (E2E dragdrop retest 2).
+        if let Ok(async_op) = data.cast::<IDataObjectAsyncCapability>() {
+            let _ = unsafe { async_op.SetAsyncMode(true) };
+        }
         let source: IDropSource = Source.into();
         let mut effect = DROPEFFECT_NONE;
         let allowed = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
@@ -721,7 +727,9 @@ mod win {
         release_button(owner);
         drop(data);
         drop(pidls);
-        Ok(if hr == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE {
+        // A drop, whatever the effect: Explorer's own move on one volume
+        // (and an async one) reports `DROPEFFECT_NONE` (E2E retest 2 R1).
+        Ok(if hr == DRAGDROP_S_DROP {
             DragOut::Dropped
         } else {
             DragOut::Cancelled
