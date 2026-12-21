@@ -15,6 +15,7 @@ mod fonts;
 mod grid;
 mod help;
 mod history;
+mod icons;
 mod jobs;
 mod keys;
 mod layers;
@@ -145,6 +146,7 @@ pub struct RustPaneApp {
     steps: [grid::Steps; 2],
     /// Thumbnails of both panes' thumbnail views.
     thumbs: thumbs::Thumbs,
+    icons: icons::Icons,
     /// Thumbnail side in points (settings).
     thumbnail_size: f32,
     thumbnails_on_network: bool,
@@ -320,6 +322,7 @@ impl RustPaneApp {
             jobs: Jobs::new(),
             steps: [grid::Steps::default(); 2],
             thumbs: thumbs::Thumbs::new(s.thumbnails_on_network),
+            icons: icons::Icons::new(),
             thumbnail_size: s.thumbnail_size,
             thumbnails_on_network: s.thumbnails_on_network,
             path_edit: [None, None],
@@ -3311,6 +3314,7 @@ impl RustPaneApp {
                     .and_then(|c| c.cut_names_in(&tab.path));
                 let columns = self.columns;
                 let thumbs = &mut self.thumbs;
+                let icons = &self.icons;
                 let thumbnail_size = self.thumbnail_size;
                 let out = ui
                     .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
@@ -3325,7 +3329,7 @@ impl RustPaneApp {
                             thumbnail_size,
                         };
                         view::pane_ui(
-                            ui, id, tab, tabs, edit, rename, cut, drives, thumbs, look, pal,
+                            ui, id, tab, tabs, edit, rename, cut, drives, thumbs, icons, look, pal,
                         )
                     })
                     .inner;
@@ -3530,6 +3534,7 @@ impl eframe::App for RustPaneApp {
         self.hwnd = window_handle(frame);
         self.receive_background(ctx);
         self.thumbs.poll(ctx);
+        self.icons.poll(ctx);
         release_stray_focus(ctx);
 
         // External changes: re-read both panes when the window comes back.
