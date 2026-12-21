@@ -642,13 +642,31 @@ fn finish_area(
         let font = TextStyle::Body.resolve(ui.style());
         let color = if error { pal.error_fg } else { pal.weak_fg };
         let row_h = font.size + 8.0;
-        ui.painter().text(
-            egui::pos2(area.center().x, message_y.min(area.bottom() - row_h)),
-            Align2::CENTER_CENTER,
-            text,
-            font,
-            color,
-        );
+        let at = egui::pos2(area.center().x, message_y.min(area.bottom() - row_h));
+        let hint = empty_hint(tab, cfg!(target_os = "macos"));
+        if hint.is_some() {
+            // An empty folder: a big folder shape above the words.
+            paint_icon(
+                ui,
+                at - Vec2::new(0.0, row_h * 1.4),
+                font.size * 2.2,
+                true,
+                false,
+                pal,
+            );
+        }
+        ui.painter()
+            .text(at, Align2::CENTER_CENTER, text, font.clone(), color);
+        if let Some(hint) = hint {
+            let small = TextStyle::Small.resolve(ui.style());
+            ui.painter().text(
+                at + Vec2::new(0.0, row_h),
+                Align2::CENTER_CENTER,
+                hint,
+                small,
+                pal.weak_fg,
+            );
+        }
     }
 }
 
@@ -1048,6 +1066,17 @@ const SORT_LABELS: [(&str, SortKey); 4] = [
     ("크기", SortKey::Size),
     ("수정일", SortKey::Modified),
 ];
+
+/// What can be done in an empty folder (a search result list has no
+/// folder to add to).
+fn empty_hint(tab: &TabState, is_mac: bool) -> Option<&'static str> {
+    let empty = matches!(tab.load, LoadState::Ready) && tab.entry_count() == 0;
+    match (empty && !tab.is_results(), is_mac) {
+        (false, _) => None,
+        (true, true) => Some("F7 새 폴더 · Cmd+V 붙여넣기"),
+        (true, false) => Some("F7 새 폴더 · Ctrl+V 붙여넣기"),
+    }
+}
 
 /// Message for a list without entries; `true` = error color.
 fn empty_message(tab: &TabState) -> Option<(String, bool)> {
@@ -1571,6 +1600,23 @@ mod tests {
         assert!(tab.apply(1, Ok(listing), false));
         tab.view = view;
         tab
+    }
+
+    #[test]
+    fn empty_folder_hint_only_when_ready_and_empty() {
+        let empty = tab_with(0, ViewMode::Details);
+        assert_eq!(
+            empty_hint(&empty, false),
+            Some("F7 새 폴더 · Ctrl+V 붙여넣기")
+        );
+        assert_eq!(
+            empty_hint(&empty, true),
+            Some("F7 새 폴더 · Cmd+V 붙여넣기")
+        );
+        assert_eq!(empty_hint(&tab_with(3, ViewMode::Details), false), None);
+        let mut loading = TabState::new("/d".into());
+        loading.navigate("/d".into(), None, 1);
+        assert_eq!(empty_hint(&loading, false), None, "still loading");
     }
 
     fn input(events: Vec<egui::Event>) -> egui::RawInput {

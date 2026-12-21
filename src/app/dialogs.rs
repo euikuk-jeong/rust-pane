@@ -961,7 +961,7 @@ pub fn job_panel(ui: &mut egui::Ui, tasks: &Tasks, pal: &Palette) -> Vec<PanelAc
                         }
                         if task.ask.is_some()
                             && ui
-                                .button(RichText::new("⚠ 확인 필요").color(pal.warn_fg))
+                                .button(RichText::new("확인 필요").color(pal.warn_fg).strong())
                                 .clicked()
                         {
                             actions.push(PanelAction::OpenConflict);

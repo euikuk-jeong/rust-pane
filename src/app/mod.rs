@@ -12,6 +12,7 @@ mod context_menu;
 mod dialogs;
 mod elide;
 mod fonts;
+mod glyphs;
 mod grid;
 mod help;
 mod history;
