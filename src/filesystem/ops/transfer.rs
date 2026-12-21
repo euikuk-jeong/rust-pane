@@ -1,5 +1,5 @@
-//! Copy and move of files and folders into a destination folder (`F5`,
-//! `F6`, drag and drop, paste).
+//! Copy and move of files and folders into a destination folder (`F6`,
+//! `Shift+F6`, drag and drop, paste).
 //!
 //! Rules:
 //! - A folder onto an existing folder merges: its entries go in one by

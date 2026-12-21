@@ -54,11 +54,11 @@ pub enum Action {
     PatternDeselect,
     /// `F1`: shortcut overlay.
     Help,
-    /// `F5`: copy to the other pane (confirm dialog).
+    /// `F6`: copy to the other pane (confirm dialog).
     CopyFiles,
-    /// `F6`: move to the other pane (confirm dialog).
+    /// `Shift+F6`: move to the other pane (confirm dialog).
     MoveFiles,
-    /// `F2` / `Shift+F6`: rename in place.
+    /// `F2`: rename in place.
     Rename,
     /// `F7` / `Cmd/Ctrl+Shift+N`: new folder.
     NewFolder,
@@ -316,9 +316,11 @@ pub fn action_for(key: Key, physical: Option<Key>, m: Modifiers, is_mac: bool) -
         Key::F1 if none => Some(Help),
         Key::F3 if none => Some(Preview),
         Key::F4 if none => Some(OpenExternal),
-        Key::F5 if none => Some(CopyFiles),
-        Key::F6 if none => Some(MoveFiles),
-        Key::F6 if shift => Some(Rename),
+        // Batch 2 item 6 (2026-12-21): F6 copies, Shift+F6 moves, F5
+        // reads again (was F5 copy, F6 move, Shift+F6 rename).
+        Key::F5 if none => Some(Refresh),
+        Key::F6 if none => Some(CopyFiles),
+        Key::F6 if shift => Some(MoveFiles),
         Key::F2 if none => Some(Rename),
         Key::F7 if none => Some(NewFolder),
         Key::F7 if alt => Some(Search),
@@ -486,8 +488,9 @@ mod tests {
                 act(Key::F6, cmd(mac), mac),
                 Some(Action::Sort(SortKey::Size))
             );
-            // Plain F5/F6 are copy/move, not sort.
-            assert_eq!(act(Key::F5, NONE, mac), Some(Action::CopyFiles));
+            // Plain F5/F6 are refresh/copy, not sort.
+            assert_eq!(act(Key::F5, NONE, mac), Some(Action::Refresh));
+            assert_eq!(act(Key::F6, NONE, mac), Some(Action::CopyFiles));
         }
     }
 
@@ -613,9 +616,10 @@ mod tests {
     #[test]
     fn file_operation_keys() {
         for mac in [false, true] {
-            assert_eq!(act(Key::F5, NONE, mac), Some(Action::CopyFiles));
-            assert_eq!(act(Key::F6, NONE, mac), Some(Action::MoveFiles));
-            assert_eq!(act(Key::F6, SHIFT, mac), Some(Action::Rename));
+            assert_eq!(act(Key::F5, NONE, mac), Some(Action::Refresh));
+            assert_eq!(act(Key::F6, NONE, mac), Some(Action::CopyFiles));
+            assert_eq!(act(Key::F6, SHIFT, mac), Some(Action::MoveFiles));
+            assert_eq!(act(Key::F5, SHIFT, mac), None);
             assert_eq!(act(Key::F2, NONE, mac), Some(Action::Rename));
             assert_eq!(act(Key::F7, NONE, mac), Some(Action::NewFolder));
             let cmd_shift = cmd(mac) | SHIFT;

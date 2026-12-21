@@ -1129,7 +1129,7 @@ impl RustPaneApp {
         }
     }
 
-    /// `F5`/`F6`: confirm dialog for the selection (or cursor entry) of
+    /// `F6`/`Shift+F6`: confirm dialog for the selection (or cursor entry) of
     /// the active pane into the other pane's folder.
     /// A search result list is no folder to put files in: `true` (with a
     /// notice) when `pane` shows one.
@@ -2086,7 +2086,7 @@ impl RustPaneApp {
             return;
         }
         // The source pane, if one still shows the folder (the active pane
-        // first): its cursor follows like after `F6`.
+        // first): its cursor follows like after a move.
         let stamp = [self.active, 1 - self.active]
             .into_iter()
             .find(|&q| self.panes[q].tab().path == clip.parent)
