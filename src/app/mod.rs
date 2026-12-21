@@ -2018,7 +2018,11 @@ impl RustPaneApp {
                     let cut = kind == Kind::Move;
                     clip.system_seq = file_clipboard::put(hwnd, &clip.sources(), cut).ok();
                 }
-                self.notice = Some(Notice {
+                // A cut's hint is not a notice: the status bar shows it
+                // while the cut files wait (`status_message`), so it goes
+                // when they do, however that happens (E2E sysclip retest
+                // 2: a notice outlived a cut that Explorer pasted).
+                self.notice = (kind == Kind::Copy).then(|| Notice {
                     text: clip.hint(IS_MAC),
                     error: false,
                 });
