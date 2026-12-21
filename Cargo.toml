@@ -107,7 +107,11 @@ raw-window-handle = "0.6"
 # for the `IDropSource`'s `MK_LBUTTON`, the shell's own data object.
 # Alternative: the `drag` crate (its own data object, not the shell's;
 # pulls GTK on Linux).
-windows = { version = "0.62", features = ["Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
+# `Win32_System_DataExchange`, `Win32_System_Memory`: files on the OS
+# clipboard (`CF_HDROP`) for Explorer's paste and from its copy/cut.
+# Alternative: `clipboard-win` (one more crate for a few calls; `arboard`
+# has no file lists).
+windows = { version = "0.62", features = ["Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 # `#[implement]` (the drag-out `IDropSource`) expands to `windows_core`
 # paths: the crate itself must be a direct dependency. Already in the tree
 # through `windows`, same version.

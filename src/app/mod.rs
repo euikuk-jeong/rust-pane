@@ -70,6 +70,7 @@ use crate::filesystem::path_input::{self, Resolved};
 use crate::filesystem::sort::SortOrder;
 use crate::filesystem::{self, format, listing, name};
 use crate::platform;
+use crate::platform::file_clipboard;
 use crate::platform::shell::{self, Picked, ShellTarget};
 use clipboard::FileClip;
 use context_menu::{BgPick, Command, ContextMenu, Facts, MenuEvent, Target as MenuTarget};
@@ -1136,6 +1137,20 @@ impl RustPaneApp {
                 self.multi_renamed(ctx, pane, dir, run);
             }
             JobResult::RenameUndone { dir, undone } => self.rename_undone(ctx, dir, undone),
+            JobResult::CutChecked { seq, gone } => {
+                let ours = self.clipboard.as_ref().and_then(|c| c.system_seq) == Some(seq);
+                if gone && ours {
+                    // Moved elsewhere: nothing left to paste, here or in
+                    // Explorer; the lists drop them.
+                    self.forget_clip();
+                    if let (true, Some(hwnd)) = (file_clipboard::sequence() == seq, self.hwnd) {
+                        file_clipboard::clear(hwnd);
+                    }
+                    for p in 0..2 {
+                        self.refresh(ctx, p);
+                    }
+                }
+            }
         }
     }
 
@@ -2029,8 +2044,18 @@ impl RustPaneApp {
                 } else {
                     Kind::Copy
                 };
-                let clip = FileClip::new(kind, tab.path.clone(), names);
-                self.notice = Some(Notice {
+                let mut clip = FileClip::new(kind, tab.path.clone(), names);
+                // Also for Explorer's paste (Windows). If that fails the
+                // app's own paste still works.
+                if let (true, Some(hwnd)) = (file_clipboard::CAN, self.hwnd) {
+                    let cut = kind == Kind::Move;
+                    clip.system_seq = file_clipboard::put(hwnd, &clip.sources(), cut).ok();
+                }
+                // A cut's hint is not a notice: the status bar shows it
+                // while the cut files wait (`status_message`), so it goes
+                // when they do, however that happens (E2E sysclip retest
+                // 2: a notice outlived a cut that Explorer pasted).
+                self.notice = (kind == Kind::Copy).then(|| Notice {
                     text: clip.hint(IS_MAC),
                     error: false,
                 });
@@ -2093,8 +2118,83 @@ impl RustPaneApp {
     /// `Cmd/Ctrl+V`: copy or move the clipboard items into the active
     /// pane's folder, no confirm dialog, conflicts asked. Copies pasted
     /// into their own folder are made next to them (`a-복사본.txt`).
+    /// What `Ctrl+V` pastes: the app's files, unless the OS clipboard
+    /// got something newer; then the files on it (copied or cut in
+    /// Explorer), if any.
+    fn clip_to_paste(&mut self) -> Option<FileClip> {
+        if !file_clipboard::CAN {
+            return self.clipboard.clone();
+        }
+        let seq = file_clipboard::sequence();
+        if let Some(c) = &self.clipboard {
+            // Ours is still there, or never went there (put failed).
+            if c.system_seq.is_none_or(|s| s == seq) {
+                return Some(c.clone());
+            }
+        }
+        let files = file_clipboard::take()?;
+        let kind = if files.cut { Kind::Move } else { Kind::Copy };
+        let mut clip = FileClip::from_paths(kind, &files.paths)?;
+        clip.system_seq = Some(seq);
+        Some(clip)
+    }
+
+    /// Back in the app with cut files on the OS clipboard (Windows): were
+    /// they moved meanwhile? Explorer's paste moves them without changing
+    /// the clipboard (E2E sysclip S2). Checked off the UI thread.
+    fn check_cut_moved(&mut self, ctx: &egui::Context) {
+        // The same signal as the re-read on return below: tracking
+        // `i.focused` missed it on Windows (E2E sysclip retest 3).
+        let back = ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::WindowFocused(true)))
+        });
+        let Some(c) = self.clipboard.as_ref().filter(|c| c.kind == Kind::Move) else {
+            return;
+        };
+        let (true, Some(seq)) = (back, c.system_seq) else {
+            return;
+        };
+        let sources = c.sources();
+        self.jobs.spawn(ctx, move || JobResult::CutChecked {
+            seq,
+            gone: ops::all_gone(&sources),
+        });
+    }
+
+    /// The OS clipboard got something else (Windows): the app's files
+    /// there are no longer what pastes, nor shown as cut.
+    /// No files to paste any more; the hint about them goes too, if it
+    /// is still what the status bar says (E2E sysclip retest).
+    fn forget_clip(&mut self) {
+        if let Some(c) = self.clipboard.take() {
+            if self
+                .notice
+                .as_ref()
+                .is_some_and(|n| n.text == c.hint(IS_MAC))
+            {
+                self.notice = None;
+            }
+        }
+    }
+
+    fn drop_replaced_clip(&mut self) {
+        if !file_clipboard::CAN {
+            return;
+        }
+        let replaced = self
+            .clipboard
+            .as_ref()
+            .and_then(|c| c.system_seq)
+            .is_some_and(|s| s != file_clipboard::sequence());
+        if replaced {
+            self.forget_clip();
+        }
+    }
+
     fn paste(&mut self) {
-        let Some(clip) = self.clipboard.clone() else {
+        let Some(clip) = self.clip_to_paste() else {
             return;
         };
         if self.refuse_into_results(self.active) {
@@ -2137,7 +2237,11 @@ impl RustPaneApp {
         self.submit_job(spec, clip.kind.into(), sources.len(), Some(dest), stamp);
         // Cut items move once; copied ones can be pasted again.
         if clip.kind == Kind::Move {
-            self.clipboard = None;
+            self.forget_clip();
+            // As Explorer after a cut is pasted: nothing left to paste.
+            if let (true, Some(hwnd)) = (clip.system_seq.is_some(), self.hwnd) {
+                file_clipboard::clear(hwnd);
+            }
         }
     }
 
@@ -2316,7 +2420,8 @@ impl RustPaneApp {
         keyboard: bool,
     ) {
         self.recent_popup = None;
-        let can_paste = self.clipboard.is_some();
+        self.drop_replaced_clip();
+        let can_paste = self.clipboard.is_some() || file_clipboard::has_files();
         let tab = self.panes[p].tab_mut();
         // From the keyboard the menu acts like the shortcuts: on the
         // selection, else the cursor entry (review finding: it took the
@@ -2395,7 +2500,7 @@ impl RustPaneApp {
                     tab.view,
                     self.show_hidden,
                     tab.sort,
-                    self.clipboard.is_some(),
+                    self.clipboard.is_some() || file_clipboard::has_files(),
                 );
                 (
                     ShellTarget::Background(tab.path.clone()),
@@ -3856,6 +3961,8 @@ fn window_handle(frame: &eframe::Frame) -> Option<isize> {
 impl eframe::App for RustPaneApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.note_keys(ctx);
+        self.drop_replaced_clip();
+        self.check_cut_moved(ctx);
         self.hwnd = window_handle(frame);
         self.receive_background(ctx);
         self.thumbs.poll(ctx);

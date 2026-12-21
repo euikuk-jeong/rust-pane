@@ -4,6 +4,7 @@
 //! Add code here only when a real OS difference appears. Linux is a
 //! development target only and follows the macOS (Unix) rules.
 
+pub mod file_clipboard;
 pub mod fonts;
 pub mod icons;
 pub mod names;

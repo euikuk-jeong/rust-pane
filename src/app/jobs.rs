@@ -82,6 +82,9 @@ pub enum JobResult {
         dir: PathBuf,
         undone: multi_rename::Undone,
     },
+    /// Whether the cut files put on the OS clipboard as `seq` are all
+    /// gone (moved by Explorer's paste).
+    CutChecked { seq: u32, gone: bool },
 }
 
 pub struct Jobs {
