@@ -19,6 +19,7 @@ mod help;
 mod history;
 mod icons;
 mod jobs;
+mod jobs_window;
 mod keys;
 mod layers;
 mod layout;
@@ -177,8 +178,9 @@ pub struct RustPaneApp {
     /// `None` if the worker thread could not start (shown at startup).
     queue: Option<Queue>,
     tasks: Tasks,
-    /// Job panel shown (when there are jobs). Opens on each new job.
+    /// Jobs window shown (when there are jobs). Opens on each new job.
     panel_open: bool,
+    jobs_window: jobs_window::JobsWindow,
     confirm: Option<Confirm>,
     new_folder: Option<NewFolder>,
     rename: Option<RenameEdit>,
@@ -359,6 +361,7 @@ impl RustPaneApp {
             queue,
             tasks: Tasks::default(),
             panel_open: false,
+            jobs_window: jobs_window::JobsWindow::new(),
             confirm: None,
             new_folder: None,
             rename: None,
@@ -1537,7 +1540,7 @@ impl RustPaneApp {
         }
     }
 
-    fn apply_panel_actions(&mut self, actions: Vec<PanelAction>) {
+    fn apply_panel_actions(&mut self, ctx: &egui::Context, actions: Vec<PanelAction>) {
         for action in actions {
             match action {
                 PanelAction::Cancel(id) => {
@@ -1547,7 +1550,11 @@ impl RustPaneApp {
                     self.tasks.mark_cancelling(id);
                 }
                 PanelAction::Dismiss(id) => self.tasks.dismiss(id),
-                PanelAction::OpenConflict => self.conflict_open = true,
+                PanelAction::OpenConflict => {
+                    // The question is asked in the main window.
+                    self.conflict_open = true;
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+                }
                 PanelAction::Hide => self.panel_open = false,
             }
         }
@@ -1978,6 +1985,7 @@ impl RustPaneApp {
                     self.conflict_open = true;
                 } else {
                     self.panel_open = true;
+                    self.jobs_window.raise();
                 }
             }
             Action::Trash => self.begin_delete(Mode::Trash),
@@ -3886,14 +3894,13 @@ impl eframe::App for RustPaneApp {
             if self.tasks.waiting().is_some() {
                 self.conflict_open = true;
             } else {
-                self.panel_open = !self.panel_open;
+                self.panel_open = true;
+                self.jobs_window.raise();
             }
         }
         if self.panel_open && !self.tasks.is_empty() {
-            let actions = egui::TopBottomPanel::bottom("jobs")
-                .show(ctx, |ui| dialogs::job_panel(ui, &self.tasks, &pal))
-                .inner;
-            self.apply_panel_actions(actions);
+            let actions = self.jobs_window.show(ctx, &self.tasks, &pal);
+            self.apply_panel_actions(ctx, actions);
         }
         self.main_area(ctx, &pal);
         // What the thumbnail views asked for this frame becomes the queue.
@@ -4200,7 +4207,7 @@ mod tests {
     /// A reason that wraps in a narrow window makes the job panel taller
     /// (it used to keep last frame's height and cut the line off).
     #[test]
-    fn job_panel_grows_with_wrapped_failure() {
+    fn job_list_grows_with_wrapped_failure() {
         use crate::filesystem::ops::OpError;
         use crate::filesystem::ops::transfer::{Failure, Progress, Report};
         let ctx = egui::Context::default();
@@ -4240,9 +4247,10 @@ mod tests {
                     ..Default::default()
                 };
                 let _ = ctx.run(raw, |ctx| {
-                    let r = egui::TopBottomPanel::bottom("jobs")
-                        .show(ctx, |ui| dialogs::job_panel(ui, &tasks, &pal));
-                    height = r.response.rect.height();
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let r = ui.scope(|ui| dialogs::job_list(ui, &tasks, &pal));
+                        height = r.response.rect.height();
+                    });
                 });
             }
             height

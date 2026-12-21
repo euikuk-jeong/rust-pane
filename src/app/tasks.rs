@@ -253,9 +253,9 @@ pub fn result_text(task: &Task) -> (String, bool) {
         text.push_str(&format!(", 건너뜀 {}개", r.skipped.len()));
     }
     if all_failed {
-        text.push_str(" (작업 패널)");
+        text.push_str(" (작업 창)");
     } else if !r.failed.is_empty() {
-        text.push_str(&format!(", 실패 {}개 (작업 패널)", r.failed.len()));
+        text.push_str(&format!(", 실패 {}개 (작업 창)", r.failed.len()));
     }
     (text, !r.failed.is_empty())
 }
@@ -443,13 +443,13 @@ mod tests {
         });
         assert_eq!(
             result_text(&x),
-            ("휴지통 이동 실패: 1개 항목 (작업 패널)".into(), true)
+            ("휴지통 이동 실패: 1개 항목 (작업 창)".into(), true)
         );
         let r = x.report.as_mut().unwrap();
         r.done.push("/s/a".into());
         assert_eq!(
             result_text(&x).0,
-            "휴지통 이동 완료: 1개 항목, 실패 1개 (작업 패널)"
+            "휴지통 이동 완료: 1개 항목, 실패 1개 (작업 창)"
         );
     }
 

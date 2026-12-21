@@ -142,7 +142,7 @@ pub fn status_bar(
                 let color = if attention { pal.warn_fg } else { pal.text_fg };
                 let resp = ui
                     .add(egui::Button::new(egui::RichText::new(text).color(color)).small())
-                    .on_hover_text("작업 패널 (Cmd/Ctrl+J)");
+                    .on_hover_text("작업 창 (Cmd/Ctrl+J)");
                 out.jobs_clicked = resp.clicked();
             }
         });
