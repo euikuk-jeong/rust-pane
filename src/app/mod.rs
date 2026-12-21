@@ -1180,7 +1180,9 @@ impl RustPaneApp {
             return;
         }
         let dest = self.panes[1 - p].tab().path.clone();
-        self.confirm = Some(Confirm::new(kind, sources, Some(self.stamp(p)), dest));
+        let mut confirm = Confirm::new(kind, sources, Some(self.stamp(p)), dest);
+        confirm.is_dir = self.panes[p].tab().kinds_and_size(&names).0 == [true];
+        self.confirm = Some(confirm);
     }
 
     fn stamp(&self, pane: usize) -> PaneStamp {
@@ -1221,7 +1223,15 @@ impl RustPaneApp {
         let keys = drop::Keys::from(&ctx.input(|i| i.modifiers), IS_MAC);
         let kind = drop::kind(&files.paths, &dest, keys);
         let stamp = from.map(|q| self.stamp(q));
-        self.confirm = Some(Confirm::new(kind, files.paths, stamp, dest));
+        let is_dir = match (from, files.paths.as_slice()) {
+            (Some(q), [one]) => one.file_name().is_some_and(|n| {
+                self.panes[q].tab().kinds_and_size(&[n.to_os_string()]).0 == [true]
+            }),
+            _ => false,
+        };
+        let mut confirm = Confirm::new(kind, files.paths, stamp, dest);
+        confirm.is_dir = is_dir;
+        self.confirm = Some(confirm);
     }
 
     /// Files dropped from Explorer/Finder: into the pane under the pointer
@@ -1319,12 +1329,15 @@ impl RustPaneApp {
         let dest = confirm_dest(&c);
         let count = c.sources.len();
         let create = c.create();
+        // Checked before it runs (the run is refused while not a name).
+        let name = c.new_name().ok().flatten();
         let spec = JobSpec::Transfer {
             kind: c.kind,
             sources: c.sources,
             dest: dest.clone(),
             policy: c.policy,
             create,
+            name,
         };
         self.submit_job(spec, c.kind.into(), count, Some(dest), c.stamp);
     }
@@ -2096,6 +2109,7 @@ impl RustPaneApp {
             dest: dest.clone(),
             policy: Policy::Ask,
             create: false,
+            name: None,
         };
         self.submit_job(spec, clip.kind.into(), sources.len(), Some(dest), stamp);
         // Cut items move once; copied ones can be pasted again.
@@ -3762,7 +3776,7 @@ fn release_focus(ctx: &egui::Context) {
 fn confirm_dest(c: &Confirm) -> PathBuf {
     let anchor = Some((c.base_text.as_str(), c.base.as_path()));
     let home = home_dir();
-    path_input::expand_anchored(&c.target, anchor, &c.base, home.as_deref(), env_var)
+    path_input::expand_anchored(c.folder_text(), anchor, &c.base, home.as_deref(), env_var)
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -4308,7 +4322,8 @@ mod tests {
         assert_eq!(frame(&mut c, vec![]), dialogs::Outcome::Open);
         let typed = vec![egui::Event::Text("2".into()), enter()];
         assert_eq!(frame(&mut c, typed), dialogs::Outcome::Open);
-        assert_eq!(c.target, "2", "the field had all text selected");
+        // One source: its name was selected (batch 2 item 7).
+        assert_eq!(c.target, "/b/2", "the name part was selected");
         assert!(c.needs_check() && !c.create());
 
         // Windows E2E D6: pasted text, its check done before the next

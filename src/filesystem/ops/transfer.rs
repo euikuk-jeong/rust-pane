@@ -17,7 +17,7 @@
 //! - Copies keep the modified time and permissions of the file (not
 //!   folder times, macOS extended attributes or ACLs).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -145,6 +145,24 @@ pub fn transfer(
     Run::new(kind, policy, obs, true).execute(sources, dest)
 }
 
+/// One item `src` into folder `dest` under a new `name` (one item copied
+/// or moved with its name edited in the confirm dialog, 2026-12-21 batch 2
+/// item 7). A move within one folder is a rename. Clashes, the policy and
+/// cancel work as in [`transfer`]. `name` must be a plain file name
+/// (checked by the caller): a separator in it would go elsewhere.
+pub fn transfer_as(
+    kind: Kind,
+    src: &Path,
+    dest: &Path,
+    name: &OsStr,
+    policy: Policy,
+    obs: &mut impl Observer,
+) -> Report {
+    let mut run = Run::new(kind, policy, obs, true);
+    run.name = Some(name.to_os_string());
+    run.execute(std::slice::from_ref(&src.to_path_buf()), dest)
+}
+
 /// Copies each of `sources`, all in folder `dir`, next to itself under a
 /// [`copy_name`] (`a-복사본.txt`): a paste into the folder they came
 /// from. The new name is always free, so nothing is asked.
@@ -174,6 +192,9 @@ struct Run<'a, O: Observer> {
     /// Each top-level item is copied into its own folder under a
     /// [`copy_name`] ([`duplicate`]).
     duplicate: bool,
+    /// The top-level item's name in the target, instead of its own
+    /// ([`transfer_as`], one item).
+    name: Option<OsString>,
 }
 
 impl<'a, O: Observer> Run<'a, O> {
@@ -188,6 +209,7 @@ impl<'a, O: Observer> Run<'a, O> {
             clean: true,
             buf: Vec::new(),
             duplicate: false,
+            name: None,
         }
     }
 
@@ -294,6 +316,7 @@ impl<'a, O: Observer> Run<'a, O> {
             self.fail(src, OpError::IntoItself);
             return Ok(None);
         }
+        let name = self.name.clone().unwrap_or_else(|| name.to_os_string());
         self.entry(src, &dest.join(name), false)
     }
 
@@ -975,6 +998,121 @@ mod tests {
         assert_eq!(r.failed.len(), 1);
         assert_eq!(r.failed[0].path, f.src.join("gone"));
         assert_eq!(r.done, [f.src.join("ok")]);
+    }
+
+    #[test]
+    fn transfer_as_gives_the_new_name() {
+        let f = fixture();
+        write(&f.src.join("a.txt"), "a");
+        write(&f.src.join("d/x"), "x");
+        let mut obs = Script::default();
+        let r = transfer_as(
+            Kind::Copy,
+            &f.src.join("a.txt"),
+            &f.dst,
+            OsStr::new("b.txt"),
+            Policy::Ask,
+            &mut obs,
+        );
+        assert!(r.failed.is_empty());
+        assert_eq!(r.targets, [f.dst.join("b.txt")]);
+        assert_eq!(read(&f.dst.join("b.txt")), "a");
+        assert!(f.src.join("a.txt").exists(), "copy keeps the source");
+        // A folder, moved: its content goes along under the new name.
+        let r = transfer_as(
+            Kind::Move,
+            &f.src.join("d"),
+            &f.dst,
+            OsStr::new("e"),
+            Policy::Ask,
+            &mut obs,
+        );
+        assert!(r.failed.is_empty());
+        assert_eq!(tree(&f.dst), ["b.txt", "e/", "e/x"]);
+        assert_eq!(tree(&f.src), ["a.txt"]);
+    }
+
+    #[test]
+    fn transfer_as_in_its_own_folder() {
+        let f = fixture();
+        write(&f.src.join("a.txt"), "a");
+        // Copy next to itself under another name.
+        let r = transfer_as(
+            Kind::Copy,
+            &f.src.join("a.txt"),
+            &f.src,
+            OsStr::new("a2.txt"),
+            Policy::Ask,
+            &mut Script::default(),
+        );
+        assert!(r.failed.is_empty());
+        assert_eq!(tree(&f.src), ["a.txt", "a2.txt"]);
+        // Move in its own folder: a rename.
+        let r = transfer_as(
+            Kind::Move,
+            &f.src.join("a2.txt"),
+            &f.src,
+            OsStr::new("c.txt"),
+            Policy::Ask,
+            &mut Script::default(),
+        );
+        assert!(r.failed.is_empty());
+        assert_eq!(tree(&f.src), ["a.txt", "c.txt"]);
+    }
+
+    #[test]
+    fn transfer_as_onto_an_existing_name_asks() {
+        let f = fixture();
+        write(&f.src.join("a.txt"), "new");
+        write(&f.dst.join("b.txt"), "old");
+        let mut obs = Script {
+            answers: vec![answer(Choice::Skip, false)],
+            ..Script::default()
+        };
+        let r = transfer_as(
+            Kind::Copy,
+            &f.src.join("a.txt"),
+            &f.dst,
+            OsStr::new("b.txt"),
+            Policy::Ask,
+            &mut obs,
+        );
+        assert_eq!(obs.asked.len(), 1);
+        assert_eq!(read(&f.dst.join("b.txt")), "old");
+        assert!(r.failed.is_empty());
+        // Overwrite by policy.
+        let r = transfer_as(
+            Kind::Copy,
+            &f.src.join("a.txt"),
+            &f.dst,
+            OsStr::new("b.txt"),
+            Policy::Overwrite,
+            &mut Script::default(),
+        );
+        assert!(r.failed.is_empty());
+        assert_eq!(read(&f.dst.join("b.txt")), "new");
+        // Into itself under another name: still refused.
+        write(&f.src.join("d/x"), "x");
+        let r = transfer_as(
+            Kind::Copy,
+            &f.src.join("d"),
+            &f.src.join("d"),
+            OsStr::new("d2"),
+            Policy::Ask,
+            &mut Script::default(),
+        );
+        assert_eq!(r.failed.len(), 1);
+        assert_eq!(tree(&f.src.join("d")), ["x"]);
+        // A missing source fails with its own path.
+        let r = transfer_as(
+            Kind::Copy,
+            &f.src.join("gone"),
+            &f.dst,
+            OsStr::new("g"),
+            Policy::Ask,
+            &mut Script::default(),
+        );
+        assert_eq!(r.failed[0].path, f.src.join("gone"));
     }
 
     #[test]

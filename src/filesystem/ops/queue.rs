@@ -7,6 +7,7 @@
 //! cancel). Later jobs wait too, as the queue is sequential.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
@@ -20,7 +21,7 @@ use super::OpError;
 use super::delete::{Mode, delete};
 use super::transfer::{
     Answer, Choice, Conflict, Failure, Kind, Observer, Policy, Progress, Report, duplicate,
-    transfer,
+    transfer, transfer_as,
 };
 
 pub type JobId = u64;
@@ -35,6 +36,9 @@ pub enum JobSpec {
         /// Make `dest` (and any missing parent) first: the user saw it
         /// was missing and chose "make and copy/move".
         create: bool,
+        /// One source under this name in `dest` (edited in the confirm
+        /// dialog) instead of its own.
+        name: Option<OsString>,
     },
     Delete {
         mode: Mode,
@@ -57,6 +61,7 @@ impl JobSpec {
                 dest,
                 policy,
                 create,
+                name,
             } => {
                 if *create {
                     // Into a folder being moved or copied: the job would
@@ -86,7 +91,10 @@ impl JobSpec {
                         };
                     }
                 }
-                transfer(*kind, sources, dest, *policy, obs)
+                match (name, sources.as_slice()) {
+                    (Some(name), [src]) => transfer_as(*kind, src, dest, name, *policy, obs),
+                    _ => transfer(*kind, sources, dest, *policy, obs),
+                }
             }
             JobSpec::Delete { mode, sources } => delete(*mode, sources, obs),
             JobSpec::Duplicate { sources, dir } => duplicate(sources, dir, obs),
@@ -377,6 +385,7 @@ mod tests {
             dest: dir.path().join("dst"),
             policy,
             create: false,
+            name: None,
         }
     }
 
@@ -425,6 +434,7 @@ mod tests {
             dest: dest.clone(),
             policy: Policy::Ask,
             create: true,
+            name: None,
         });
         assert_eq!(next_main(&mut q), Event::Started(id));
         let Event::Finished(_, report) = next_main(&mut q) else {
@@ -449,6 +459,7 @@ mod tests {
             dest: dest.clone(),
             policy: Policy::Ask,
             create: true,
+            name: None,
         });
         assert_eq!(next_main(&mut q), Event::Started(id));
         let Event::Finished(_, report) = next_main(&mut q) else {
@@ -474,6 +485,7 @@ mod tests {
             dest: source.join("new"),
             policy: Policy::Ask,
             create: true,
+            name: None,
         });
         assert_eq!(next_main(&mut q), Event::Started(id));
         let Event::Finished(_, report) = next_main(&mut q) else {
@@ -498,6 +510,7 @@ mod tests {
             dest: dest.clone(),
             policy: Policy::Ask,
             create: false,
+            name: None,
         });
         assert_eq!(next_main(&mut q), Event::Started(id));
         let Event::Finished(_, report) = next_main(&mut q) else {
