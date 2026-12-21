@@ -474,11 +474,11 @@ pub fn delete_ui(ctx: &egui::Context, d: &mut DeleteConfirm, pal: &Palette) -> O
             .on_hover_text(at);
         }
         buttons::footer(ui, |ui| {
-            let cancel = buttons::button(ui, "취소", B::Secondary, pal);
+            let cancel = buttons::button(ui, "취소 (N)", B::Secondary, pal);
             let run = if forever {
-                buttons::button(ui, "영구 삭제", B::Danger, pal)
+                buttons::button(ui, "영구 삭제 (Y)", B::Danger, pal)
             } else {
-                buttons::button(ui, "휴지통으로 이동", B::Primary, pal)
+                buttons::button(ui, "휴지통으로 이동 (Y)", B::Primary, pal)
             };
             if first {
                 if forever {
@@ -495,10 +495,41 @@ pub fn delete_ui(ctx: &egui::Context, d: &mut DeleteConfirm, pal: &Palette) -> O
             }
         });
     });
+    // `Y`/`N` answer (also a Korean keyboard's `ㅛ`/`ㅜ`), in both dialogs.
+    // Not on the frame it opened: the key that opened it is not an answer.
+    if outcome == Outcome::Open && !first {
+        match ctx.input(|i| yes_no(&i.events)) {
+            Some(true) => outcome = Outcome::Run,
+            Some(false) => outcome = Outcome::Cancel,
+            None => {}
+        }
+    }
     if outcome == Outcome::Open && modal.should_close() {
         outcome = Outcome::Cancel;
     }
     outcome
+}
+
+/// A `Y` (yes) or `N` (no) key press without modifiers among `events`.
+/// Key events only: each carries the modifiers held when it came, also
+/// when keys arrive in one burst (E2E deletekeys retest: a typed letter
+/// has none of its own, and `Shift+Y` types `Y`). A Korean layout's
+/// `ㅛ`/`ㅜ` keys come as `Y`/`N` too: egui-winit falls back to the
+/// physical key for layouts without Latin letters.
+fn yes_no(events: &[egui::Event]) -> Option<bool> {
+    events.iter().find_map(|e| match e {
+        egui::Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } if !modifiers.any() => match key {
+            egui::Key::Y => Some(true),
+            egui::Key::N => Some(false),
+            _ => None,
+        },
+        _ => None,
+    })
 }
 
 /// "Close the locked tab?" for a fixed-locked tab.
@@ -1020,6 +1051,40 @@ pub fn job_panel(ui: &mut egui::Ui, tasks: &Tasks, pal: &Palette) -> Vec<PanelAc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn yes_no_only_bare_key_presses() {
+        let key = |k, pressed, m| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: m,
+        };
+        let none = egui::Modifiers::NONE;
+        assert_eq!(yes_no(&[key(egui::Key::Y, true, none)]), Some(true));
+        assert_eq!(yes_no(&[key(egui::Key::N, true, none)]), Some(false));
+        assert_eq!(yes_no(&[key(egui::Key::A, true, none)]), None);
+        assert_eq!(yes_no(&[key(egui::Key::Y, false, none)]), None, "release");
+        assert_eq!(yes_no(&[]), None);
+        for held in [
+            egui::Modifiers::SHIFT,
+            egui::Modifiers::ALT,
+            egui::Modifiers::CTRL,
+        ] {
+            assert_eq!(yes_no(&[key(egui::Key::Y, true, held)]), None, "{held:?}");
+        }
+        // A burst: Shift down, Y (with Shift), its typed "Y", Shift up.
+        let burst = [
+            key(egui::Key::Y, true, egui::Modifiers::SHIFT),
+            egui::Event::Text("Y".into()),
+            key(egui::Key::Y, false, egui::Modifiers::SHIFT),
+        ];
+        assert_eq!(yes_no(&burst), None);
+        // Typed letters alone never answer (the key event does).
+        assert_eq!(yes_no(&[egui::Event::Text("y".into())]), None);
+        assert_eq!(yes_no(&[egui::Event::Text("ㅛ".into())]), None);
+    }
 
     #[test]
     fn newer_side_by_modified_time() {
