@@ -176,6 +176,22 @@ pub fn drag_out(window: isize, paths: &[PathBuf]) -> io::Result<DragOut> {
     }
 }
 
+/// Windows: the cursor in `window`'s client area, physical pixels (maybe
+/// outside it). For files dropped back in after [`drag_out`]: the app saw
+/// no mouse moves during the drag, so egui's pointer is stale (E2E
+/// dragdrop D14). Other systems: `None`.
+pub fn cursor_in(window: isize) -> Option<(i32, i32)> {
+    #[cfg(windows)]
+    {
+        win::cursor_in(window)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        None
+    }
+}
+
 /// macOS: opens a Finder window with `paths` selected. Other systems:
 /// `Unsupported`.
 pub fn reveal(paths: &[PathBuf]) -> io::Result<()> {
@@ -710,6 +726,15 @@ mod win {
         } else {
             DragOut::Cancelled
         })
+    }
+
+    /// See [`super::cursor_in`].
+    pub fn cursor_in(owner: isize) -> Option<(i32, i32)> {
+        let mut pt = POINT::default();
+        unsafe { GetCursorPos(&mut pt) }.ok()?;
+        unsafe { ScreenToClient(HWND(owner as *mut _), &mut pt) }
+            .as_bool()
+            .then_some((pt.x, pt.y))
     }
 
     /// Posts `WM_LBUTTONUP` at the cursor (client coordinates, maybe

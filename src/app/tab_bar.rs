@@ -266,7 +266,13 @@ fn one_tab(
                 .vline(x, rect.y_range(), Stroke::new(2.0_f32, pal.active_border));
         }
     }
-    if let Some(drag) = resp.dnd_release_payload::<TabDrag>() {
+    // Only a tab drag: `take_payload` drops a payload of another type, so
+    // asking for `TabDrag` would lose dragged files (E2E dragdrop D7).
+    let tab_drag = egui::DragAndDrop::has_payload_of_type::<TabDrag>(ui.ctx());
+    if let Some(drag) = tab_drag
+        .then(|| resp.dnd_release_payload::<TabDrag>())
+        .flatten()
+    {
         if drag.bar == bar && drag.index != i {
             events.push(TabEvent::Move {
                 from: drag.index,

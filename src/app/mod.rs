@@ -1250,6 +1250,14 @@ impl RustPaneApp {
             });
             return;
         }
+        // The OS cursor first: after a drag out and back in, egui's pointer
+        // is where the drag left the window.
+        let ppp = ctx.pixels_per_point();
+        let pos = self
+            .hwnd
+            .and_then(shell::cursor_in)
+            .map(|(x, y)| egui::pos2(x as f32 / ppp, y as f32 / ppp))
+            .or(pos);
         let pane = pos
             .and_then(|pos| (0..2).find(|&q| self.list_rect[q].contains(pos)))
             .unwrap_or(self.active);
@@ -3421,6 +3429,9 @@ impl RustPaneApp {
                 for p in 0..2 {
                     self.refresh(ctx, p);
                 }
+                // Explorer moves on its own thread after the drop: read
+                // again once it is done (E2E dragdrop D13).
+                self.shell_refresh_at = Some(Instant::now() + SHELL_REFRESH_DELAY);
             }
             Ok(shell::DragOut::Cancelled) => {}
             Err(e) => {
@@ -3453,14 +3464,40 @@ impl RustPaneApp {
                 }
             });
         let text = drop::tip(files.paths.len(), kind, IS_MAC);
-        egui::Tooltip::always_open(
-            ctx.clone(),
-            egui::LayerId::background(),
+        let Some(pointer) = ctx.input(|i| i.pointer.latest_pos()) else {
+            return;
+        };
+        // Painted, not a tooltip widget: one line (a tooltip wrapped it in
+        // a tall column), and nothing over the pointer that could take the
+        // drop from the place under it (E2E dragdrop D9, the home item).
+        let style = ctx.style();
+        let visuals = &style.visuals;
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
             egui::Id::new("drag-tip"),
-            egui::PopupAnchor::Pointer,
-        )
-        .gap(12.0)
-        .show(|ui| ui.label(text));
+        ));
+        let font = egui::TextStyle::Body.resolve(&style);
+        let galley = painter.layout_no_wrap(text, font, visuals.text_color());
+        let pad = egui::vec2(8.0, 4.0);
+        let size = galley.size() + pad * 2.0;
+        let screen = ctx.screen_rect();
+        let gap = 16.0;
+        let mut min = pointer + egui::vec2(gap, gap);
+        if min.x + size.x > screen.right() {
+            min.x = (pointer.x - gap - size.x).max(screen.left());
+        }
+        if min.y + size.y > screen.bottom() {
+            min.y = (pointer.y - gap - size.y).max(screen.top());
+        }
+        let rect = egui::Rect::from_min_size(min, size);
+        painter.rect(
+            rect,
+            egui::CornerRadius::same(4),
+            visuals.window_fill,
+            visuals.window_stroke,
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(rect.min + pad, galley, visuals.text_color());
     }
 
     /// Draws the status bar; returns the ⚙ menu's settings and whether the
