@@ -246,11 +246,18 @@ pub struct Hit {
     pub line: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Hit(Hit),
-    /// Now looking in this folder.
-    Folder(PathBuf),
+    /// Now looking in folder `dir`. `done`: about how much of the tree
+    /// was looked at before it, 0 to 1. Not counted ahead (that would
+    /// walk the tree twice): each folder shares its parent's part equally
+    /// with its siblings, so the value only grows and reaches about 1 at
+    /// the last folder (2026-12-21, batch 2 item 13).
+    Folder {
+        dir: PathBuf,
+        done: f32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -267,14 +274,19 @@ pub struct Summary {
 pub fn search(c: &Compiled, cancel: &AtomicBool, mut emit: impl FnMut(Event)) -> Summary {
     let q = &c.query;
     let mut summary = Summary::default();
-    // Depth first, folders in name order.
-    let mut stack: Vec<(PathBuf, PathBuf, u32)> = vec![(q.root.clone(), PathBuf::new(), 0)];
-    while let Some((dir, rel, depth)) = stack.pop() {
+    // Depth first, folders in name order. Each folder carries where its
+    // part of the whole starts and how wide it is.
+    let mut stack: Vec<(PathBuf, PathBuf, u32, f64, f64)> =
+        vec![(q.root.clone(), PathBuf::new(), 0, 0.0, 1.0)];
+    while let Some((dir, rel, depth, start, span)) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
             summary.cancelled = true;
             return summary;
         }
-        emit(Event::Folder(dir.clone()));
+        emit(Event::Folder {
+            dir: dir.clone(),
+            done: start as f32,
+        });
         let mut entries: Vec<Entry> = match fs::read_dir(&dir) {
             Ok(items) => items
                 .filter_map(Result::ok)
@@ -323,7 +335,14 @@ pub fn search(c: &Compiled, cancel: &AtomicBool, mut emit: impl FnMut(Event)) ->
                 line,
             }));
         }
-        stack.extend(subfolders.into_iter().rev());
+        let share = span / subfolders.len().max(1) as f64;
+        stack.extend(
+            subfolders
+                .into_iter()
+                .enumerate()
+                .map(|(i, (p, r, d))| (p, r, d, start + share * i as f64, share))
+                .rev(),
+        );
     }
     summary
 }
@@ -474,6 +493,54 @@ mod tests {
             }
         });
         hits
+    }
+
+    /// Folder events in order with their share done.
+    fn progress(q: Query) -> Vec<(String, f32)> {
+        let c = Compiled::new(q).unwrap();
+        let root = c.query.root.clone();
+        let mut out = Vec::new();
+        search(&c, &AtomicBool::new(false), |e| {
+            if let Event::Folder { dir, done } = e {
+                let rel = dir.strip_prefix(&root).unwrap().to_string_lossy();
+                out.push((rel.replace('\\', "/"), done));
+            }
+        });
+        out
+    }
+
+    #[test]
+    fn progress_grows_by_folder_shares() {
+        let t = TempDir::new().unwrap();
+        for d in ["a/a1", "a/a2", "b", "c/c1/c11"] {
+            fs::create_dir_all(t.path().join(d)).unwrap();
+        }
+        let got = progress(query(t.path(), ""));
+        let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            ["", "a", "a/a1", "a/a2", "b", "c", "c/c1", "c/c1/c11"]
+        );
+        let third = 1.0 / 3.0;
+        let expected = [
+            0.0,
+            0.0,
+            0.0,
+            third / 2.0,
+            third,
+            2.0 * third,
+            2.0 * third,
+            2.0 * third,
+        ];
+        for ((name, done), want) in got.iter().zip(expected) {
+            assert!((done - want).abs() < 1e-6, "{name}: {done} != {want}");
+        }
+        // Never goes back.
+        assert!(got.windows(2).all(|w| w[0].1 <= w[1].1));
+        // A depth limit: only the root's own folders share.
+        let mut q = query(t.path(), "");
+        q.depth = Some(0);
+        assert_eq!(progress(q), [(String::new(), 0.0)]);
     }
 
     fn query(root: &Path, name: &str) -> Query {
