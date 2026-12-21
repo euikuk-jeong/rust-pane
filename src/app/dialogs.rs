@@ -474,11 +474,11 @@ pub fn delete_ui(ctx: &egui::Context, d: &mut DeleteConfirm, pal: &Palette) -> O
             .on_hover_text(at);
         }
         buttons::footer(ui, |ui| {
-            let cancel = buttons::button(ui, "취소", B::Secondary, pal);
+            let cancel = buttons::button(ui, "취소 (N)", B::Secondary, pal);
             let run = if forever {
-                buttons::button(ui, "영구 삭제", B::Danger, pal)
+                buttons::button(ui, "영구 삭제 (Y)", B::Danger, pal)
             } else {
-                buttons::button(ui, "휴지통으로 이동", B::Primary, pal)
+                buttons::button(ui, "휴지통으로 이동 (Y)", B::Primary, pal)
             };
             if first {
                 if forever {
@@ -495,10 +495,42 @@ pub fn delete_ui(ctx: &egui::Context, d: &mut DeleteConfirm, pal: &Palette) -> O
             }
         });
     });
+    // `Y`/`N` answer (also a Korean keyboard's `ㅛ`/`ㅜ`), in both dialogs.
+    // Not on the frame it opened: the key that opened it is not an answer.
+    if outcome == Outcome::Open && !first {
+        match ctx.input(|i| yes_no(&i.events)) {
+            Some(true) => outcome = Outcome::Run,
+            Some(false) => outcome = Outcome::Cancel,
+            None => {}
+        }
+    }
     if outcome == Outcome::Open && modal.should_close() {
         outcome = Outcome::Cancel;
     }
     outcome
+}
+
+/// A `Y` (yes) or `N` (no) press without modifiers among `events`: the
+/// key, or the typed letter (a Korean layout types `ㅛ`/`ㅜ` there).
+fn yes_no(events: &[egui::Event]) -> Option<bool> {
+    events.iter().find_map(|e| match e {
+        egui::Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } if !modifiers.any() => match key {
+            egui::Key::Y => Some(true),
+            egui::Key::N => Some(false),
+            _ => None,
+        },
+        egui::Event::Text(t) => match t.as_str() {
+            "y" | "Y" | "ㅛ" => Some(true),
+            "n" | "N" | "ㅜ" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    })
 }
 
 /// "Close the locked tab?" for a fixed-locked tab.
@@ -1020,6 +1052,36 @@ pub fn job_panel(ui: &mut egui::Ui, tasks: &Tasks, pal: &Palette) -> Vec<PanelAc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn yes_no_keys_and_korean_letters() {
+        let key = |k, m| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: m,
+        };
+        let none = egui::Modifiers::NONE;
+        assert_eq!(yes_no(&[key(egui::Key::Y, none)]), Some(true));
+        assert_eq!(yes_no(&[key(egui::Key::N, none)]), Some(false));
+        assert_eq!(yes_no(&[key(egui::Key::Y, egui::Modifiers::CTRL)]), None);
+        assert_eq!(yes_no(&[key(egui::Key::A, none)]), None);
+        let text = |t: &str| egui::Event::Text(t.into());
+        assert_eq!(yes_no(&[text("ㅛ")]), Some(true));
+        assert_eq!(yes_no(&[text("ㅜ")]), Some(false));
+        assert_eq!(yes_no(&[text("Y")]), Some(true));
+        assert_eq!(yes_no(&[text("yes")]), None);
+        assert_eq!(yes_no(&[]), None);
+        let released = egui::Event::Key {
+            key: egui::Key::Y,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: none,
+        };
+        assert_eq!(yes_no(&[released]), None);
+    }
 
     #[test]
     fn newer_side_by_modified_time() {
