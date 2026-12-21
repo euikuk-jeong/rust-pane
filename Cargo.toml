@@ -100,7 +100,15 @@ raw-window-handle = "0.6"
 # `Win32_UI_Controls`: `IImageList`, the shell's file icons (system image
 # list, as Explorer shows them). Alternative: `SHGetFileInfoW` icons only
 # (16/32 px, blurry in the thumbnail view).
-windows = { version = "0.62", features = ["Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
+# `Win32_System_Ole` + `Win32_System_SystemServices`: drag out to Explorer
+# (`DoDragDrop`, an `IDropSource` watching `MK_LBUTTON`) with the shell's
+# own data object. Alternative: the `drag` crate (its own data object,
+# not the shell's; pulls GTK on Linux).
+windows = { version = "0.62", features = ["Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
+# `#[implement]` (the drag-out `IDropSource`) expands to `windows_core`
+# paths: the crate itself must be a direct dependency. Already in the tree
+# through `windows`, same version.
+windows-core = "0.62"
 
 # `cfg` here is the build host: the `.exe` icon is set when building on
 # Windows (CI and release builds), not when cross-checking from Linux.

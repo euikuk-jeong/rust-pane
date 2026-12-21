@@ -67,7 +67,7 @@ use crate::filesystem::path_input::{self, Resolved};
 use crate::filesystem::sort::SortOrder;
 use crate::filesystem::{self, format, listing, name};
 use crate::platform;
-use crate::platform::shell::{Picked, ShellTarget};
+use crate::platform::shell::{self, Picked, ShellTarget};
 use clipboard::FileClip;
 use context_menu::{BgPick, Command, ContextMenu, Facts, MenuEvent, Target as MenuTarget};
 use dialogs::{
@@ -3322,6 +3322,41 @@ impl RustPaneApp {
         }
     }
 
+    /// Rows dragged out of the window (Windows): the shell's drag takes
+    /// over, so Explorer, the desktop and other apps can take them. It
+    /// runs until the button is released; then both panes are read again
+    /// (a move into Explorer removes the items here).
+    fn drag_out(&mut self, ctx: &egui::Context) {
+        if !shell::CAN_DRAG_OUT {
+            return;
+        }
+        let Some(files) = egui::DragAndDrop::payload::<DragFiles>(ctx) else {
+            return;
+        };
+        let (down, pos) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
+        let inside = pos.is_some_and(|p| ctx.screen_rect().contains(p));
+        let Some(window) = self.hwnd.filter(|_| down && !inside) else {
+            return;
+        };
+        egui::DragAndDrop::clear_payload(ctx);
+        ctx.stop_dragging();
+        self.drop_kind_memo = None;
+        match shell::drag_out(window, &files.paths) {
+            Ok(shell::DragOut::Dropped) => {
+                for p in 0..2 {
+                    self.refresh(ctx, p);
+                }
+            }
+            Ok(shell::DragOut::Cancelled) => {}
+            Err(e) => {
+                self.notice = Some(Notice {
+                    text: format!("밖으로 끌 수 없습니다: {e}"),
+                    error: true,
+                });
+            }
+        }
+    }
+
     /// While rows are dragged: what and how, next to the pointer.
     fn drag_tooltip(&mut self, ctx: &egui::Context) {
         let Some(files) = egui::DragAndDrop::payload::<DragFiles>(ctx) else {
@@ -3747,6 +3782,7 @@ impl eframe::App for RustPaneApp {
         // What the thumbnail views asked for this frame becomes the queue.
         self.thumbs.end_frame(ctx);
         self.drop_os_files(ctx);
+        self.drag_out(ctx);
         self.drag_tooltip(ctx);
         self.recent_popup_ui(ctx, &pal);
         self.context_menu_ui(ctx, &pal);

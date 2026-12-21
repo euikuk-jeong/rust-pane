@@ -143,6 +143,39 @@ pub fn nudge_pointer(window: isize) {
     let _ = window;
 }
 
+/// Whether [`drag_out`] works here (Windows only for now: winit has no
+/// drag source; macOS needs its own `NSDraggingSession` code).
+pub const CAN_DRAG_OUT: bool = cfg!(windows);
+
+/// How a [`drag_out`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragOut {
+    /// Dropped on a target (Explorer, the desktop, an app); the target
+    /// did the work. A move into Explorer is done by Explorer itself:
+    /// this app never deletes anything after a drag out.
+    Dropped,
+    /// `Esc`, or released where nothing takes files.
+    Cancelled,
+}
+
+/// Windows: drags `paths` out of the app as Explorer does (the shell's
+/// own data object: Explorer, the desktop and other apps take it). Call
+/// on the UI thread while the left button is down; returns once it is
+/// released or `Esc` is pressed, then posts the app window `window` the
+/// button release its message loop did not get. Other systems:
+/// `Unsupported`.
+pub fn drag_out(window: isize, paths: &[PathBuf]) -> io::Result<DragOut> {
+    #[cfg(windows)]
+    {
+        win::drag_out(window, paths)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, paths);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
 /// macOS: opens a Finder window with `paths` selected. Other systems:
 /// `Unsupported`.
 pub fn reveal(paths: &[PathBuf]) -> io::Result<()> {
@@ -345,7 +378,19 @@ mod win {
     };
     use windows::core::{Interface, PCSTR, PCWSTR, PSTR, w};
 
-    use super::{Done, Extra, Picked, ShellTarget, same_folder};
+    use super::{Done, DragOut, Extra, Picked, ShellTarget, same_folder};
+    use windows::Win32::Foundation::{
+        DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, S_OK,
+    };
+    use windows::Win32::System::Com::IDataObject;
+    use windows::Win32::System::Ole::{
+        DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE, DoDragDrop,
+        IDropSource, IDropSource_Impl,
+    };
+    use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
+    use windows::Win32::UI::Shell::BHID_DataObject;
+    use windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP;
+    use windows::core::{BOOL, HRESULT, implement};
 
     /// See [`super::shortcut_folder`]. Runs on the calling (UI) thread:
     /// it reads only the small `.lnk` file.
@@ -598,6 +643,82 @@ mod win {
         // Back to the app (a dialog the command opened comes up on top).
         let _ = unsafe { SetForegroundWindow(owner) };
         picked
+    }
+
+    /// The drag source: goes on while the left button is down, `Esc`
+    /// cancels, the shell draws the cursors.
+    #[implement(IDropSource)]
+    struct Source;
+
+    impl IDropSource_Impl for Source_Impl {
+        fn QueryContinueDrag(&self, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
+            if escape.as_bool() {
+                DRAGDROP_S_CANCEL
+            } else if (keys & MK_LBUTTON).0 == 0 {
+                DRAGDROP_S_DROP
+            } else {
+                S_OK
+            }
+        }
+
+        fn GiveFeedback(&self, _effect: DROPEFFECT) -> HRESULT {
+            DRAGDROP_S_USEDEFAULTCURSORS
+        }
+    }
+
+    /// See [`super::drag_out`].
+    pub fn drag_out(owner: isize, paths: &[PathBuf]) -> io::Result<DragOut> {
+        let owner = HWND(owner as *mut _);
+        let mut pidls = Pidls(Vec::with_capacity(paths.len()));
+        for p in paths {
+            pidls.0.push(parse(p)?);
+        }
+        if pidls.0.is_empty() {
+            return Ok(DragOut::Cancelled);
+        }
+        // As for the menu: one folder's own object, else a shell item
+        // array of whole id lists (a search result list).
+        let data: IDataObject = if same_folder(paths) {
+            let folder: IShellFolder = unsafe { SHBindToParent(pidls.0[0], None) }.map_err(err)?;
+            let children: Vec<*const ITEMIDLIST> = pidls
+                .0
+                .iter()
+                .map(|p| unsafe { ILFindLastID(*p) } as *const _)
+                .collect();
+            unsafe { folder.GetUIObjectOf(owner, &children, None) }.map_err(err)?
+        } else {
+            let full: Vec<*const ITEMIDLIST> = pidls.0.iter().map(|p| *p as *const _).collect();
+            unsafe { SHCreateShellItemArrayFromIDLists(&full) }
+                .and_then(|a| unsafe { a.BindToHandler(None, &BHID_DataObject) })
+                .map_err(err)?
+        };
+        let source: IDropSource = Source.into();
+        let mut effect = DROPEFFECT_NONE;
+        let allowed = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+        let hr = unsafe { DoDragDrop(&data, &source, allowed, &mut effect) };
+        // The drag's own loop took the button release: winit still holds
+        // the button down (and the mouse captured) until it sees one.
+        release_button(owner);
+        drop(data);
+        drop(pidls);
+        Ok(if hr == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE {
+            DragOut::Dropped
+        } else {
+            DragOut::Cancelled
+        })
+    }
+
+    /// Posts `WM_LBUTTONUP` at the cursor (client coordinates, maybe
+    /// outside the window).
+    fn release_button(owner: HWND) {
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err()
+            || !unsafe { ScreenToClient(owner, &mut pt) }.as_bool()
+        {
+            pt = POINT::default();
+        }
+        let lparam = LPARAM((((pt.y as u16 as u32) << 16) | pt.x as u16 as u32) as isize);
+        let _ = unsafe { PostMessageW(Some(owner), WM_LBUTTONUP, WPARAM(0), lparam) };
     }
 
     /// See [`super::nudge_pointer`].
