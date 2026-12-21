@@ -3,6 +3,7 @@
 
 use eframe::egui::{self, Id, RichText};
 
+use super::buttons;
 use super::theme::Palette;
 
 pub const NAME: &str = env!("CARGO_PKG_NAME");
@@ -53,8 +54,9 @@ pub fn show(ctx: &egui::Context, about: &mut About, pal: &Palette) -> bool {
             ui.hyperlink_to("GitHub 저장소", REPOSITORY)
                 .on_hover_text(REPOSITORY);
             ui.label(RichText::new(format!("라이선스: {LICENSE}")).color(pal.weak_fg));
-            ui.add_space(8.0);
-            let ok = ui.button("닫기");
+            let ok = buttons::footer(ui, |ui| {
+                buttons::button(ui, "닫기", buttons::Kind::Secondary, pal)
+            });
             if ok.clicked() {
                 close = true;
             }

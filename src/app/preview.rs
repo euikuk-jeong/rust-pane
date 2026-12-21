@@ -20,6 +20,7 @@ use eframe::egui::{
     self, Color32, FontId, Key, Modifiers, RichText, ScrollArea, Sense, TextStyle, Vec2,
 };
 
+use super::glyphs::{self, Glyph};
 use super::markdown;
 use super::theme::Palette;
 use crate::filesystem::preview::{self as file_preview, Content, Image, Text};
@@ -514,10 +515,16 @@ impl PreviewWindow {
                 step = Some(next_from(bar, !shift));
                 resp.request_focus();
             }
-            if ui.button("▲").on_hover_text("이전 (Shift+Enter)").clicked() {
+            if glyphs::button(ui, Glyph::Up, pal)
+                .on_hover_text("이전 (Shift+Enter)")
+                .clicked()
+            {
                 step = Some(next_from(bar, false));
             }
-            if ui.button("▼").on_hover_text("다음 (Enter)").clicked() {
+            if glyphs::button(ui, Glyph::Down, pal)
+                .on_hover_text("다음 (Enter)")
+                .clicked()
+            {
                 step = Some(next_from(bar, true));
             }
             if let Some((from, forward)) = step {

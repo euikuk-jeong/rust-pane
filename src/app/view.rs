@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::grid::{self, Steps};
+use super::icons::Icons;
 use super::pane::{LoadState, Row, TabState};
 use super::path_bar::{self, PathBarEvent, PathEdit};
 use super::rename::RenameEdit;
@@ -158,6 +159,7 @@ pub fn pane_ui(
     cut_names: Option<&HashSet<OsString>>,
     drives: Option<&[(PathBuf, String)]>,
     thumbs: &mut Thumbs,
+    icons: &Icons,
     look: PaneLook,
     pal: &Palette,
 ) -> PaneOutput {
@@ -226,7 +228,7 @@ pub fn pane_ui(
                     ui.spacing_mut().item_spacing.y = gap;
                     ui.set_min_size(ui.available_size());
                     body(
-                        ui, id, tab, edit, rename, cut_names, thumbs, look, pal, &mut out,
+                        ui, id, tab, edit, rename, cut_names, thumbs, icons, look, pal, &mut out,
                     );
                 });
         });
@@ -250,6 +252,7 @@ fn body(
     rename: Option<&mut RenameEdit>,
     cut_names: Option<&HashSet<OsString>>,
     thumbs: &mut Thumbs,
+    icons: &Icons,
     look: PaneLook,
     pal: &Palette,
     out: &mut PaneOutput,
@@ -266,11 +269,15 @@ fn body(
     out.path_events = events;
     out.path_bar_rect = rect;
     ui.add_space(2.0);
+    let body_size = TextStyle::Body.resolve(ui.style()).size;
     let items = Items {
         id,
         cut_names,
         active,
         pal,
+        icons,
+        dir: tab.path.clone(),
+        icon_px: body_size * ICON_SCALE * ui.ctx().pixels_per_point(),
     };
     match tab.view {
         ViewMode::Details => {
@@ -471,6 +478,11 @@ struct Items<'a> {
     cut_names: Option<&'a HashSet<OsString>>,
     active: bool,
     pal: &'a Palette,
+    icons: &'a Icons,
+    /// The tab's folder (icons of files with their own, by path).
+    dir: PathBuf,
+    /// Screen pixels of a row icon.
+    icon_px: f32,
 }
 
 impl Items<'_> {
@@ -482,9 +494,21 @@ impl Items<'_> {
             active: self.active,
             dimmed: matches!((row, self.cut_names), (Row::Entry(e), Some(c)) if c.contains(&e.name)),
             stripe: false,
+            icon: self.icon(row, self.icon_px),
+        }
+    }
+
+    /// The OS icon of `row` for `px` screen pixels, when there is one.
+    fn icon(&self, row: Row<'_>, px: f32) -> Option<egui::TextureId> {
+        match row {
+            Row::Parent => self.icons.get(&self.dir, true, px),
+            Row::Entry(e) => self.icons.get(&self.dir.join(&e.name), e.is_dir(), px),
         }
     }
 }
+
+/// Row icon size against the body text size.
+const ICON_SCALE: f32 = 1.15;
 
 /// Empty space of the item area: clicks clear the selection, a right
 /// click opens the folder menu. Registered before the items, so items win
@@ -618,13 +642,31 @@ fn finish_area(
         let font = TextStyle::Body.resolve(ui.style());
         let color = if error { pal.error_fg } else { pal.weak_fg };
         let row_h = font.size + 8.0;
-        ui.painter().text(
-            egui::pos2(area.center().x, message_y.min(area.bottom() - row_h)),
-            Align2::CENTER_CENTER,
-            text,
-            font,
-            color,
-        );
+        let at = egui::pos2(area.center().x, message_y.min(area.bottom() - row_h));
+        let hint = empty_hint(tab, cfg!(target_os = "macos"));
+        if hint.is_some() {
+            // An empty folder: a big folder shape above the words.
+            paint_icon(
+                ui,
+                at - Vec2::new(0.0, row_h * 1.4),
+                font.size * 2.2,
+                true,
+                false,
+                pal,
+            );
+        }
+        ui.painter()
+            .text(at, Align2::CENTER_CENTER, text, font.clone(), color);
+        if let Some(hint) = hint {
+            let small = TextStyle::Small.resolve(ui.style());
+            ui.painter().text(
+                at + Vec2::new(0.0, row_h),
+                Align2::CENTER_CENTER,
+                hint,
+                small,
+                pal.weak_fg,
+            );
+        }
     }
 }
 
@@ -925,7 +967,11 @@ fn thumb_view(
                     thumbs::Look::Ready(texture, size) => Some((texture, size)),
                     thumbs::Look::Pending | thumbs::Look::None => None,
                 });
-                let row_look = items.look(tab, index, row);
+                let mut row_look = items.look(tab, index, row);
+                if picture.is_none() {
+                    let ppp = ui.ctx().pixels_per_point();
+                    row_look.icon = items.icon(row, side * THUMB_ICON * ppp);
+                }
                 let cut = paint_thumb(ui, rect, row, row_look, side, picture, pal, &font);
                 let label = Rect::from_min_max(
                     egui::pos2(rect.left() + 2.0, rect.bottom() - line_h - 2.0 * THUMB_PAD),
@@ -1021,6 +1067,17 @@ const SORT_LABELS: [(&str, SortKey); 4] = [
     ("수정일", SortKey::Modified),
 ];
 
+/// What can be done in an empty folder (a search result list has no
+/// folder to add to).
+fn empty_hint(tab: &TabState, is_mac: bool) -> Option<&'static str> {
+    let empty = matches!(tab.load, LoadState::Ready) && tab.entry_count() == 0;
+    match (empty && !tab.is_results(), is_mac) {
+        (false, _) => None,
+        (true, true) => Some("F7 새 폴더 · Cmd+V 붙여넣기"),
+        (true, false) => Some("F7 새 폴더 · Ctrl+V 붙여넣기"),
+    }
+}
+
 /// Message for a list without entries; `true` = error color.
 fn empty_message(tab: &TabState) -> Option<(String, bool)> {
     match &tab.load {
@@ -1049,6 +1106,8 @@ struct RowLook {
     dimmed: bool,
     /// Every other row gets the stripe background.
     stripe: bool,
+    /// The OS icon, when loaded (else the app's shape).
+    icon: Option<egui::TextureId>,
 }
 
 /// Corner radius of the cursor pill.
@@ -1185,14 +1244,18 @@ fn paint_lead(
             fg,
         );
     }
-    paint_icon(
-        ui,
-        rect.left_center() + Vec2::new(MARK_W + ICON_W / 2.0, 0.0),
-        font.size,
-        is_folder(row),
-        look.is_cursor && look.active,
-        pal,
-    );
+    let center = rect.left_center() + Vec2::new(MARK_W + ICON_W / 2.0, 0.0);
+    match look.icon {
+        Some(texture) => paint_texture(ui, texture, center, font.size * ICON_SCALE),
+        None => paint_icon(
+            ui,
+            center,
+            font.size,
+            is_folder(row),
+            look.is_cursor && look.active,
+            pal,
+        ),
+    }
     rect.left() + MARK_W + ICON_W + 4.0
 }
 
@@ -1265,6 +1328,12 @@ fn paint_thumb(
             let at = Rect::from_center_size(pic.center(), natural * scale);
             let uv = Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0));
             painter.image(texture, at, uv, Color32::WHITE);
+        }
+        None if look.icon.is_some() => {
+            // The OS icon shows the type itself: no extension label.
+            if let Some(texture) = look.icon {
+                paint_texture(ui, texture, pic.center(), side * THUMB_ICON);
+            }
         }
         None => {
             let folder = is_folder(row);
@@ -1399,6 +1468,20 @@ fn cells(e: &Entry, size_base: u64) -> (String, String, String, String) {
     (name::display(&e.stem()), ext, size, date)
 }
 
+/// Big icon size in a thumbnail cell against the cell's picture side.
+const THUMB_ICON: f32 = 0.6;
+
+/// An OS icon texture in a `size` square around `center`.
+fn paint_texture(ui: &Ui, texture: egui::TextureId, center: Pos2, size: f32) {
+    let uv = Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0));
+    ui.painter().image(
+        texture,
+        Rect::from_center_size(center, Vec2::splat(size)),
+        uv,
+        Color32::WHITE,
+    );
+}
+
 /// Simple vector shapes instead of emoji icons: tabbed folder (darker
 /// back, lighter front) for folders, dog-eared sheet for files. On the
 /// accent pill they turn light so they stay visible.
@@ -1519,6 +1602,23 @@ mod tests {
         tab
     }
 
+    #[test]
+    fn empty_folder_hint_only_when_ready_and_empty() {
+        let empty = tab_with(0, ViewMode::Details);
+        assert_eq!(
+            empty_hint(&empty, false),
+            Some("F7 새 폴더 · Ctrl+V 붙여넣기")
+        );
+        assert_eq!(
+            empty_hint(&empty, true),
+            Some("F7 새 폴더 · Cmd+V 붙여넣기")
+        );
+        assert_eq!(empty_hint(&tab_with(3, ViewMode::Details), false), None);
+        let mut loading = TabState::new("/d".into());
+        loading.navigate("/d".into(), None, 1);
+        assert_eq!(empty_hint(&loading, false), None, "still loading");
+    }
+
     fn input(events: Vec<egui::Event>) -> egui::RawInput {
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
@@ -1562,7 +1662,18 @@ mod tests {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let id = Id::new("pane-test");
                     let out = pane_ui(
-                        ui, id, tab, None, None, None, None, None, thumbs, look, &pal,
+                        ui,
+                        id,
+                        tab,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        thumbs,
+                        &Icons::new(),
+                        look,
+                        &pal,
                     );
                     if out.clicked_row.is_some() {
                         clicked = out.clicked_row;

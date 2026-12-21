@@ -11,6 +11,7 @@ use std::thread;
 
 use eframe::egui::{self, Align2, Color32, Key, Modifiers, Rect, Sense, TextStyle, Vec2};
 
+use super::buttons;
 use super::theme::Palette;
 use crate::filesystem::listing::Entry;
 use crate::filesystem::search::{self, Compiled, Hit, KindFilter, Query, Summary};
@@ -329,7 +330,7 @@ impl SearchWindow {
                 if ui.button("중지").clicked() {
                     self.stop();
                 }
-            } else if ui.button("검색 (Enter)").clicked() {
+            } else if buttons::button(ui, "검색 (Enter)", buttons::Kind::Primary, pal).clicked() {
                 start = true;
             }
             let can_feed = !self.running() && !self.hits.is_empty();

@@ -50,7 +50,7 @@ impl Palette {
         Self::of(visuals.dark_mode)
     }
 
-    fn of(dark: bool) -> Self {
+    pub fn of(dark: bool) -> Self {
         if dark { Self::DARK } else { Self::LIGHT }
     }
 
@@ -102,6 +102,17 @@ impl Palette {
     };
 }
 
+/// Spacing steps (4-point grid): gaps inside a group, between groups,
+/// around a dialog and its button row.
+pub const SPACE_XS: f32 = 4.0;
+pub const SPACE_S: f32 = 8.0;
+pub const SPACE_L: f32 = 16.0;
+
+/// Fill of irreversible actions (permanent delete, overwrite): white text
+/// on it in both themes (`error_fg` of the dark theme is too light for
+/// white text). #B91C1C: white on it ≈ 6.5:1.
+pub const DANGER_FILL: Color32 = Color32::from_rgb(0xB9, 0x1C, 0x1C);
+
 /// Sets sizes, spacing and colors for both themes; `ctx.set_theme` picks
 /// one later.
 pub fn install_style(ctx: &egui::Context) {
@@ -116,7 +127,9 @@ fn style(s: &mut Style, pal: Palette) {
         (TextStyle::Heading, prop(17.0)),
         (TextStyle::Body, prop(13.0)),
         (TextStyle::Button, prop(13.0)),
-        (TextStyle::Small, prop(11.0)),
+        // 12, not 11: the smallest text the app shows (status bar job
+        // button, key hints) stays readable.
+        (TextStyle::Small, prop(12.0)),
         (
             TextStyle::Monospace,
             FontId::new(12.5, FontFamily::Monospace),
@@ -125,11 +138,11 @@ fn style(s: &mut Style, pal: Palette) {
     .into();
 
     let sp = &mut s.spacing;
-    sp.item_spacing = egui::vec2(6.0, 4.0);
-    sp.button_padding = egui::vec2(8.0, 3.0);
+    sp.item_spacing = egui::vec2(SPACE_S, SPACE_XS);
+    sp.button_padding = egui::vec2(10.0, SPACE_XS);
     sp.interact_size.y = 22.0;
-    sp.menu_margin = Margin::same(6);
-    sp.window_margin = Margin::same(14);
+    sp.menu_margin = Margin::same(SPACE_S as i8);
+    sp.window_margin = Margin::same(SPACE_L as i8);
 
     let v = &mut s.visuals;
     v.panel_fill = pal.window_bg;
@@ -171,4 +184,8 @@ fn style(s: &mut Style, pal: Palette) {
         state.fg_stroke = Stroke::new(1.0_f32, pal.text_fg);
         state.expansion = 0.0;
     }
+    // egui draws a focused widget (and a pressed one) as `active`: a 2 px
+    // accent outline makes the keyboard focus visible (it was a 12% fill
+    // change, E2E UI review: "which button is selected").
+    w.active.bg_stroke = Stroke::new(2.0_f32, pal.active_border);
 }

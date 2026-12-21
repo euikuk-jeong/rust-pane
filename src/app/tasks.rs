@@ -212,7 +212,7 @@ impl Tasks {
     /// Status bar text and whether it needs the user (a waiting conflict).
     pub fn summary(&self) -> Option<(String, bool)> {
         if self.waiting().is_some() {
-            return Some(("⚠ 확인 필요".into(), true));
+            return Some(("확인 필요".into(), true));
         }
         let running: Vec<&Task> = self.list.iter().filter(|t| t.report.is_none()).collect();
         if let Some(first) = running.iter().find(|t| t.started).or(running.first()) {
@@ -358,7 +358,7 @@ mod tests {
             conflict: conflict(),
         });
         assert_eq!(t.waiting().unwrap().ask.as_ref().unwrap().0, 7);
-        assert_eq!(t.summary(), Some(("⚠ 확인 필요".into(), true)));
+        assert_eq!(t.summary(), Some(("확인 필요".into(), true)));
         t.answered(1);
         assert!(t.waiting().is_none());
     }
