@@ -681,6 +681,11 @@ impl RustPaneApp {
     /// A tab of `pane` became active: listed the first time it shows,
     /// re-read after that (it may be stale).
     fn show_tab(&mut self, ctx: &egui::Context, pane: usize) {
+        // A free-locked tab comes back at its locked folder (items 8·9).
+        if let Some(home) = self.panes[pane].tab().home_to_return() {
+            self.go(ctx, pane, home, None);
+            return;
+        }
         let tab = self.panes[pane].tab();
         if tab.unlisted() {
             let path = tab.path.clone();
@@ -3704,7 +3709,12 @@ fn restore_pane(saved: Option<&PaneSettings>, start: &Path) -> Pane {
             tab.view = t.view;
             tab.lock = match (t.lock, folder(&t.lock_path)) {
                 (TabLock::Fixed, _) => Lock::Fixed,
-                (TabLock::Free, Some(home)) => Lock::Free { home },
+                // Starts at its locked folder, not where it was left
+                // (batch 2 item 8; a missing one goes up as any path).
+                (TabLock::Free, Some(home)) => {
+                    tab.path = home.clone();
+                    Lock::Free { home }
+                }
                 // A free lock needs its folder; without it the tab is
                 // just a tab.
                 _ => Lock::None,
@@ -4030,6 +4040,8 @@ mod tests {
                 .map(|t| (t.path.clone(), t.lock.clone(), t.name.clone()))
                 .collect()
         };
+        // The free-locked tab comes back at its locked folder (item 8).
+        pane.tabs[2].path = abs("/c");
         assert_eq!(summary(&back), summary(&pane));
         assert_eq!(back.active, 1);
         assert!(back.tabs.iter().all(TabState::unlisted));
@@ -4092,6 +4104,33 @@ mod tests {
             (p.tabs[0].name.clone(), p.tabs[1].name.clone()),
             (None, None)
         );
+
+        // A free lock starts at its locked folder, not where it was left;
+        // other tabs where they were.
+        let moved = PaneSettings {
+            tabs: vec![
+                TabSettings {
+                    path: Some(abs("/home/deep/er")),
+                    lock: TabLock::Free,
+                    lock_path: Some(abs("/home")),
+                    ..TabSettings::default()
+                },
+                TabSettings {
+                    path: Some(abs("/y/z")),
+                    lock: TabLock::Fixed,
+                    ..TabSettings::default()
+                },
+                TabSettings {
+                    path: Some(abs("/w/v")),
+                    ..TabSettings::default()
+                },
+            ],
+            ..PaneSettings::default()
+        };
+        let p = restore_pane(Some(&moved), start);
+        let paths: Vec<_> = p.tabs.iter().map(|t| t.path.clone()).collect();
+        assert_eq!(paths, [abs("/home"), abs("/y/z"), abs("/w/v")]);
+        assert_eq!(p.tabs[0].home_to_return(), None);
     }
 
     /// Clicks on the tab bar: a tab activates it, its middle click closes
