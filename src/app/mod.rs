@@ -43,6 +43,8 @@ mod theme;
 mod thumbs;
 mod view;
 
+pub use about::window_title;
+
 use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

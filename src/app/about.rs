@@ -26,6 +26,12 @@ pub fn version_text() -> String {
     format!("v{VERSION}")
 }
 
+/// The main window's title: name and version (`rust-pane v0.5.0`,
+/// 2026-12-21 batch 2 item 14).
+pub fn window_title() -> String {
+    format!("{NAME} {}", version_text())
+}
+
 fn icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     let img = image::load_from_memory_with_format(ICON_PNG, image::ImageFormat::Png).ok()?;
     let rgba = img.to_rgba8();
@@ -73,6 +79,10 @@ mod tests {
     fn version_matches_cargo() {
         assert_eq!(version_text(), format!("v{}", env!("CARGO_PKG_VERSION")));
         assert!(!VERSION.is_empty());
+        assert_eq!(
+            window_title(),
+            format!("rust-pane v{}", env!("CARGO_PKG_VERSION"))
+        );
     }
 
     #[test]
