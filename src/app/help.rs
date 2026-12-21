@@ -102,7 +102,7 @@ pub fn sections(is_mac: bool) -> Vec<Section> {
                         "메뉴 (Shift+우클릭: Windows 메뉴, 설정에서 반대로)"
                     },
                 ),
-                (k("{C}+J"), "충돌 확인 · 작업 패널"),
+                (k("{C}+J"), "충돌 확인 · 작업 창"),
                 (k("끌어다 놓기"), "다른 pane으로 복사 (Shift: 이동)"),
             ],
         },
