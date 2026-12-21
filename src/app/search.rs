@@ -12,6 +12,7 @@ use std::thread;
 use eframe::egui::{self, Align2, Color32, Key, Modifiers, Rect, Sense, TextStyle, Vec2};
 
 use super::buttons;
+use super::glyphs::{self, Glyph};
 use super::theme::Palette;
 use crate::config::{SEARCH_HISTORY_MAX, SavedSearch, SearchKind};
 use crate::filesystem::listing::Entry;
@@ -410,7 +411,7 @@ impl SearchWindow {
     }
 
     fn body(&mut self, ui: &mut egui::Ui, pal: &Palette) -> Option<Event> {
-        let mut start = self.fields(ui);
+        let mut start = self.fields(ui, pal);
         ui.separator();
         let mut event = None;
         ui.horizontal(|ui| {
@@ -467,7 +468,7 @@ impl SearchWindow {
     }
 
     /// The fields; `true` when Enter was pressed in one.
-    fn fields(&mut self, ui: &mut egui::Ui) -> bool {
+    fn fields(&mut self, ui: &mut egui::Ui, pal: &Palette) -> bool {
         let mut enter = false;
         let focus_name = std::mem::take(&mut self.focus_name);
         let history = &self.history;
@@ -497,8 +498,12 @@ impl SearchWindow {
                         r.request_focus();
                     }
                     // The last searches: picking one fills the fields.
+                    // Painted arrow: `▾` is not in every font (E2E
+                    // searchhistory: a box on Windows).
                     ui.add_enabled_ui(!history.is_empty(), |ui| {
-                        ui.menu_button("▾", |ui| {
+                        glyphs::menu_button(ui, Glyph::Down, pal, |ui| {
+                            // One line per search, however long.
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                             for (i, h) in history.iter().enumerate() {
                                 if ui.button(history_label(h)).clicked() {
                                     picked = Some(i);
@@ -506,7 +511,7 @@ impl SearchWindow {
                                 }
                             }
                         })
-                        .response
+                        .0
                         .on_hover_text("최근 검색")
                         .on_disabled_hover_text("최근 검색 없음");
                     });
