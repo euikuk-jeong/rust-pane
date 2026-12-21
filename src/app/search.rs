@@ -123,6 +123,15 @@ impl Form {
     }
 }
 
+/// The left `done` part (0 to 1) of `field`; at least a sliver, so a
+/// search that just started shows it runs.
+fn progress_bar(field: Rect, done: f32) -> Rect {
+    let w = (field.width() * done.clamp(0.0, 1.0))
+        .max(4.0)
+        .min(field.width());
+    Rect::from_min_size(field.min, Vec2::new(w, field.height()))
+}
+
 enum Msg {
     Event(search::Event),
     Done(Summary),
@@ -158,6 +167,8 @@ pub struct SearchWindow {
     focus_name: bool,
     scroll_to_cursor: bool,
     viewport: egui::ViewportId,
+    /// About how much of the tree a running search looked at, 0 to 1.
+    done: f32,
 }
 
 impl SearchWindow {
@@ -177,6 +188,7 @@ impl SearchWindow {
             scroll_to_cursor: false,
             focus_name: true,
             viewport: egui::ViewportId::from_hash_of("file-search"),
+            done: 0.0,
         }
     }
 
@@ -231,6 +243,7 @@ impl SearchWindow {
         self.cancel = Some(cancel);
         self.rx = Some(rx);
         self.state = State::Running(root);
+        self.done = 0.0;
     }
 
     /// Asks a running search to stop; its last message ends it.
@@ -258,7 +271,10 @@ impl SearchWindow {
         while let Ok(msg) = rx.try_recv() {
             match msg {
                 Msg::Event(search::Event::Hit(h)) => self.hits.push(h),
-                Msg::Event(search::Event::Folder(f)) => self.state = State::Running(f),
+                Msg::Event(search::Event::Folder { dir, done }) => {
+                    self.state = State::Running(dir);
+                    self.done = done;
+                }
                 Msg::Done(s) => done = Some(s),
             }
         }
@@ -362,7 +378,11 @@ impl SearchWindow {
         let n = self.hits.len();
         match &self.state {
             State::Idle => String::new(),
-            State::Running(dir) => format!("{n}개 찾음 — {}", name::display(dir.as_os_str())),
+            State::Running(dir) => format!(
+                "{n}개 찾음 · 약 {:.0}% — {}",
+                self.done * 100.0,
+                name::display(dir.as_os_str())
+            ),
             State::Done(s) => {
                 let mut t = if s.cancelled {
                     format!("중지됨: {n}개")
@@ -382,6 +402,8 @@ impl SearchWindow {
     fn fields(&mut self, ui: &mut egui::Ui) -> bool {
         let mut enter = false;
         let focus_name = std::mem::take(&mut self.focus_name);
+        let progress = self.running().then_some(self.done);
+        let mut root_enter = false;
         let f = &mut self.form;
         let mut line = |ui: &mut egui::Ui, text: &mut String, width: f32, hint: &str| {
             let r = ui.add(
@@ -397,7 +419,31 @@ impl SearchWindow {
             .spacing([8.0, 6.0])
             .show(ui, |ui| {
                 ui.label("시작 폴더");
-                line(ui, &mut f.root, 520.0, "");
+                // While searching: how far, as a bar behind the folder text
+                // (batch 2 item 13). The field's own fill goes under it.
+                let behind = ui.painter().add(egui::Shape::Noop);
+                let mut field = egui::TextEdit::singleline(&mut f.root).desired_width(520.0);
+                if progress.is_some() {
+                    field = field.background_color(Color32::TRANSPARENT);
+                }
+                let r = ui.add(field);
+                root_enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if let Some(done) = progress {
+                    let v = ui.visuals();
+                    let radius = v.widgets.inactive.corner_radius;
+                    let bar = progress_bar(r.rect, done);
+                    ui.painter().set(
+                        behind,
+                        egui::Shape::Vec(vec![
+                            egui::Shape::rect_filled(r.rect, radius, v.text_edit_bg_color()),
+                            egui::Shape::rect_filled(
+                                bar,
+                                radius,
+                                v.selection.bg_fill.gamma_multiply(0.6),
+                            ),
+                        ]),
+                    );
+                }
                 ui.end_row();
 
                 ui.label("이름");
@@ -447,7 +493,7 @@ impl SearchWindow {
                 });
                 ui.end_row();
             });
-        enter
+        enter || root_enter
     }
 
     /// Result keys while no field has focus.
@@ -600,6 +646,17 @@ fn cell_text(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn progress_bar_part_of_the_field() {
+        let field = Rect::from_min_size(egui::pos2(10.0, 5.0), Vec2::new(200.0, 20.0));
+        assert_eq!(progress_bar(field, 0.25).width(), 50.0);
+        assert_eq!(progress_bar(field, 0.25).min, field.min);
+        assert_eq!(progress_bar(field, 0.0).width(), 4.0, "a sliver");
+        assert_eq!(progress_bar(field, 1.5).width(), 200.0);
+        assert_eq!(progress_bar(field, f32::NAN).width(), 4.0);
+        assert_eq!(progress_bar(field, 0.5).height(), 20.0);
+    }
     use std::time::{Duration, Instant};
     use tempfile::TempDir;
 
