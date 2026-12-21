@@ -5,6 +5,7 @@
 //! development target only and follows the macOS (Unix) rules.
 
 pub mod fonts;
+pub mod icons;
 pub mod names;
 pub mod shell;
 pub mod volumes;

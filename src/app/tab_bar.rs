@@ -120,6 +120,16 @@ pub fn tab_bar(
                         if scroll_to_active && i == active {
                             resp.scroll_to_me(None);
                         }
+                        // Hairline between two inactive tabs, so their
+                        // edges show without a fill.
+                        if i + 1 < tabs.len() && i != active && i + 1 != active {
+                            let r = resp.rect;
+                            ui.painter().vline(
+                                r.right() + GAP / 2.0,
+                                r.y_range().shrink(r.height() * 0.25),
+                                Stroke::new(1.0_f32, pal.pane_border),
+                            );
+                        }
                     }
                     // The rest of the strip: double click = new tab.
                     // From the bar width: a horizontal scroll area may
@@ -162,22 +172,19 @@ fn one_tab(
     // Not `hovered()`: that turns false while the pointer is on this tab's
     // own `×`, which would then hide the `×` before it can be clicked.
     let hovered = resp.contains_pointer();
-    let fill = if is_active {
-        pal.header_bg
-    } else if hovered {
-        pal.stripe_bg
-    } else {
-        Color32::TRANSPARENT
-    };
+    // On the pane's band: the active tab is raised (list fill, outline);
+    // no accent here, that marks the active pane's outline only.
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(5), fill);
     if is_active {
-        let y = rect.bottom() - 1.0;
-        painter.hline(
-            rect.x_range().shrink(4.0),
-            y,
-            Stroke::new(2.0_f32, pal.active_border),
+        painter.rect(
+            rect,
+            CornerRadius::same(5),
+            pal.list_bg,
+            Stroke::new(1.0_f32, pal.pane_border),
+            egui::StrokeKind::Inside,
         );
+    } else if hovered {
+        painter.rect_filled(rect, CornerRadius::same(5), pal.header_bg);
     }
     let fg = if is_active { pal.text_fg } else { pal.weak_fg };
 
@@ -206,7 +213,7 @@ fn one_tab(
         let close = ui.interact(close_rect, bar.with(("tab-close", i)), Sense::CLICK);
         if close.hovered() {
             ui.painter()
-                .rect_filled(close_rect, CornerRadius::same(4), pal.stripe_bg);
+                .rect_filled(close_rect, CornerRadius::same(4), pal.header_bg);
         }
         paint_cross(ui, close_rect.center(), close_size * 0.28, fg);
         close_clicked = close.on_hover_text("탭 닫기 (Cmd/Ctrl+W)").clicked();

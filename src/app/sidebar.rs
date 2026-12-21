@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui;
 
+use super::glyphs::{self, Glyph};
 use super::layout;
 use super::theme::Palette;
 use crate::filesystem::name;
@@ -77,9 +78,8 @@ pub fn sidebar_ui(
     ui.horizontal(|ui| {
         heading(ui, "위치", pal);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .small_button("«")
-                .on_hover_text("사이드바 접기 (⚙ 메뉴에서 다시 표시)")
+            if glyphs::button(ui, Glyph::FoldLeft, pal)
+                .on_hover_text("사이드바 접기 (설정 메뉴에서 다시 표시)")
                 .clicked()
             {
                 out.collapse = true;

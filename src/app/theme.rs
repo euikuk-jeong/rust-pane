@@ -28,6 +28,9 @@ pub struct Palette {
     pub window_bg: Color32,
     /// List background (the pane card).
     pub list_bg: Color32,
+    /// Top band of a pane card (drive and folder tabs) and the path field:
+    /// between `list_bg` and `window_bg`, so the card's parts read apart.
+    pub band_bg: Color32,
     /// Every other list row.
     pub stripe_bg: Color32,
     pub text_fg: Color32,
@@ -47,7 +50,7 @@ impl Palette {
         Self::of(visuals.dark_mode)
     }
 
-    fn of(dark: bool) -> Self {
+    pub fn of(dark: bool) -> Self {
         if dark { Self::DARK } else { Self::LIGHT }
     }
 
@@ -62,6 +65,7 @@ impl Palette {
         pane_border: Color32::from_rgb(0xD6, 0xD6, 0xDB),
         window_bg: Color32::from_rgb(0xEC, 0xEC, 0xEF),
         list_bg: Color32::WHITE,
+        band_bg: Color32::from_rgb(0xF3, 0xF3, 0xF6),
         stripe_bg: Color32::from_rgb(0xF4, 0xF5, 0xF7),
         text_fg: Color32::from_rgb(0x1D, 0x1D, 0x1F),
         // #6E6E73 on #F4F5F7 ≈ 4.7:1.
@@ -84,6 +88,7 @@ impl Palette {
         pane_border: Color32::from_rgb(0x3A, 0x3A, 0x3E),
         window_bg: Color32::from_rgb(0x28, 0x28, 0x2B),
         list_bg: Color32::from_rgb(0x1E, 0x1E, 0x20),
+        band_bg: Color32::from_rgb(0x2A, 0x2A, 0x2D),
         stripe_bg: Color32::from_rgb(0x24, 0x24, 0x27),
         text_fg: Color32::from_rgb(0xE8, 0xE8, 0xED),
         // #98989D on #242427 ≈ 6:1.
@@ -96,6 +101,17 @@ impl Palette {
         file_icon: Color32::from_rgb(0x7C, 0x7C, 0x82),
     };
 }
+
+/// Spacing steps (4-point grid): gaps inside a group, between groups,
+/// around a dialog and its button row.
+pub const SPACE_XS: f32 = 4.0;
+pub const SPACE_S: f32 = 8.0;
+pub const SPACE_L: f32 = 16.0;
+
+/// Fill of irreversible actions (permanent delete, overwrite): white text
+/// on it in both themes (`error_fg` of the dark theme is too light for
+/// white text). #B91C1C: white on it ≈ 6.5:1.
+pub const DANGER_FILL: Color32 = Color32::from_rgb(0xB9, 0x1C, 0x1C);
 
 /// Sets sizes, spacing and colors for both themes; `ctx.set_theme` picks
 /// one later.
@@ -111,7 +127,9 @@ fn style(s: &mut Style, pal: Palette) {
         (TextStyle::Heading, prop(17.0)),
         (TextStyle::Body, prop(13.0)),
         (TextStyle::Button, prop(13.0)),
-        (TextStyle::Small, prop(11.0)),
+        // 12, not 11: the smallest text the app shows (status bar job
+        // button, key hints) stays readable.
+        (TextStyle::Small, prop(12.0)),
         (
             TextStyle::Monospace,
             FontId::new(12.5, FontFamily::Monospace),
@@ -120,11 +138,11 @@ fn style(s: &mut Style, pal: Palette) {
     .into();
 
     let sp = &mut s.spacing;
-    sp.item_spacing = egui::vec2(6.0, 4.0);
-    sp.button_padding = egui::vec2(8.0, 3.0);
+    sp.item_spacing = egui::vec2(SPACE_S, SPACE_XS);
+    sp.button_padding = egui::vec2(10.0, SPACE_XS);
     sp.interact_size.y = 22.0;
-    sp.menu_margin = Margin::same(6);
-    sp.window_margin = Margin::same(14);
+    sp.menu_margin = Margin::same(SPACE_S as i8);
+    sp.window_margin = Margin::same(SPACE_L as i8);
 
     let v = &mut s.visuals;
     v.panel_fill = pal.window_bg;
@@ -166,4 +184,8 @@ fn style(s: &mut Style, pal: Palette) {
         state.fg_stroke = Stroke::new(1.0_f32, pal.text_fg);
         state.expansion = 0.0;
     }
+    // egui draws a focused widget (and a pressed one) as `active`: a 2 px
+    // accent outline makes the keyboard focus visible (it was a 12% fill
+    // change, E2E UI review: "which button is selected").
+    w.active.bg_stroke = Stroke::new(2.0_f32, pal.active_border);
 }

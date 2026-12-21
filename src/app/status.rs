@@ -5,6 +5,7 @@
 
 use eframe::egui;
 
+use super::glyphs::{self, Glyph};
 use super::pane::LoadState;
 use super::theme::Palette;
 use crate::config::Theme;
@@ -130,9 +131,10 @@ pub fn status_bar(
             }
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let menu = ui.menu_button("⚙", |ui| prefs_menu(ui, prefs));
-            menu.response.on_hover_text("보기 설정");
-            out.menu_action = menu.inner.flatten();
+            let (resp, chosen) =
+                glyphs::menu_button(ui, Glyph::Gear, pal, |ui| prefs_menu(ui, prefs));
+            resp.on_hover_text("설정");
+            out.menu_action = chosen.flatten();
             if prefs.show_hidden {
                 ui.label(egui::RichText::new("숨김 표시").color(pal.weak_fg));
             }

@@ -3,6 +3,7 @@
 
 use eframe::egui;
 
+use super::buttons;
 use super::theme::Palette;
 
 pub struct Section {
@@ -185,8 +186,11 @@ pub fn show(ctx: &egui::Context, is_mac: bool, pal: &Palette) -> bool {
                         });
                 }
             });
-        ui.add_space(8.0);
-        if ui.button("닫기").clicked() {
+        if buttons::footer(ui, |ui| {
+            buttons::button(ui, "닫기", buttons::Kind::Secondary, pal)
+        })
+        .clicked()
+        {
             close = true;
         }
     });

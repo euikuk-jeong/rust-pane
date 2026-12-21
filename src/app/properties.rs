@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::egui::{self, Id, Key, Modifiers, RichText};
 
+use super::buttons;
 use super::theme::Palette;
 use crate::filesystem::info::Info;
 use crate::filesystem::ops::size::FolderSize;
@@ -205,8 +206,11 @@ pub fn ui(ctx: &egui::Context, p: &mut Properties, pal: &Palette, base: u64) -> 
                     ui.end_row();
                 }
             });
-        ui.add_space(10.0);
-        if ui.button("닫기").clicked() {
+        if buttons::footer(ui, |ui| {
+            buttons::button(ui, "닫기", buttons::Kind::Secondary, pal)
+        })
+        .clicked()
+        {
             close = true;
         }
     });
