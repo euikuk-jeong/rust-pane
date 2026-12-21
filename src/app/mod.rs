@@ -1249,6 +1249,14 @@ impl RustPaneApp {
             return;
         }
         let dest = self.panes[pane].tab().path.clone();
+        // Also rows dragged out and back in (the drag went to Windows).
+        if let Some(why) = drop::refusal(&paths, &dest) {
+            self.notice = Some(Notice {
+                text: why.into(),
+                error: true,
+            });
+            return;
+        }
         // The OS does not tell the keys: by volume only.
         let kind = drop::kind(&paths, &dest, drop::Keys::default());
         self.confirm = Some(Confirm::new(kind, paths, None, dest));
