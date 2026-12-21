@@ -4323,7 +4323,8 @@ mod tests {
         let typed = vec![egui::Event::Text("2".into()), enter()];
         assert_eq!(frame(&mut c, typed), dialogs::Outcome::Open);
         // One source: its name was selected (batch 2 item 7).
-        assert_eq!(c.target, "/b/2", "the name part was selected");
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(c.target, format!("/b{sep}2"), "the name part was selected");
         assert!(c.needs_check() && !c.create());
 
         // Windows E2E D6: pasted text, its check done before the next
