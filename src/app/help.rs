@@ -168,7 +168,6 @@ pub fn sections(is_mac: bool) -> Vec<Section> {
     ];
     if is_mac {
         let nav = &mut sections[0].rows;
-        nav.push(("Cmd+↑".into(), "상위 폴더"));
         nav.push(("Cmd+[ / Cmd+]".into(), "뒤로 / 앞으로"));
         nav.push(("Cmd+Shift+G".into(), "경로 편집"));
     }
@@ -239,6 +238,19 @@ mod tests {
                 .find(|(k, _)| k == "끌어다 놓기")
                 .unwrap();
             assert!(row.1.contains(copy_key), "{}", row.1);
+        }
+    }
+
+    #[test]
+    fn parent_folder_has_one_row() {
+        for (mac, keys) in [(false, "Alt+↑"), (true, "Option+↑ / Cmd+↑")] {
+            let rows: Vec<String> = sections(mac)
+                .into_iter()
+                .flat_map(|s| s.rows)
+                .filter(|(_, what)| *what == "상위 폴더")
+                .map(|(k, _)| k)
+                .collect();
+            assert_eq!(rows, [keys]);
         }
     }
 
