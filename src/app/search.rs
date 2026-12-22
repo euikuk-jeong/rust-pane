@@ -290,6 +290,9 @@ impl SearchWindow {
     /// the start folder becomes `root` and only they are searched. With
     /// none selected an earlier scope is dropped and the field stays.
     pub fn scope_to(&mut self, root: &Path, folders: Vec<OsString>) {
+        // Another scope is another search: the next `Enter` must start it,
+        // not open the result under the cursor.
+        self.focus_name |= !folders.is_empty() || !self.scope.is_empty();
         self.scoped = !folders.is_empty();
         if self.scoped {
             self.anchor = (name::display(root.as_os_str()), root.to_path_buf());
@@ -991,5 +994,60 @@ mod tests {
         w.scope_to(t.path(), vec!["in".into()]);
         w.scope_to(t.path(), Vec::new());
         assert_eq!(found(&mut w), 2);
+    }
+
+    /// Asked again while the keyboard is on a result: `Enter` searches the
+    /// new scope instead of opening that result (E2E S4).
+    #[test]
+    fn enter_after_a_new_scope_searches() {
+        let t = TempDir::new().unwrap();
+        fs::create_dir(t.path().join("in")).unwrap();
+        fs::write(t.path().join("in/a.rs"), "x").unwrap();
+        fs::write(t.path().join("b.rs"), "x").unwrap();
+        let ctx = egui::Context::default();
+        let pal = Palette::for_visuals(&ctx.style().visuals);
+        let mut w = SearchWindow::new(t.path(), false, Vec::new());
+        let frame = |w: &mut SearchWindow, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut event = None;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| event = w.body(ui, &pal));
+            });
+            event
+        };
+        let wait = |w: &mut SearchWindow| {
+            let until = Instant::now() + Duration::from_secs(10);
+            while w.running() && Instant::now() < until {
+                w.poll();
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let enter = || {
+            vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]
+        };
+        w.start(&ctx);
+        wait(&mut w);
+        // The keyboard leaves the name field for a result.
+        frame(&mut w, Vec::new());
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+        w.cursor = Some(0);
+        w.scope_to(t.path(), vec!["in".into()]);
+        frame(&mut w, Vec::new());
+        assert_eq!(frame(&mut w, enter()), None);
+        wait(&mut w);
+        assert_eq!(w.entries().len(), 1);
     }
 }
