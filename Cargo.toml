@@ -27,10 +27,6 @@ unicode-normalization = "0.1.26"
 # (local offset refuses to work in multi-threaded Unix processes), `jiff`
 # (bundles more tz handling than needed).
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
-# Open a file with the OS default app (Windows ShellExecuteW, macOS `open`)
-# from an OsStr path. Alternative: own `windows-sys` ShellExecuteW + `open`
-# command (more code; `windows-sys` may still come in M3 for shell menus).
-open = "5.4.5"
 # Move to the Recycle Bin / Trash (Windows IFileOperation, macOS
 # NSFileManager, Linux freedesktop). Called only through
 # `platform::trash`. The crate calls itself unmaintained (5.4); kept
@@ -82,6 +78,13 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 [target.'cfg(target_os = "linux")'.dependencies]
 trash = { version = "~5.2", default-features = false, features = ["chrono"] }
 
+[target.'cfg(unix)'.dependencies]
+# Open a file with the OS default app (macOS `open`, Linux `xdg-open`)
+# from an OsStr path. Alternative: own `open` command (more code).
+# Windows calls `ShellExecuteExW` itself (`platform`): this crate cannot
+# set the working folder.
+open = "5.4.5"
+
 [target.'cfg(windows)'.dependencies]
 # Drive letters for the sidebar and drive tabs (`GetLogicalDrives`: a bit
 # mask, touches no drive, so a dead network drive cannot stall it).
@@ -95,6 +98,8 @@ windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 # the tree via eframe/winit. Alternative: `GetActiveWindow` (wrong when a
 # preview window is active).
 raw-window-handle = "0.6"
+# `Win32_System_Registry`: `SHELLEXECUTEINFOW` (open a file in its own
+# folder) has an `HKEY` field.
 # `Win32_Storage_FileSystem`: `IShellLinkW::GetPath` (Enter on a `.lnk`
 # to a folder goes there).
 # `Win32_UI_Controls`: `IImageList`, the shell's file icons (system image
@@ -111,7 +116,7 @@ raw-window-handle = "0.6"
 # clipboard (`CF_HDROP`) for Explorer's paste and from its copy/cut.
 # Alternative: `clipboard-win` (one more crate for a few calls; `arboard`
 # has no file lists).
-windows = { version = "0.62", features = ["Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Registry", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 # `#[implement]` (the drag-out `IDropSource`) expands to `windows_core`
 # paths: the crate itself must be a direct dependency. Already in the tree
 # through `windows`, same version.
