@@ -29,7 +29,14 @@ pub fn sections(is_mac: bool) -> Vec<Section> {
                     k("Enter / 더블클릭"),
                     "폴더 열기 · 파일을 기본 앱으로 (폴더 바로가기 .lnk는 그 폴더로)",
                 ),
-                (k("Backspace / {A}+↑"), "상위 폴더"),
+                (
+                    k(if is_mac {
+                        "{A}+↑ / {C}+↑"
+                    } else {
+                        "{A}+↑"
+                    }),
+                    "상위 폴더",
+                ),
                 (k("Tab / Shift+Tab"), "다른 pane으로"),
                 (k("{A}+← / {A}+→"), "뒤로 / 앞으로"),
                 (k("{A}+↓"), "최근 폴더"),
