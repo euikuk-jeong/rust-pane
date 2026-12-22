@@ -106,6 +106,10 @@ found; `Enter` shows one in the active pane, `F3`/`F4` preview or open it.
 **Feed to list** opens the results in a new tab, named by their path from the
 start folder, where copy, move, delete, preview and drag work on the real
 files. Renaming there is not supported yet; nothing can be copied into it.
+With folders selected, only those folders are searched (selected files are left
+out); untick the box in the window, or change the start folder, to search all.
+
+`F7` starts the new folder name from the folder under the cursor.
 
 ## Build from source
 

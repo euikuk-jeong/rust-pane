@@ -396,10 +396,13 @@ pub struct NewFolder {
 }
 
 impl NewFolder {
-    pub fn new(pane: usize) -> Self {
+    /// `folder`: the name of the folder under the cursor, to start from. A
+    /// name that is not text is not used (its lossy form is another name).
+    pub fn new(pane: usize, folder: Option<&std::ffi::OsStr>) -> Self {
+        let folder = folder.filter(|n| n.to_str().is_some());
         Self {
             pane,
-            text: "새 폴더".into(),
+            text: folder.map_or_else(|| "새 폴더".into(), name::display),
             just_opened: true,
         }
     }
@@ -1141,6 +1144,19 @@ pub fn job_list(ui: &mut egui::Ui, tasks: &Tasks, pal: &Palette) -> Vec<PanelAct
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_folder_starts_from_the_folder_under_the_cursor() {
+        let name = std::ffi::OsStr::new("2026-11");
+        assert_eq!(NewFolder::new(0, Some(name)).text, "2026-11");
+        assert_eq!(NewFolder::new(0, None).text, "새 폴더");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let bad = std::ffi::OsStr::from_bytes(b"a\xff");
+            assert_eq!(NewFolder::new(0, Some(bad)).text, "새 폴더");
+        }
+    }
 
     #[test]
     fn one_item_target_is_folder_and_name() {
