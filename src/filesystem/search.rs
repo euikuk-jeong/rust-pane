@@ -13,6 +13,7 @@
 //!   that start like binary data skipped.
 //! - Symbolic links are listed but never followed into.
 
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -100,9 +101,18 @@ pub struct Compiled {
     query: Query,
     name: Option<Regex>,
     content: Option<Regex>,
+    /// Folders of the root to search in (paths from it); empty: all of it.
+    only: Vec<OsString>,
 }
 
 impl Compiled {
+    /// Searches inside these folders of the root alone. Depth counts from
+    /// each of them, and results are still named from the root.
+    pub fn within(mut self, folders: Vec<OsString>) -> Self {
+        self.only = folders;
+        self
+    }
+
     pub fn new(query: Query) -> Result<Self, QueryError> {
         let name = if query.name.trim().is_empty() {
             None
@@ -128,6 +138,7 @@ impl Compiled {
             query,
             name,
             content,
+            only: Vec::new(),
         })
     }
 
@@ -276,8 +287,17 @@ pub fn search(c: &Compiled, cancel: &AtomicBool, mut emit: impl FnMut(Event)) ->
     let mut summary = Summary::default();
     // Depth first, folders in name order. Each folder carries where its
     // part of the whole starts and how wide it is.
-    let mut stack: Vec<(PathBuf, PathBuf, u32, f64, f64)> =
-        vec![(q.root.clone(), PathBuf::new(), 0, 0.0, 1.0)];
+    let mut stack: Vec<(PathBuf, PathBuf, u32, f64, f64)> = if c.only.is_empty() {
+        vec![(q.root.clone(), PathBuf::new(), 0, 0.0, 1.0)]
+    } else {
+        let share = 1.0 / c.only.len() as f64;
+        c.only
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (q.root.join(n), PathBuf::from(n), 0, share * i as f64, share))
+            .rev()
+            .collect()
+    };
     while let Some((dir, rel, depth, start, span)) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
             summary.cancelled = true;
@@ -597,6 +617,38 @@ mod tests {
         q.content = "(".into();
         q.content_regex = true;
         assert!(matches!(Compiled::new(q), Err(QueryError::Content(_))));
+    }
+
+    #[test]
+    fn within_chosen_folders() {
+        let t = tree();
+        let within = |folders: &[&str], depth| {
+            let mut q = query(t.path(), "*.rs");
+            q.depth = depth;
+            let c = Compiled::new(q)
+                .unwrap()
+                .within(folders.iter().map(OsString::from).collect());
+            let mut hits = Vec::new();
+            let summary = search(&c, &AtomicBool::new(false), |e| {
+                if let Event::Hit(h) = e {
+                    hits.push(h.rel.to_string_lossy().replace('\\', "/"));
+                }
+            });
+            (hits, summary)
+        };
+        // The root's own `a.rs` is left out; names still start at the root.
+        assert_eq!(within(&["sub"], None).0, ["sub/c.rs", "sub/deep/d.rs"]);
+        // A chosen hidden folder is searched; folders in the order given.
+        assert_eq!(
+            within(&[".hid", "sub"], None).0,
+            [".hid/e.rs", "sub/c.rs", "sub/deep/d.rs"]
+        );
+        // Depth counts from each chosen folder.
+        assert_eq!(within(&["sub"], Some(0)).0, ["sub/c.rs"]);
+        // A folder that is gone is counted, the others still searched.
+        let (hits, summary) = within(&["gone", "sub"], Some(0));
+        assert_eq!(hits, ["sub/c.rs"]);
+        assert_eq!(summary.unreadable, 1);
     }
 
     #[test]

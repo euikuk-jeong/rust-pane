@@ -736,6 +736,17 @@ impl TabState {
             .count()
     }
 
+    /// The selected folders in list order (the scope of a search). The
+    /// cursor entry alone does not count.
+    pub fn selected_folders(&self) -> Vec<OsString> {
+        if self.selection.is_empty() {
+            return Vec::new();
+        }
+        let mut names = self.operation_names();
+        names.retain(|n| self.entries.iter().any(|e| &e.name == n && e.is_dir()));
+        names
+    }
+
     /// Full paths of `names` (in a search results tab names may hold
     /// folders: the paths then have different parents).
     pub fn paths_of(&self, names: &[OsString]) -> Vec<PathBuf> {
@@ -1409,6 +1420,15 @@ mod tests {
         assert_eq!(tab.selection_len(), 3, "folder pattern");
         tab.select_pattern(&PatternSet::parse("b*"), false);
         assert_eq!(tab.selection_len(), 2, "banana.txt removed");
+    }
+
+    #[test]
+    fn selected_folders_leave_out_files_and_the_cursor() {
+        let mut tab = search_tab();
+        tab.set_cursor(1);
+        assert!(tab.selected_folders().is_empty());
+        tab.select_all();
+        assert_eq!(tab.selected_folders(), [OsString::from("바나나")]);
     }
 
     #[test]
