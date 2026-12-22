@@ -3984,6 +3984,12 @@ impl eframe::App for RustPaneApp {
             self.refresh_volumes(ctx);
         }
 
+        // winit's macOS menu has no Window menu, so `Cmd+M` is ours to do,
+        // whatever owns the keys. `Control+M` (multi rename) is not COMMAND.
+        if IS_MAC && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::M)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+
         // Every frame, whoever owns the keys: pairs clipboard shortcuts
         // with their key releases.
         let clip = ctx.input(|i| self.clip_keys.observe(&i.events));
