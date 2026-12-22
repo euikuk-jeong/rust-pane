@@ -16,11 +16,15 @@ use std::fs::{self, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Opens `path` with the OS default app (Windows `ShellExecuteW`, macOS
+/// Opens `path` with the OS default app (Windows `ShellExecuteExW`, macOS
 /// `open`, Linux `xdg-open`). May block briefly (macOS waits for `open`),
 /// so call it off the UI thread. The path goes to the OS unconverted.
-pub fn open_with_default_app(path: &std::path::Path) -> std::io::Result<()> {
-    open::that_detached(path)
+///
+/// Windows: the app starts in the file's folder, as from Explorer, so a
+/// batch file's relative paths work. A `.lnk` keeps its own "Start in".
+/// macOS: apps started by `open` do not take the caller's working folder.
+pub fn open_with_default_app(path: &Path) -> io::Result<()> {
+    imp::open_with_default_app(path)
 }
 
 /// Size unit base the OS file manager uses: Finder 1000, Explorer 1024.
@@ -165,6 +169,10 @@ mod imp {
         false
     }
 
+    pub fn open_with_default_app(path: &Path) -> io::Result<()> {
+        open::that_detached(path)
+    }
+
     /// No short names on Unix.
     pub fn long_path(path: &Path) -> PathBuf {
         path.to_path_buf()
@@ -226,6 +234,52 @@ mod imp {
     const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
     // winbase.h
     const DRIVE_FIXED: u32 = 3;
+
+    /// `ShellExecuteExW` with the default verb and `lpDirectory` set to the
+    /// parent folder. The `open` crate cannot pass a folder: it starts
+    /// PowerShell, which hands our working folder on to the file.
+    pub fn open_with_default_app(path: &Path) -> io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Foundation::ERROR_CANCELLED;
+        use windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+        };
+        use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows::core::PCWSTR;
+
+        let wide = |s: &OsStr| -> Vec<u16> { s.encode_wide().chain([0]).collect() };
+        let file = wide(path.as_os_str());
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| wide(p.as_os_str()));
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            // The caller's thread may end at once and has no message loop.
+            fMask: SEE_MASK_NOASYNC,
+            lpFile: PCWSTR(file.as_ptr()),
+            lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        // Shell extensions behind a file type may need COM.
+        // SAFETY: balanced by `CoUninitialize` below when it succeeds.
+        let com =
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        // SAFETY: `info` and the NUL-terminated strings it points to live
+        // through the call.
+        let result = unsafe { ShellExecuteExW(&mut info) };
+        if com.is_ok() {
+            // SAFETY: pairs with the successful `CoInitializeEx` above.
+            unsafe { CoUninitialize() };
+        }
+        match result {
+            // The user said no (UAC prompt): nothing to report.
+            Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => Ok(()),
+            result => result.map_err(io::Error::from),
+        }
+    }
 
     pub fn long_path(path: &Path) -> PathBuf {
         use std::ffi::OsString;
@@ -402,6 +456,25 @@ mod tests {
             &dir.path().join("a"),
             &dir.path().join("f.txt")
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn default_app_starts_in_the_files_folder() {
+        use std::time::{Duration, Instant};
+        let dir = TempDir::new().unwrap();
+        let folder = dir.path().join("한글 폴더 (1) &x");
+        fs::create_dir(&folder).unwrap();
+        let bat = folder.join("probe.bat");
+        // The marker's relative path lands in the batch file's working folder.
+        fs::write(&bat, "@echo off\r\necho ok> marker.txt\r\n").unwrap();
+        open_with_default_app(&bat).unwrap();
+        let marker = folder.join("marker.txt");
+        let start = Instant::now();
+        while !marker.exists() && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(marker.exists());
     }
 
     #[cfg(windows)]
