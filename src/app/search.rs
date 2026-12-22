@@ -3,6 +3,7 @@
 //! `crate::filesystem::search`, run on a thread this window owns; the app
 //! acts on what the window reports ([`Event`]).
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -238,6 +239,10 @@ pub struct SearchWindow {
     /// field still starting with that text resolves from the real path
     /// (names that do not survive display conversion stay exact).
     anchor: (String, PathBuf),
+    /// The folders of the start folder that were selected when the window
+    /// was asked for, and whether to search in them alone.
+    scope: Vec<OsString>,
+    scoped: bool,
     pub cursor: Option<usize>,
     pub state: State,
     cancel: Option<Arc<AtomicBool>>,
@@ -263,6 +268,8 @@ impl SearchWindow {
             history,
             history_changed: false,
             anchor: (name::display(root.as_os_str()), root.to_path_buf()),
+            scope: Vec::new(),
+            scoped: false,
             root: root.to_path_buf(),
             label: String::new(),
             hits: Vec::new(),
@@ -277,6 +284,18 @@ impl SearchWindow {
             viewport: egui::ViewportId::from_hash_of("file-search"),
             done: 0.0,
         }
+    }
+
+    /// `folders` of `root` were selected when the search was asked for:
+    /// the start folder becomes `root` and only they are searched. With
+    /// none selected an earlier scope is dropped and the field stays.
+    pub fn scope_to(&mut self, root: &Path, folders: Vec<OsString>) {
+        self.scoped = !folders.is_empty();
+        if self.scoped {
+            self.anchor = (name::display(root.as_os_str()), root.to_path_buf());
+            self.form.root = self.anchor.0.clone();
+        }
+        self.scope = folders;
     }
 
     pub fn running(&self) -> bool {
@@ -298,8 +317,15 @@ impl SearchWindow {
             self.state = State::Error("시작 폴더가 없거나 폴더가 아닙니다".into());
             return;
         }
+        // The scope is named from the folder the window was asked in: it
+        // does not carry over to another start folder.
+        let within = if self.scoped && self.form.root == self.anchor.0 {
+            self.scope.clone()
+        } else {
+            Vec::new()
+        };
         let compiled = match self.form.query(root.clone()) {
-            Ok(c) => c,
+            Ok(c) => c.within(within),
             Err(e) => {
                 self.state = State::Error(e);
                 return;
@@ -536,6 +562,23 @@ impl SearchWindow {
                     );
                 }
                 ui.end_row();
+
+                if !self.scope.is_empty() {
+                    ui.label("대상");
+                    let applies = f.root == self.anchor.0;
+                    let mut on = self.scoped && applies;
+                    let text = format!("선택한 폴더 {}개에서만", self.scope.len());
+                    let names: Vec<String> = self.scope.iter().map(|n| name::display(n)).collect();
+                    if ui
+                        .add_enabled(applies, egui::Checkbox::new(&mut on, text))
+                        .on_hover_text(names.join("\n"))
+                        .on_disabled_hover_text("시작 폴더를 바꾸면 적용하지 않습니다")
+                        .changed()
+                    {
+                        self.scoped = on;
+                    }
+                    ui.end_row();
+                }
 
                 ui.label("이름");
                 ui.horizontal(|ui| {
@@ -910,5 +953,43 @@ mod tests {
         // One that does not start is not kept.
         assert!(!w.history_changed);
         assert_eq!(w.history.len(), 1);
+    }
+
+    #[test]
+    fn selected_folders_limit_the_search() {
+        let t = TempDir::new().unwrap();
+        for dir in ["in", "out"] {
+            fs::create_dir(t.path().join(dir)).unwrap();
+            fs::write(t.path().join(dir).join("a.rs"), "x").unwrap();
+        }
+        let ctx = egui::Context::default();
+        let pal = Palette::for_visuals(&ctx.style().visuals);
+        let mut w = SearchWindow::new(Path::new("/elsewhere"), false, Vec::new());
+        w.form.name = "*.rs".into();
+        let found = |w: &mut SearchWindow| {
+            w.start(&ctx);
+            let until = Instant::now() + Duration::from_secs(10);
+            while w.running() && Instant::now() < until {
+                w.poll();
+                thread::sleep(Duration::from_millis(5));
+            }
+            w.entries().len()
+        };
+        // Asked again with a selection: that folder, those folders only.
+        w.scope_to(t.path(), vec!["in".into()]);
+        assert_eq!(found(&mut w), 1);
+        assert_eq!(w.hit_path(0), Some(t.path().join("in").join("a.rs")));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                w.body(ui, &pal);
+            });
+        });
+        // Another start folder: the scope does not apply to it.
+        w.form.root.push(std::path::MAIN_SEPARATOR);
+        assert_eq!(found(&mut w), 2);
+        // Asked again with nothing selected: the scope is gone.
+        w.scope_to(t.path(), vec!["in".into()]);
+        w.scope_to(t.path(), Vec::new());
+        assert_eq!(found(&mut w), 2);
     }
 }

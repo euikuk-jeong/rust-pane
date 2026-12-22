@@ -2020,7 +2020,9 @@ impl RustPaneApp {
             }
             Action::NewFolder => {
                 if !self.refuse_into_results(p) {
-                    self.new_folder = Some(NewFolder::new(p));
+                    let under_cursor = self.panes[p].tab().cursor_entry();
+                    let folder = under_cursor.filter(|e| e.is_dir());
+                    self.new_folder = Some(NewFolder::new(p, folder.map(|e| e.name.as_os_str())));
                 }
             }
             Action::Jobs => {
@@ -2971,18 +2973,16 @@ impl RustPaneApp {
     }
 
     /// `Alt+F7`, `Cmd/Ctrl+F`: the search window, starting in pane `p`'s
-    /// folder; brought to the front if open.
+    /// folder; brought to the front if open. Selected folders limit the
+    /// search to them.
     fn open_search(&mut self, p: usize) {
-        if let Some(w) = self.search_window.as_mut() {
-            w.focus = true;
-            return;
-        }
-        let root = self.panes[p].tab().path.clone();
-        self.search_window = Some(search::SearchWindow::new(
-            &root,
-            self.show_hidden,
-            self.search_history.clone(),
-        ));
+        let tab = self.panes[p].tab();
+        let (root, folders) = (tab.path.clone(), tab.selected_folders());
+        let w = self.search_window.get_or_insert_with(|| {
+            search::SearchWindow::new(&root, self.show_hidden, self.search_history.clone())
+        });
+        w.focus = true;
+        w.scope_to(&root, folders);
     }
 
     fn search_window(&mut self, ctx: &egui::Context, pal: &Palette) {
