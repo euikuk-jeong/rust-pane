@@ -45,7 +45,7 @@ Press `F1` in the app for the full list.
 | Key | Action |
 |-----|--------|
 | `Tab` | Switch pane |
-| `Enter` / `Backspace` | Open / parent folder |
+| `Enter` / `Alt+↑` (mac `Option+↑`, `Cmd+↑`) | Open / parent folder |
 | `Space`, `Insert`, `Shift+↑/↓` | Select |
 | Typing letters | Quick search (Korean initial consonants too) |
 | `F3` | Preview text or image in its own window |

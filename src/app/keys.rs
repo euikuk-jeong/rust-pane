@@ -301,7 +301,6 @@ pub fn action_for(key: Key, physical: Option<Key>, m: Modifiers, is_mac: bool) -
         Key::Home => mv(self::Move::Home),
         Key::End => mv(self::Move::End),
         Key::Enter if none => Some(Enter),
-        Key::Backspace if none => Some(Parent),
         Key::Tab if none || shift => Some(SwitchPane),
         Key::Space if none => Some(ToggleSelect),
         Key::Insert if none => Some(ToggleSelectDown),
@@ -396,7 +395,8 @@ mod tests {
     #[test]
     fn parent_keys() {
         for mac in [false, true] {
-            assert_eq!(act(Key::Backspace, NONE, mac), Some(Action::Parent));
+            // Too easy to press by accident (2026-12-22).
+            assert_eq!(act(Key::Backspace, NONE, mac), None);
             assert_eq!(act(Key::ArrowUp, ALT, mac), Some(Action::Parent));
         }
         assert_eq!(act(Key::ArrowUp, cmd(true), true), Some(Action::Parent));

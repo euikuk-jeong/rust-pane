@@ -26,10 +26,9 @@ pub fn version_text() -> String {
     format!("v{VERSION}")
 }
 
-/// The main window's title: name and version (`rust-pane v0.5.0`,
-/// 2026-12-21 batch 2 item 14).
+/// The main window's title: name and version (`rust-pane - v0.6.1`).
 pub fn window_title() -> String {
-    format!("{NAME} {}", version_text())
+    format!("{NAME} - {}", version_text())
 }
 
 fn icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
@@ -81,7 +80,7 @@ mod tests {
         assert!(!VERSION.is_empty());
         assert_eq!(
             window_title(),
-            format!("rust-pane v{}", env!("CARGO_PKG_VERSION"))
+            format!("rust-pane - v{}", env!("CARGO_PKG_VERSION"))
         );
     }
 
