@@ -115,23 +115,22 @@ pub fn crumbs(path: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
+/// Draws the bar in `rect` (the caller moves the cursor past the row).
 pub fn path_bar(
     ui: &mut Ui,
     id: Id,
+    rect: Rect,
     path: &Path,
     edit: Option<&mut PathEdit>,
     active: bool,
     pal: &Palette,
-) -> (Vec<PathBarEvent>, Rect) {
+) -> Vec<PathBarEvent> {
     let mut events = Vec::new();
-    let h = ui.text_style_height(&TextStyle::Body) + 8.0;
-    let rect = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), h));
     match edit {
         Some(edit) => edit_field(ui, id, rect, edit, pal, &mut events),
         None => breadcrumb(ui, id, rect, path, active, pal, &mut events),
     }
-    ui.advance_cursor_after_rect(rect);
-    (events, rect)
+    events
 }
 
 /// Text inset inside the path field.

@@ -19,6 +19,8 @@ pub enum Layer {
     PathEdit,
     /// `F2` rename field in a row (`Esc` cancels).
     Rename,
+    /// The command field (`Esc` goes back to the list).
+    CommandLine,
     QuickSearch,
     /// The list itself: `Esc` clears the selection.
     List,
@@ -30,7 +32,12 @@ impl Layer {
     pub fn widget_owned(self) -> bool {
         matches!(
             self,
-            Layer::Dialog | Layer::Menu | Layer::PathCompletions | Layer::PathEdit | Layer::Rename
+            Layer::Dialog
+                | Layer::Menu
+                | Layer::PathCompletions
+                | Layer::PathEdit
+                | Layer::Rename
+                | Layer::CommandLine
         )
     }
 }
@@ -45,6 +52,7 @@ pub struct Open {
     pub path_completions: bool,
     pub path_edit: bool,
     pub rename: bool,
+    pub command_line: bool,
     pub quick_search: bool,
 }
 
@@ -58,6 +66,7 @@ pub fn top(o: &Open) -> Layer {
         (o.path_completions, Layer::PathCompletions),
         (o.path_edit, Layer::PathEdit),
         (o.rename, Layer::Rename),
+        (o.command_line, Layer::CommandLine),
         (o.quick_search, Layer::QuickSearch),
     ]
     .into_iter()
@@ -131,6 +140,7 @@ mod tests {
             path_completions: true,
             path_edit: true,
             rename: true,
+            command_line: true,
             quick_search: true,
         };
         let mut seen = Vec::new();
@@ -145,6 +155,7 @@ mod tests {
                 Layer::PathCompletions => o.path_completions = false,
                 Layer::PathEdit => o.path_edit = false,
                 Layer::Rename => o.rename = false,
+                Layer::CommandLine => o.command_line = false,
                 Layer::QuickSearch => o.quick_search = false,
                 Layer::List => break,
             }
@@ -159,6 +170,7 @@ mod tests {
                 Layer::PathCompletions,
                 Layer::PathEdit,
                 Layer::Rename,
+                Layer::CommandLine,
                 Layer::QuickSearch,
                 Layer::List,
             ]

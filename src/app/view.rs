@@ -14,6 +14,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::command_line::{self, CommandEvent, CommandLine};
 use super::grid::{self, Steps};
 use super::icons::Icons;
 use super::pane::{LoadState, Row, TabState};
@@ -56,6 +57,7 @@ pub struct PaneOutput {
     /// `Cmd/Ctrl+wheel` over the thumbnails: multiply their size.
     pub thumbnail_zoom: Option<f32>,
     pub path_events: Vec<PathBarEvent>,
+    pub command_events: Vec<CommandEvent>,
     /// Where the path bar is (recent-paths popup opens below it).
     pub path_bar_rect: Rect,
     /// Where the list is (IME candidate window placement).
@@ -107,6 +109,7 @@ impl Default for PaneOutput {
             steps: Steps::default(),
             thumbnail_zoom: None,
             path_events: Vec::new(),
+            command_events: Vec::new(),
             path_bar_rect: Rect::NOTHING,
             list_rect: Rect::NOTHING,
             rename: None,
@@ -163,6 +166,7 @@ pub fn pane_ui(
     tab: &mut TabState,
     tabs: Option<(&[TabInfo], usize)>,
     edit: Option<&mut PathEdit>,
+    command: &mut CommandLine,
     rename: Option<&mut RenameEdit>,
     cut_names: Option<&HashSet<OsString>>,
     drives: Option<&[(PathBuf, String)]>,
@@ -236,7 +240,8 @@ pub fn pane_ui(
                     ui.spacing_mut().item_spacing.y = gap;
                     ui.set_min_size(ui.available_size());
                     body(
-                        ui, id, tab, edit, rename, cut_names, thumbs, icons, look, pal, &mut out,
+                        ui, id, tab, edit, command, rename, cut_names, thumbs, icons, look, pal,
+                        &mut out,
                     );
                 });
         });
@@ -250,13 +255,17 @@ const CARD_INSET: i8 = 2;
 /// the old 4 px around the list.
 const BODY_INSET: i8 = 2;
 
-/// Path field and the list in the current view mode.
+/// Gap between the path field and the command field.
+const PATH_GAP: f32 = 4.0;
+
+/// Path and command fields, and the list in the current view mode.
 #[allow(clippy::too_many_arguments)]
 fn body(
     ui: &mut Ui,
     id: Id,
     tab: &mut TabState,
     edit: Option<&mut PathEdit>,
+    command: &mut CommandLine,
     rename: Option<&mut RenameEdit>,
     cut_names: Option<&HashSet<OsString>>,
     thumbs: &mut Thumbs,
@@ -270,12 +279,22 @@ fn body(
         active,
         ..
     } = look;
-    let (events, rect) = path_bar::path_bar(ui, id, &tab.path, edit, active, pal);
+    let h = ui.text_style_height(&TextStyle::Body) + 8.0;
+    let row = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), h));
+    let command_width = command_line::width(row.width());
+    let rect = row.with_max_x(row.right() - command_width - PATH_GAP);
+    let events = path_bar::path_bar(ui, id, rect, &tab.path, edit, active, pal);
     if events.contains(&PathBarEvent::Activated) {
         out.interacted = true;
     }
     out.path_events = events;
     out.path_bar_rect = rect;
+    let field = row.with_min_x(row.right() - command_width);
+    out.command_events = command_line::command_field(ui, id, field, command);
+    if out.command_events.contains(&CommandEvent::Activated) {
+        out.interacted = true;
+    }
+    ui.advance_cursor_after_rect(row);
     ui.add_space(2.0);
     let body_size = TextStyle::Body.resolve(ui.style()).size;
     let items = Items {
@@ -1693,6 +1712,7 @@ mod tests {
             active: true,
             thumbnail_size: 96.0,
         };
+        let mut command = CommandLine::default();
         let mut last = PaneOutput::default();
         let mut clicked = None;
         for events in batches {
@@ -1705,6 +1725,7 @@ mod tests {
                         tab,
                         None,
                         None,
+                        &mut command,
                         None,
                         None,
                         None,

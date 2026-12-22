@@ -8,6 +8,7 @@
 mod about;
 mod buttons;
 mod clipboard;
+mod command_line;
 mod context_menu;
 mod dialogs;
 mod drop;
@@ -73,6 +74,7 @@ use crate::platform;
 use crate::platform::file_clipboard;
 use crate::platform::shell::{self, Picked, ShellTarget};
 use clipboard::FileClip;
+use command_line::{CommandEvent, CommandLine};
 use context_menu::{BgPick, Command, ContextMenu, Facts, MenuEvent, Target as MenuTarget};
 use dialogs::{
     CloseTabAsk, Confirm, ConflictOutcome, DeleteConfirm, ExternalAsk, ImportAsk, NewFolder,
@@ -158,6 +160,7 @@ pub struct RustPaneApp {
     thumbnail_size: f32,
     thumbnails_on_network: bool,
     path_edit: [Option<PathEdit>; 2],
+    command_line: [CommandLine; 2],
     path_bar_rect: [egui::Rect; 2],
     list_rect: [egui::Rect; 2],
     quick_search: QuickSearch,
@@ -349,6 +352,7 @@ impl RustPaneApp {
             thumbnail_size: s.thumbnail_size,
             thumbnails_on_network: s.thumbnails_on_network,
             path_edit: [None, None],
+            command_line: Default::default(),
             path_bar_rect: [egui::Rect::NOTHING; 2],
             list_rect: [egui::Rect::NOTHING; 2],
             quick_search: QuickSearch::default(),
@@ -1101,6 +1105,20 @@ impl RustPaneApp {
                     }
                 }
             }
+            JobResult::Cd {
+                pane,
+                from,
+                command,
+                resolved,
+            } => match resolved {
+                // Not if the pane went elsewhere meanwhile.
+                Resolved::Dir(dir) if self.panes[pane].tab().path == from => {
+                    self.go(ctx, pane, dir, None);
+                }
+                Resolved::Dir(_) => {}
+                // No such folder: the shell says why (or `cd a && b` runs).
+                _ => self.run_in_terminal(ctx, from, command),
+            },
             JobResult::Volumes { generation, list } => {
                 if generation == self.volumes_generation {
                     self.volumes = list;
@@ -1296,7 +1314,7 @@ impl RustPaneApp {
         // Another dialog or an edit field is open: a second modal there
         // could take the Enter meant for the visible one.
         let layer = layers::top(&self.open_layers(ctx));
-        if !matches!(layer, Layer::List | Layer::QuickSearch) {
+        if !matches!(layer, Layer::List | Layer::QuickSearch | Layer::CommandLine) {
             self.notice = Some(Notice {
                 text: "열린 창을 닫은 뒤 다시 끌어다 놓으세요".into(),
                 error: true,
@@ -1725,6 +1743,7 @@ impl RustPaneApp {
                 .any(|e| !e.completions.is_empty()),
             path_edit: self.path_edit.iter().any(Option::is_some),
             rename: self.rename.is_some(),
+            command_line: (0..2).any(|p| ctx.memory(|m| m.has_focus(command_field_id(p)))),
             quick_search: self.quick_search.is_active(),
         }
     }
@@ -1781,7 +1800,9 @@ impl RustPaneApp {
                     if let Some(action) = keys::action_for(*key, *physical_key, *modifiers, IS_MAC)
                     {
                         skip_text = true;
-                        if *repeat && action.once_per_press() {
+                        // A held `←/→` stops at the list's edge.
+                        if *repeat && (action.once_per_press() || self.enters_command_line(action))
+                        {
                             continue;
                         }
                         self.quick_search.end();
@@ -1820,6 +1841,65 @@ impl RustPaneApp {
                 _ => {}
             }
         }
+    }
+
+    /// Whether `action` is an `←/→` that goes to the command field.
+    fn enters_command_line(&self, action: Action) -> bool {
+        let Action::Move { to, extend } = action else {
+            return false;
+        };
+        let tab = self.panes[self.active].tab();
+        let steps = self.steps[self.active];
+        command_line::enters(to, extend, tab.cursor(), tab.row_count(), steps)
+    }
+
+    fn apply_command_event(&mut self, ctx: &egui::Context, p: usize, event: CommandEvent) {
+        let leave = |ctx: &egui::Context| {
+            ctx.memory_mut(|m| m.surrender_focus(command_field_id(p)));
+        };
+        match event {
+            CommandEvent::Run(command) => {
+                leave(ctx);
+                self.command_line[p].text.clear();
+                self.run_command(ctx, p, command);
+            }
+            CommandEvent::Leave { switch } => {
+                leave(ctx);
+                if switch {
+                    self.set_active(1 - p);
+                }
+            }
+            CommandEvent::Activated => {}
+        }
+    }
+
+    /// A command from pane `p`'s field: `cd` to a folder moves the pane,
+    /// anything else runs in a terminal in the pane's folder.
+    fn run_command(&mut self, ctx: &egui::Context, p: usize, command: String) {
+        let from = self.panes[p].tab().path.clone();
+        let Some(folder) = command_line::cd_argument(&command, IS_WINDOWS) else {
+            self.run_in_terminal(ctx, from, command);
+            return;
+        };
+        let path = path_input::expand(folder, &from, home_dir().as_deref(), env_var);
+        self.jobs.spawn(ctx, move || JobResult::Cd {
+            pane: p,
+            from,
+            command,
+            resolved: path_input::resolve(path),
+        });
+    }
+
+    /// Off the UI thread; a failure becomes a notice.
+    fn run_in_terminal(&self, ctx: &egui::Context, dir: PathBuf, command: String) {
+        let tx = self.notice_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = platform::terminal::run(&dir, &command) {
+                let _ = tx.send(format!("명령을 실행하지 못했습니다 ({e})"));
+                ctx.request_repaint();
+            }
+        });
     }
 
     fn type_search(&mut self, text: &str, now: Instant) {
@@ -1931,7 +2011,11 @@ impl RustPaneApp {
         let tab = self.panes[p].tab_mut();
         match action {
             Action::Move { to, extend } => {
-                tab.move_by(to, extend, steps);
+                if command_line::enters(to, extend, tab.cursor(), tab.row_count(), steps) {
+                    self.command_line[p].grab_focus = true;
+                } else {
+                    tab.move_by(to, extend, steps);
+                }
             }
             Action::Enter => self.enter(ctx, p),
             Action::Parent => {
@@ -2364,6 +2448,9 @@ impl RustPaneApp {
         }
         for event in out.path_events {
             self.apply_path_event(ctx, p, event);
+        }
+        for event in out.command_events {
+            self.apply_command_event(ctx, p, event);
         }
         if let Some(drive) = out.drive_clicked {
             self.go(ctx, p, drive, None);
@@ -3734,6 +3821,7 @@ impl RustPaneApp {
                 let active = p == self.active;
                 let id = egui::Id::new(("pane", p));
                 let edit = self.path_edit[p].as_mut();
+                let command = &mut self.command_line[p];
                 let rename = self.rename.as_mut().filter(|r| r.pane == p);
                 let infos = tab_infos[p].take();
                 let active_tab = self.panes[p].active;
@@ -3760,7 +3848,8 @@ impl RustPaneApp {
                             thumbnail_size,
                         };
                         view::pane_ui(
-                            ui, id, tab, tabs, edit, rename, cut, drives, thumbs, icons, look, pal,
+                            ui, id, tab, tabs, edit, command, rename, cut, drives, thumbs, icons,
+                            look, pal,
                         )
                     })
                     .inner;
@@ -3799,8 +3888,13 @@ impl RustPaneApp {
     }
 }
 
-/// Text fields that may own the keyboard: path fields, rename fields and
-/// the dialog fields.
+/// The command field of pane `p`.
+fn command_field_id(p: usize) -> egui::Id {
+    command_line::field_id(egui::Id::new(("pane", p)))
+}
+
+/// Text fields that may own the keyboard: path, command and rename fields
+/// and the dialog fields.
 fn is_text_field(id: egui::Id) -> bool {
     let pane = |p: usize| egui::Id::new(("pane", p));
     let dialog_fields = [
@@ -3808,8 +3902,11 @@ fn is_text_field(id: egui::Id) -> bool {
         dialogs::CONFIRM_FIELD,
         dialogs::NEW_FOLDER_FIELD,
     ];
-    (0..2).any(|p| id == pane(p).with("edit") || id == view::rename_field_id(pane(p)))
-        || dialog_fields.iter().any(|f| id == egui::Id::new(*f))
+    (0..2).any(|p| {
+        id == pane(p).with("edit")
+            || id == command_field_id(p)
+            || id == view::rename_field_id(pane(p))
+    }) || dialog_fields.iter().any(|f| id == egui::Id::new(*f))
 }
 
 /// `Tab` makes egui give focus to the next focusable widget (a sidebar or

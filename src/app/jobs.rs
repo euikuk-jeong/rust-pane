@@ -38,6 +38,14 @@ pub enum JobResult {
         index: usize,
         exists: bool,
     },
+    /// What the folder of a `cd` typed in `pane`'s command field (in
+    /// folder `from`) points at.
+    Cd {
+        pane: usize,
+        from: PathBuf,
+        command: String,
+        resolved: Resolved,
+    },
     /// Volumes for the sidebar and drive tabs.
     Volumes { generation: u64, list: Vec<PathBuf> },
     /// `F7` done in `pane`: the new folder's path.
