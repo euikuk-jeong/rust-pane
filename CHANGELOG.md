@@ -7,6 +7,8 @@
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-22
+
 ### 변경
 
 - `Backspace`로 상위 폴더에 가지 않습니다(실수로 눌리기 쉬움). 상위 폴더는
@@ -319,7 +321,8 @@ Windows 실기기 E2E 검증에서 찾은 문제를 고치고 화면을 다듬�
 - 앱에서 탐색기·Finder로 끌어 내보내기, 우클릭 메뉴, 탭, 미리보기는 다음
   버전에서.
 
-[Unreleased]: https://github.com/euikuk-jeong/rust-pane/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/euikuk-jeong/rust-pane/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/euikuk-jeong/rust-pane/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/euikuk-jeong/rust-pane/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/euikuk-jeong/rust-pane/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/euikuk-jeong/rust-pane/compare/v0.3.4...v0.4.0
