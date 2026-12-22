@@ -7,6 +7,8 @@
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-22
+
 ### 추가
 
 - 커서가 폴더에 있을 때 `F7` 새 폴더 창이 그 폴더 이름(전체 선택)으로
@@ -333,7 +335,8 @@ Windows 실기기 E2E 검증에서 찾은 문제를 고치고 화면을 다듬�
 - 앱에서 탐색기·Finder로 끌어 내보내기, 우클릭 메뉴, 탭, 미리보기는 다음
   버전에서.
 
-[Unreleased]: https://github.com/euikuk-jeong/rust-pane/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/euikuk-jeong/rust-pane/compare/v0.6.2...HEAD
+[0.6.2]: https://github.com/euikuk-jeong/rust-pane/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/euikuk-jeong/rust-pane/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/euikuk-jeong/rust-pane/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/euikuk-jeong/rust-pane/compare/v0.4.0...v0.5.0
