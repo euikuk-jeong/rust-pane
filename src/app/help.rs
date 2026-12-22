@@ -103,7 +103,15 @@ pub fn sections(is_mac: bool) -> Vec<Section> {
                     },
                 ),
                 (k("{C}+J"), "충돌 확인 · 작업 창"),
-                (k("끌어다 놓기"), "다른 pane으로 복사 (Shift: 이동)"),
+                (
+                    k("끌어다 놓기"),
+                    // `drop::kind`, as Explorer.
+                    if is_mac {
+                        "같은 볼륨은 이동, 다른 볼륨은 복사\n(Shift: 이동, Option: 복사)"
+                    } else {
+                        "같은 볼륨은 이동, 다른 볼륨은 복사\n(Shift: 이동, Ctrl: 복사)"
+                    },
+                ),
             ],
         },
         Section {
@@ -130,7 +138,7 @@ pub fn sections(is_mac: bool) -> Vec<Section> {
                 ),
                 (
                     k("탭 우클릭"),
-                    "복제 · 이름 바꾸기/잠금 · 잠금 · 상대 pane으로 복사 · 닫기 · 모든/중복 탭 닫기",
+                    "복제 · 이름 바꾸기/잠금 · 잠금 · 상대 pane으로 복사\n닫기 · 모든/중복 탭 닫기",
                 ),
                 (k("탭 끌기"), "탭 순서 바꾸기"),
             ],
@@ -212,6 +220,18 @@ mod tests {
     fn placeholders_are_filled() {
         for mac in [false, true] {
             assert!(all_keys(mac).iter().all(|k| !k.contains('{')));
+        }
+    }
+
+    #[test]
+    fn drag_row_names_the_copy_key() {
+        for (mac, copy_key) in [(false, "Ctrl: 복사"), (true, "Option: 복사")] {
+            let row = sections(mac)
+                .into_iter()
+                .flat_map(|s| s.rows)
+                .find(|(k, _)| k == "끌어다 놓기")
+                .unwrap();
+            assert!(row.1.contains(copy_key), "{}", row.1);
         }
     }
 
