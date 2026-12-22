@@ -17,6 +17,7 @@
 //! - Copies keep the modified time and permissions of the file (not
 //!   folder times, macOS extended attributes or ACLs).
 
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
@@ -130,6 +131,25 @@ pub struct Report {
     pub skipped: Vec<PathBuf>,
     pub failed: Vec<Failure>,
     pub cancelled: bool,
+    /// What a move took from its place, as (from, to). A folder that left
+    /// as a whole is one pair; inside it only names a clash changed have
+    /// their own. A search result list follows these ([`moved_to`]).
+    pub moved: Vec<(PathBuf, PathBuf)>,
+}
+
+/// Where `path` is after a move: under the longest source in `moved`
+/// ([`Report::moved`]) it is at or below. `None`: not moved.
+pub fn moved_to(path: &Path, moved: &HashMap<&Path, &Path>) -> Option<PathBuf> {
+    path.ancestors().find_map(|a| {
+        let to = moved.get(a)?;
+        let rest = path.strip_prefix(a).ok()?;
+        // `join("")` would add a trailing separator.
+        Some(if rest.as_os_str().is_empty() {
+            to.to_path_buf()
+        } else {
+            to.join(rest)
+        })
+    })
 }
 
 /// Copies or moves each of `sources` into folder `dest`. Never panics on
@@ -402,9 +422,11 @@ impl<'a, O: Observer> Run<'a, O> {
     /// Folder onto an existing folder: its entries go in one by one.
     fn merge(&mut self, src: &Path, dst: &Path, by_copy: bool) -> Result<Option<PathBuf>, Stop> {
         self.item_done();
+        let start = self.report.moved.len();
         self.children(src, dst, by_copy)?;
         if self.kind == Kind::Move {
             self.remove_empty_dir(src);
+            self.folder_left(start, src, dst);
         }
         Ok(Some(dst.to_path_buf()))
     }
@@ -421,6 +443,9 @@ impl<'a, O: Observer> Run<'a, O> {
         if self.kind == Kind::Move && !by_copy && self.try_rename {
             match fs::rename(src, dst) {
                 Ok(()) => {
+                    self.report
+                        .moved
+                        .push((src.to_path_buf(), dst.to_path_buf()));
                     self.item_done();
                     return Ok(Some(dst.to_path_buf()));
                 }
@@ -438,9 +463,11 @@ impl<'a, O: Observer> Run<'a, O> {
                 return Ok(None);
             }
             self.item_done();
+            let start = self.report.moved.len();
             self.children(src, dst, true)?;
             if moving {
                 self.remove_empty_dir(src);
+                self.folder_left(start, src, dst);
             }
             return Ok(Some(dst.to_path_buf()));
         }
@@ -459,8 +486,12 @@ impl<'a, O: Observer> Run<'a, O> {
             return Ok(None);
         }
         if moving {
-            if let Err(e) = remove_file_or_link(src) {
-                self.fail(src, e.into());
+            match remove_file_or_link(src) {
+                Ok(()) => self
+                    .report
+                    .moved
+                    .push((src.to_path_buf(), dst.to_path_buf())),
+                Err(e) => self.fail(src, e.into()),
             }
         }
         self.item_done();
@@ -495,6 +526,28 @@ impl<'a, O: Observer> Run<'a, O> {
                 self.fail(src, e.into());
             }
         }
+    }
+
+    /// After moving folder `src` onto `dst`: if it is gone, one pair
+    /// stands for it and for all inside that kept its name. `start` is
+    /// where its contents begin in [`Report::moved`].
+    fn folder_left(&mut self, start: usize, src: &Path, dst: &Path) {
+        let gone =
+            matches!(fs::symlink_metadata(src), Err(e) if e.kind() == io::ErrorKind::NotFound);
+        if !gone {
+            return;
+        }
+        let inside = self.report.moved.split_off(start);
+        self.report
+            .moved
+            .push((src.to_path_buf(), dst.to_path_buf()));
+        self.report
+            .moved
+            .extend(inside.into_iter().filter(|(from, to)| {
+                from.strip_prefix(src)
+                    .ok()
+                    .is_none_or(|rest| dst.join(rest) != *to)
+            }));
     }
 
     fn copy_link(&mut self, src: &Path, dst: &Path) -> bool {
@@ -1406,5 +1459,89 @@ mod tests {
         for n in names {
             assert_eq!(read(&f.dst.join(n)), n);
         }
+    }
+
+    fn pairs(r: &Report) -> Vec<(PathBuf, PathBuf)> {
+        let mut p = r.moved.clone();
+        p.sort();
+        p
+    }
+
+    /// A whole folder or file that left is one pair, by rename or by copy.
+    #[test]
+    fn move_records_where_things_went() {
+        for try_rename in [true, false] {
+            let f = fixture();
+            write(&f.src.join("a.txt"), "a");
+            write(&f.src.join("d/inner/b.txt"), "b");
+            let mut obs = Script::default();
+            let sources = [f.src.join("a.txt"), f.src.join("d")];
+            let r =
+                Run::new(Kind::Move, Policy::Ask, &mut obs, try_rename).execute(&sources, &f.dst);
+            assert_eq!(
+                pairs(&r),
+                [
+                    (f.src.join("a.txt"), f.dst.join("a.txt")),
+                    (f.src.join("d"), f.dst.join("d")),
+                ],
+                "try_rename {try_rename}"
+            );
+        }
+    }
+
+    /// Merged folders: a name changed by a clash keeps its own pair; a
+    /// folder kept by a skip is not recorded, what left it is.
+    #[test]
+    fn move_records_renames_and_partial_folders() {
+        let f = fixture();
+        write(&f.src.join("d/same.txt"), "new");
+        write(&f.src.join("d/other.txt"), "o");
+        write(&f.dst.join("d/same.txt"), "old");
+        let mut obs = Script::default();
+        let sources = [f.src.join("d")];
+        let r = Run::new(Kind::Move, Policy::Rename, &mut obs, true).execute(&sources, &f.dst);
+        assert_eq!(
+            pairs(&r),
+            [
+                (f.src.join("d"), f.dst.join("d")),
+                (f.src.join("d/same.txt"), f.dst.join("d/same (2).txt")),
+            ]
+        );
+        let map: HashMap<&Path, &Path> = r
+            .moved
+            .iter()
+            .map(|(a, b)| (a.as_path(), b.as_path()))
+            .collect();
+        assert_eq!(
+            moved_to(&f.src.join("d/same.txt"), &map),
+            Some(f.dst.join("d/same (2).txt"))
+        );
+        assert_eq!(
+            moved_to(&f.src.join("d/other.txt"), &map),
+            Some(f.dst.join("d/other.txt"))
+        );
+        assert_eq!(moved_to(&f.src.join("d"), &map), Some(f.dst.join("d")));
+        assert_eq!(moved_to(&f.src.join("dd"), &map), None);
+
+        let f = fixture();
+        write(&f.src.join("d/same.txt"), "new");
+        write(&f.src.join("d/other.txt"), "o");
+        write(&f.dst.join("d/same.txt"), "old");
+        let sources = [f.src.join("d")];
+        let r = Run::new(Kind::Move, Policy::Skip, &mut obs, true).execute(&sources, &f.dst);
+        assert_eq!(
+            pairs(&r),
+            [(f.src.join("d/other.txt"), f.dst.join("d/other.txt"))]
+        );
+    }
+
+    #[test]
+    fn copy_records_no_moves() {
+        let f = fixture();
+        write(&f.src.join("a.txt"), "a");
+        let mut obs = Script::default();
+        let r = Run::new(Kind::Copy, Policy::Ask, &mut obs, true)
+            .execute(&[f.src.join("a.txt")], &f.dst);
+        assert!(r.moved.is_empty());
     }
 }

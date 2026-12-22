@@ -19,6 +19,7 @@ use crate::filesystem::listing::{Entry, Listing};
 use crate::filesystem::matcher::{self, PatternSet};
 use crate::filesystem::multi_rename;
 use crate::filesystem::name;
+use crate::filesystem::ops::transfer::moved_to;
 use crate::filesystem::sort::{self, SortKey, SortOrder};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,11 +279,24 @@ impl TabState {
                     focus = None;
                     self.folder_sizes.clear();
                 }
+                // A result list keeps its rows where they are: a moved
+                // file changes its path, not its place (2026-12-22).
+                let places: HashMap<OsString, usize> = if self.is_results() {
+                    let names = self.entries.iter().map(|e| e.name.clone());
+                    names.zip(0..).collect()
+                } else {
+                    HashMap::new()
+                };
                 self.path = listing.path;
                 self.entries = listing.entries;
                 self.skipped = listing.skipped;
                 self.attach_folder_sizes();
-                sort::sort_entries(&mut self.entries, self.sort);
+                if places.is_empty() {
+                    sort::sort_entries(&mut self.entries, self.sort);
+                } else {
+                    self.entries
+                        .sort_by_key(|e| places.get(&e.name).copied().unwrap_or(usize::MAX));
+                }
                 self.load = LoadState::Ready;
                 self.rebuild(show_hidden, focus);
             }
@@ -299,6 +313,50 @@ impl TabState {
             }
         }
         true
+    }
+
+    /// A result list follows what a move took elsewhere: entries at or
+    /// under a moved source ([`moved_to`]) get their new path as their
+    /// name ([`name_under`]) and keep their row. Other tabs do nothing.
+    pub fn follow_moves(&mut self, moved: &HashMap<&Path, &Path>) {
+        if !self.is_results() || moved.is_empty() {
+            return;
+        }
+        let root = self.path.clone();
+        let renames: HashMap<OsString, OsString> = self
+            .result_names
+            .iter()
+            .filter_map(|n| {
+                let to = moved_to(&root.join(n), moved)?;
+                Some((n.clone(), name_under(&root, &to)))
+            })
+            .collect();
+        if renames.is_empty() {
+            return;
+        }
+        // A file the move wrote over is gone: its name now means the
+        // moved one, so one row stays for it.
+        let taken: HashSet<&OsString> = renames.values().collect();
+        let stays = |n: &OsString| renames.contains_key(n) || !taken.contains(n);
+        let renamed = |n: OsString| renames.get(&n).cloned().unwrap_or(n);
+        let focus = self.cursor_name().filter(stays).map(renamed);
+        self.entries.retain(|e| stays(&e.name));
+        for e in &mut self.entries {
+            e.name = renamed(std::mem::take(&mut e.name));
+        }
+        self.result_names.retain(stays);
+        for n in &mut self.result_names {
+            *n = renamed(std::mem::take(n));
+        }
+        self.selection = self.selection.drain().filter(stays).map(renamed).collect();
+        self.folder_sizes = self
+            .folder_sizes
+            .drain()
+            .filter(|(n, _)| stays(n))
+            .map(|(n, size)| (renamed(n), size))
+            .collect();
+        self.focus_after_load = self.focus_after_load.take().map(renamed);
+        self.rebuild(true, focus);
     }
 
     pub fn set_sort(&mut self, order: SortOrder, show_hidden: bool) {
@@ -769,10 +827,13 @@ impl TabState {
             .collect()
     }
 
-    pub fn deselect(&mut self, names: &[OsString]) {
-        for n in names {
-            self.selection.remove(n);
-        }
+    /// Deselects the entries at or under `paths` (in a result list also
+    /// those inside a folder among them).
+    pub fn deselect_under(&mut self, paths: &[PathBuf]) {
+        let done: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        let root = &self.path;
+        self.selection
+            .retain(|n| !root.join(n).ancestors().any(|a| done.contains(a)));
     }
 
     pub fn cursor_name(&self) -> Option<OsString> {
@@ -864,6 +925,15 @@ fn outermost(names: Vec<OsString>) -> Vec<OsString> {
         .zip(inside)
         .filter_map(|(n, inside)| (!inside).then_some(n))
         .collect()
+}
+
+/// How a result list with search root `root` names `path`: the path from
+/// the root, or the whole path outside it (which `root.join` keeps).
+pub fn name_under(root: &Path, path: &Path) -> OsString {
+    match path.strip_prefix(root) {
+        Ok(rest) if !rest.as_os_str().is_empty() => rest.as_os_str().to_owned(),
+        _ => path.as_os_str().to_owned(),
+    }
 }
 
 /// A file name two of `sources` end in: copied or moved into one folder
@@ -1518,8 +1588,74 @@ mod tests {
         tab.set_cursor(1);
         tab.toggle_cursor();
         assert_eq!(tab.operation_names(), names(&["docs", "b.txt"]));
-        tab.deselect(&names(&["docs"]));
+        tab.deselect_under(&["/home/u/docs".into()]);
         assert_eq!(tab.operation_names(), names(&["b.txt"]));
+    }
+
+    fn rows_as_paths(tab: &TabState) -> Vec<PathBuf> {
+        row_names(tab).into_iter().map(PathBuf::from).collect()
+    }
+
+    /// A result list follows moved files: the new path as the name (the
+    /// whole path outside the search root), same row, cursor, selection.
+    /// Paths are compared as paths: `\` and `/` on Windows.
+    #[test]
+    fn result_list_follows_moves() {
+        let mut tab = TabState::new("/w".into());
+        let found = vec![
+            entry("a.txt", EntryKind::File, false, 1),
+            entry("b.txt", EntryKind::File, false, 2),
+            entry("d", EntryKind::Dir, false, 0),
+            entry("d/c.txt", EntryKind::File, false, 3),
+        ];
+        tab.show_results("/w".into(), found, "x".into(), 1, false);
+        tab.set_cursor(2);
+        tab.toggle_cursor();
+        let moved = HashMap::from([
+            (Path::new("/w/a.txt"), Path::new("/w/z/a.txt")),
+            (Path::new("/w/d"), Path::new("/x/d")),
+        ]);
+        tab.follow_moves(&moved);
+        let after = ["..", "/x/d", "z/a.txt", "b.txt", "/x/d/c.txt"].map(PathBuf::from);
+        assert_eq!(rows_as_paths(&tab), after);
+        assert_eq!(cursor_name(&tab), "z/a.txt");
+        assert_eq!(tab.operation_names(), names(&["z/a.txt"]));
+        // The listing after the job keeps the rows where they are.
+        tab.refresh(2);
+        let mut listed: Vec<Entry> = (1..tab.row_count())
+            .map(|r| match tab.row(r) {
+                Some(Row::Entry(e)) => e.clone(),
+                _ => unreachable!("rows after `..` are entries"),
+            })
+            .collect();
+        listed.reverse();
+        assert!(tab.apply(2, listing("/w", listed), false));
+        assert_eq!(rows_as_paths(&tab), after);
+        assert_eq!(cursor_name(&tab), "z/a.txt");
+    }
+
+    /// Moved over another row's file: one row for that path. A folder tab
+    /// has nothing to follow.
+    #[test]
+    fn follow_moves_over_a_row_and_in_folders() {
+        let moved = HashMap::from([(Path::new("/w/a.txt"), Path::new("/w/z/a.txt"))]);
+        let mut tab = TabState::new("/w".into());
+        let found = vec![
+            entry("a.txt", EntryKind::File, false, 1),
+            entry("z/a.txt", EntryKind::File, false, 2),
+        ];
+        tab.show_results("/w".into(), found, "a".into(), 1, false);
+        tab.follow_moves(&moved);
+        assert_eq!(row_names(&tab), ["..", "z/a.txt"]);
+        assert_eq!(tab.result_names(), names(&["z/a.txt"]));
+
+        let mut folder = loaded(false);
+        let before = row_names(&folder);
+        folder.follow_moves(&HashMap::from([(
+            Path::new("/home/u/a.txt"),
+            Path::new("/t/a.txt"),
+        )]));
+        assert_eq!(row_names(&folder), before);
     }
 
     /// Rows: `..`, docs, a.txt, b.txt. Selection: docs, b.txt.

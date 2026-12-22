@@ -45,7 +45,7 @@ mod view;
 
 pub use about::window_title;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -961,22 +961,32 @@ impl RustPaneApp {
         if let (Some(stamp), Some(report)) = (&task.stamp, &task.report) {
             let tab = self.panes[stamp.pane].tab_by_id_mut(stamp.tab);
             if let Some(tab) = tab.filter(|t| t.path == stamp.path && t.moves() == stamp.moves) {
-                let done: Vec<OsString> = report
-                    .done
-                    .iter()
-                    // As the list names them: a search result list by the
-                    // path from its root.
-                    .filter_map(|p| p.strip_prefix(&stamp.path).ok())
-                    .map(|rel| rel.as_os_str().to_os_string())
-                    .collect();
-                tab.deselect(&done);
-                if task.kind.removes_sources() {
+                tab.deselect_under(&report.done);
+                // A result list keeps moved rows (under their new path).
+                let stays = tab.is_results() && !report.moved.is_empty();
+                if task.kind.removes_sources() && !stays {
                     // Moved-out and deleted rows vanish: the cursor goes
                     // to the next row that stays.
-                    let gone: HashSet<OsString> = done.into_iter().collect();
+                    let gone: HashSet<OsString> = report
+                        .done
+                        .iter()
+                        // As the list names them: a search result list by
+                        // the path from its root.
+                        .map(|p| pane::name_under(&stamp.path, p))
+                        .collect();
                     let focus = tab.focus_after_removal(&gone);
                     tab.set_focus_after_load(focus);
                 }
+            }
+        }
+        if let Some(report) = &task.report {
+            let moved: HashMap<&Path, &Path> = report
+                .moved
+                .iter()
+                .map(|(from, to)| (from.as_path(), to.as_path()))
+                .collect();
+            for tab in self.panes.iter_mut().flat_map(|p| p.tabs.iter_mut()) {
+                tab.follow_moves(&moved);
             }
         }
         let offer = task.trash_failures();
