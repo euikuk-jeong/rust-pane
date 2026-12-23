@@ -62,6 +62,11 @@ pub struct RenameWindow {
     viewport: egui::ViewportId,
 }
 
+/// The window opens at this size.
+const FIRST_SIZE: [f32; 2] = [860.0, 640.0];
+/// It can be made this small.
+const MIN_SIZE: [f32; 2] = [560.0, 360.0];
+
 impl RenameWindow {
     pub fn new(dir: PathBuf, items: Vec<Item>, existing: Existing, rules: Rules) -> Self {
         Self {
@@ -132,8 +137,8 @@ impl RenameWindow {
         let title = format!("이름 여러 개 바꾸기 — {}", self.place());
         let builder = egui::ViewportBuilder::default()
             .with_title(&title)
-            .with_inner_size([860.0, 640.0])
-            .with_min_inner_size([560.0, 360.0]);
+            .with_inner_size(FIRST_SIZE)
+            .with_min_inner_size(MIN_SIZE);
         let mut event = None;
         ctx.show_viewport_immediate(self.viewport, builder, |ctx, class| {
             if class == egui::ViewportClass::Embedded {
@@ -192,7 +197,7 @@ impl RenameWindow {
 
     fn presets_row(&mut self, ui: &mut egui::Ui, presets: &[RenamePreset]) -> Option<Event> {
         let mut event = None;
-        ui.horizontal(|ui| {
+        wrapped(ui, |ui| {
             ui.label("프리셋");
             egui::ComboBox::from_id_salt("multi-rename-preset")
                 .selected_text("불러오기…")
@@ -230,68 +235,44 @@ impl RenameWindow {
 
     fn rule_fields(&mut self, ui: &mut egui::Ui) {
         let r = &mut self.rules;
-        egui::Grid::new("multi-rename-rules")
-            .num_columns(2)
-            .spacing([10.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("이름 마스크");
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut r.name_mask).desired_width(260.0));
-                    for (label, token) in [
-                        ("[N]", "[N]"),
-                        ("[C]", "[C]"),
-                        ("[P]", "[P]"),
-                        ("[Y]-[M]-[D]", "[Y]-[M]-[D]"),
-                    ] {
-                        if ui.small_button(label).clicked() {
-                            r.name_mask.push_str(token);
+        rule_row(ui, "이름 마스크", |ui| {
+            ui.add(egui::TextEdit::singleline(&mut r.name_mask).desired_width(260.0));
+            for token in ["[N]", "[C]", "[P]", "[Y]-[M]-[D]"] {
+                if ui.small_button(token).clicked() {
+                    r.name_mask.push_str(token);
+                }
+            }
+            labeled_field(ui, "확장자", &mut r.ext_mask, 80.0);
+        })
+        .on_hover_text(MASK_HELP);
+        rule_row(ui, "찾기", |ui| {
+            ui.add(egui::TextEdit::singleline(&mut r.search).desired_width(200.0));
+            labeled_field(ui, "바꾸기", &mut r.replace, 200.0);
+            ui.checkbox(&mut r.regex, "정규식");
+            ui.checkbox(&mut r.case_sensitive, "대소문자 구분");
+        });
+        rule_row(ui, "대소문자", |ui| {
+            case_combo(ui, "multi-rename-name-case", "이름", &mut r.name_case);
+            case_combo(ui, "multi-rename-ext-case", "확장자", &mut r.ext_case);
+        });
+        rule_row(ui, "번호 [C]", |ui| {
+            ui.label("시작");
+            ui.add(egui::DragValue::new(&mut r.counter.start).range(0..=999_999_999));
+            ui.label("증가");
+            ui.add(egui::DragValue::new(&mut r.counter.step).range(0..=1_000_000));
+            ui.label("자릿수");
+            ui.add(
+                egui::DragValue::new(&mut r.counter.digits)
+                    .range(0..=12)
+                    .custom_formatter(|v, _| {
+                        if v == 0.0 {
+                            "자동".into()
+                        } else {
+                            format!("{v}")
                         }
-                    }
-                    ui.label("확장자");
-                    ui.add(egui::TextEdit::singleline(&mut r.ext_mask).desired_width(80.0));
-                })
-                .response
-                .on_hover_text(MASK_HELP);
-                ui.end_row();
-
-                ui.label("찾기");
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut r.search).desired_width(200.0));
-                    ui.label("바꾸기");
-                    ui.add(egui::TextEdit::singleline(&mut r.replace).desired_width(200.0));
-                    ui.checkbox(&mut r.regex, "정규식");
-                    ui.checkbox(&mut r.case_sensitive, "대소문자 구분");
-                });
-                ui.end_row();
-
-                ui.label("대소문자");
-                ui.horizontal(|ui| {
-                    case_combo(ui, "multi-rename-name-case", "이름", &mut r.name_case);
-                    case_combo(ui, "multi-rename-ext-case", "확장자", &mut r.ext_case);
-                });
-                ui.end_row();
-
-                ui.label("번호 [C]");
-                ui.horizontal(|ui| {
-                    ui.label("시작");
-                    ui.add(egui::DragValue::new(&mut r.counter.start).range(0..=999_999_999));
-                    ui.label("증가");
-                    ui.add(egui::DragValue::new(&mut r.counter.step).range(0..=1_000_000));
-                    ui.label("자릿수");
-                    ui.add(
-                        egui::DragValue::new(&mut r.counter.digits)
-                            .range(0..=12)
-                            .custom_formatter(|v, _| {
-                                if v == 0.0 {
-                                    "자동".into()
-                                } else {
-                                    format!("{v}")
-                                }
-                            }),
-                    );
-                });
-                ui.end_row();
-            });
+                    }),
+            );
+        });
     }
 
     fn bottom_bar(
@@ -347,7 +328,6 @@ impl RenameWindow {
             }
         };
         ui.horizontal(|ui| {
-            ui.colored_label(color, summary);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if buttons::button(ui, "닫기", buttons::Kind::Secondary, pal).clicked() {
                     self.close = true;
@@ -379,6 +359,12 @@ impl RenameWindow {
                         event = Some(Event::Undo);
                     }
                 }
+                // Last: a long message is cut (whole on hover), never the
+                // buttons.
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let text = egui::RichText::new(summary).color(color);
+                    ui.add(egui::Label::new(text).truncate());
+                });
             });
         });
         ui.add_space(4.0);
@@ -467,6 +453,60 @@ impl RenameWindow {
 const MASK_HELP: &str = "[N] 이름  [N2-5] 2~5번째 글자  [N3-] 3번째부터\n\
 [E] 확장자  [C] 번호  [P] 상위 폴더 이름\n\
 [Y] [M] [D] [h] [m] [s] 수정 시각  [[ 는 '[' 글자";
+
+/// A row whose widgets go on in the next line where the window is narrow.
+/// Without it the row widens the window's content, and the table and the
+/// buttons below it end up outside.
+fn wrapped(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) -> egui::Response {
+    ui.horizontal_wrapped(|ui| {
+        // A label or button moves as a whole.
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        add(ui);
+    })
+    .response
+}
+
+/// A rule: its name, then its widgets in a [`wrapped`] row beside it. Not
+/// an `egui::Grid`: that centers a cell by the row height of the frame
+/// before, and a cell of two lines ran into the next row (Windows E2E,
+/// PR #80 N2).
+fn rule_row(ui: &mut egui::Ui, name: &str, add: impl FnOnce(&mut egui::Ui)) -> egui::Response {
+    let names = ["이름 마스크", "찾기", "대소문자", "번호 [C]"];
+    let width = names
+        .map(|n| text_width(ui, n))
+        .into_iter()
+        .fold(0.0, f32::max);
+    ui.horizontal_top(|ui| {
+        let size = Vec2::new(width, ui.spacing().interact_size.y);
+        let layout = egui::Layout::left_to_right(egui::Align::Center);
+        ui.allocate_ui_with_layout(size, layout, |ui| {
+            ui.set_min_size(size);
+            ui.label(name);
+        });
+        wrapped(ui, add)
+    })
+    .inner
+}
+
+fn text_width(ui: &egui::Ui, text: &str) -> f32 {
+    let font = TextStyle::Body.resolve(ui.style());
+    let layout =
+        |f: &egui::text::Fonts| f.layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER);
+    ui.fonts(layout).size().x
+}
+
+/// A label and its field as one piece: in a [`wrapped`] row they go to the
+/// next line together (a field alone would shrink instead).
+fn labeled_field(ui: &mut egui::Ui, label: &str, text: &mut String, width: f32) {
+    // Inner margins of the field: 4 on each side.
+    let needed = text_width(ui, label) + ui.spacing().item_spacing.x + width + 8.0;
+    let size = Vec2::new(needed, ui.spacing().interact_size.y);
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    ui.allocate_ui_with_layout(size, layout, |ui| {
+        ui.label(label);
+        ui.add(egui::TextEdit::singleline(text).desired_width(width));
+    });
+}
 
 fn case_combo(ui: &mut egui::Ui, id: &str, label: &str, case: &mut Case) {
     ui.label(label);
@@ -575,6 +615,113 @@ mod tests {
             frame(Some(at));
         }
         assert!(frame(Some(at)).iter().any(|(t, _)| *t == full), "tooltip");
+    }
+
+    /// The narrowest window the OS allows still shows everything: rule rows
+    /// wrap, the table and the buttons keep to the width (Windows
+    /// E2E, PR #79).
+    #[test]
+    fn every_control_is_shown_at_the_narrowest_and_the_first_size() {
+        let mask = |name_mask: String| Rules {
+            name_mask,
+            ..Rules::default()
+        };
+        let problem = mask("same".into());
+        let broken = mask("[이상한 마스크".repeat(8));
+        for (size, rules, phase) in [
+            (MIN_SIZE, Rules::default(), Phase::Edit),
+            (MIN_SIZE, problem, Phase::Edit),
+            (MIN_SIZE, broken, Phase::Edit),
+            (MIN_SIZE, Rules::default(), Phase::Running),
+            (FIRST_SIZE, Rules::default(), Phase::Edit),
+        ] {
+            let ctx = egui::Context::default();
+            super::super::theme::install_style(&ctx);
+            let pal = Palette::for_visuals(&ctx.style().visuals);
+            let mut w = window(&["a.txt", "b.txt"]);
+            w.rules = rules;
+            w.phase = phase;
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, size.into());
+            let mut texts = Vec::new();
+            let mut boxes: Vec<Rect> = Vec::new();
+            for _ in 0..4 {
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        w.body(ui, &pal, &[], Some(1234));
+                    });
+                });
+                let shown = out.shapes.iter().filter_map(|s| match &s.shape {
+                    // An empty field has no rect.
+                    egui::Shape::Text(t) if !t.galley.text().is_empty() => {
+                        let rect = t.visual_bounding_rect();
+                        Some((t.galley.text().to_string(), rect, s.clip_rect))
+                    }
+                    _ => None,
+                });
+                texts = shown.collect();
+                // Fields, buttons and lists: what has its own background.
+                let painted = out.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) => Some(r.rect.intersect(s.clip_rect)),
+                    _ => None,
+                });
+                boxes = painted
+                    .filter(|r| (12.0..40.0).contains(&r.height()))
+                    .collect();
+            }
+            let find = |label: &str| {
+                let found = texts.iter().find(|(t, ..)| t == label);
+                found.unwrap_or_else(|| panic!("no {label}"))
+            };
+            let run = if w.phase == Phase::Edit {
+                "실행"
+            } else {
+                "실행 중…"
+            };
+            let undo = "마지막 변경 되돌리기 (1234개)";
+            for label in [
+                "닫기",
+                run,
+                undo,
+                "상태",
+                "바꾸기",
+                "대소문자 구분",
+                "확장자",
+                "자릿수",
+            ] {
+                let (_, rect, clip) = find(label);
+                assert!(
+                    screen.intersect(*clip).contains_rect(*rect),
+                    "{label} is cut"
+                );
+            }
+            // Wide enough: one line per row, as before.
+            let line = |label: &str| find(label).1.center().y;
+            let same_line = (line("찾기") - line("대소문자 구분")).abs() < 3.0;
+            assert_eq!(same_line, size == FIRST_SIZE);
+            let off = (line("바꾸기") - line("대소문자 구분")).abs();
+            assert!(off < 1.5, "labels of one line are {off} apart");
+            assert!(boxes.len() > 12, "fields, lists, buttons: {boxes:?}");
+            for (i, a) in boxes.iter().enumerate() {
+                for b in &boxes[i + 1..] {
+                    // One widget may paint its background twice.
+                    let one = a.expand(1.5).contains_rect(*b) || b.expand(1.5).contains_rect(*a);
+                    let both = a.shrink(0.5).intersect(b.shrink(0.5));
+                    assert!(one || !both.is_positive(), "{a:?} is over {b:?}");
+                }
+            }
+            // Long text in a field goes on unseen outside its clip.
+            let seen = |i: usize| texts[i].1.intersect(texts[i].2).shrink(1.0);
+            for (i, (a, ..)) in texts.iter().enumerate() {
+                for (j, (b, ..)) in texts.iter().enumerate().skip(i + 1) {
+                    let both = seen(i).intersect(seen(j));
+                    assert!(!both.is_positive(), "{a:?} is over {b:?}");
+                }
+            }
+        }
     }
 
     #[test]
