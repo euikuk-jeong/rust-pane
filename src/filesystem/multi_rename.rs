@@ -13,7 +13,7 @@
 //! Order: masks, then search/replace on the whole new name, then letter
 //! case of name and extension. Text is NFC (macOS hands out NFD Hangul).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
@@ -119,6 +119,8 @@ impl Default for Counter {
 /// One file or folder to rename, in list order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
+    /// The folder it is in: items of a search result list differ in it.
+    pub folder: PathBuf,
     pub name: OsString,
     pub is_dir: bool,
     pub modified: Option<SystemTime>,
@@ -170,38 +172,51 @@ impl Status {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Planned {
+    pub folder: PathBuf,
     pub old: OsString,
     /// `None` when the old name is not text.
     pub new: Option<String>,
     pub status: Status,
 }
 
-/// New names for `items` (in list order) in a folder named `parent`.
-/// `existing`: [`name::compare_key`] of every name in the folder, hidden
-/// ones included.
-pub fn plan(
-    items: &[Item],
-    parent: &OsStr,
-    rules: &Rules,
-    existing: &HashSet<String>,
-) -> Result<Vec<Planned>, RuleError> {
+/// Every name in each folder, hidden ones included, as
+/// [`name::compare_key`].
+pub type Existing = HashMap<PathBuf, HashSet<String>>;
+
+/// Reads the names in the folders of `items`. A folder that cannot be read
+/// has none here: the rename itself never overwrites.
+pub fn read_existing(items: &[Item]) -> Existing {
+    let mut existing = Existing::new();
+    for item in items {
+        if !existing.contains_key(&item.folder) {
+            let entries = fs::read_dir(&item.folder).into_iter().flatten().flatten();
+            let names = entries.map(|e| name::compare_key(&e.file_name())).collect();
+            existing.insert(item.folder.clone(), names);
+        }
+    }
+    existing
+}
+
+/// New names for `items`, numbered in list order. Names clash only within
+/// one folder.
+pub fn plan(items: &[Item], rules: &Rules, existing: &Existing) -> Result<Vec<Planned>, RuleError> {
     let compiled = Compiled::new(rules, items.len())?;
     // `[P]` goes into real names: no lossy text, only a name that is text.
-    let parent = match parent.to_str() {
-        Some(p) => p.nfc().collect(),
-        None if compiled.uses_parent() => {
-            return Err(RuleError::NameMask(
-                "상위 폴더 이름을 텍스트로 읽을 수 없어 [P]를 쓸 수 없습니다".into(),
-            ));
-        }
-        None => String::new(),
+    let parent_of = |item: &Item| match item.folder.file_name().unwrap_or_default().to_str() {
+        Some(p) => Ok(p.nfc().collect::<String>()),
+        None if compiled.uses_parent() => Err(RuleError::NameMask(
+            "상위 폴더 이름을 텍스트로 읽을 수 없어 [P]를 쓸 수 없습니다".into(),
+        )),
+        None => Ok(String::new()),
     };
+    let parents: Vec<String> = items.iter().map(parent_of).collect::<Result<_, _>>()?;
     let mut planned: Vec<Planned> = items
         .iter()
         .enumerate()
         .map(|(i, item)| {
-            let Some(new) = compiled.new_name(item, i, &parent) else {
+            let Some(new) = compiled.new_name(item, i, &parents[i]) else {
                 return Planned {
+                    folder: item.folder.clone(),
                     old: item.name.clone(),
                     new: None,
                     status: Status::NotText,
@@ -216,6 +231,7 @@ pub fn plan(
                 Status::Rename
             };
             Planned {
+                folder: item.folder.clone(),
                 old: item.name.clone(),
                 new: Some(new),
                 status,
@@ -224,28 +240,28 @@ pub fn plan(
         .collect();
 
     // Names that stay or are taken: two of them alike is a duplicate.
-    let mut counts: HashMap<String, usize> = HashMap::new();
+    let place = |p: &Planned, n: &OsStr| (p.folder.clone(), name::compare_key(n));
+    let mut counts: HashMap<(PathBuf, String), usize> = HashMap::new();
     for p in &planned {
         if let (Status::Rename | Status::Unchanged, Some(new)) = (&p.status, &p.new) {
-            *counts
-                .entry(name::compare_key(OsStr::new(new)))
-                .or_default() += 1;
+            *counts.entry(place(p, OsStr::new(new))).or_default() += 1;
         }
     }
     // Names freed by this run: taking one is fine (done in two steps).
-    let moving: HashSet<String> = planned
+    let moving: HashSet<(PathBuf, String)> = planned
         .iter()
         .filter(|p| p.status == Status::Rename)
-        .map(|p| name::compare_key(&p.old))
+        .map(|p| place(p, &p.old))
         .collect();
     for p in &mut planned {
         let (Status::Rename, Some(new)) = (&p.status, &p.new) else {
             continue;
         };
-        let key = name::compare_key(OsStr::new(new));
+        let key = place(p, OsStr::new(new));
+        let taken = existing.get(&key.0).is_some_and(|n| n.contains(&key.1));
         if counts.get(&key).is_some_and(|&n| n > 1) {
             p.status = Status::Duplicate;
-        } else if existing.contains(&key) && !moving.contains(&key) {
+        } else if taken && !moving.contains(&key) {
             p.status = Status::Exists;
         }
     }
@@ -257,12 +273,12 @@ pub fn runnable(planned: &[Planned]) -> bool {
     planned.iter().any(|p| p.status == Status::Rename) && !planned.iter().any(|p| p.status.blocks())
 }
 
-/// The (old, new) pairs to hand to [`execute`].
-pub fn renames(planned: &[Planned]) -> Vec<(OsString, OsString)> {
+/// What to hand to [`execute`]: (path now, new name).
+pub fn renames(planned: &[Planned]) -> Vec<(PathBuf, OsString)> {
     planned
         .iter()
         .filter(|p| p.status == Status::Rename)
-        .filter_map(|p| Some((p.old.clone(), OsString::from(p.new.as_ref()?))))
+        .filter_map(|p| Some((p.folder.join(&p.old), OsString::from(p.new.as_ref()?))))
         .collect()
 }
 
@@ -606,24 +622,21 @@ pub fn renamed(steps: &[Step]) -> usize {
     steps.iter().filter(|s| !is_temp(&s.to)).count()
 }
 
-/// Old name → new name of each item `steps` renamed.
-pub fn final_names(steps: &[Step]) -> HashMap<OsString, OsString> {
-    let mut origin_of_temp: HashMap<PathBuf, OsString> = HashMap::new();
-    let mut names = HashMap::new();
+/// Old path → new path of each item `steps` renamed.
+pub fn final_paths(steps: &[Step]) -> HashMap<PathBuf, PathBuf> {
+    let mut origin_of_temp: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let mut paths = HashMap::new();
     for s in steps {
-        let (Some(from), Some(to)) = (s.from.file_name(), s.to.file_name()) else {
-            continue;
-        };
         let origin = origin_of_temp
             .remove(&s.from)
-            .unwrap_or_else(|| from.to_os_string());
+            .unwrap_or_else(|| s.from.clone());
         if is_temp(&s.to) {
             origin_of_temp.insert(s.to.clone(), origin);
         } else {
-            names.insert(origin, to.to_os_string());
+            paths.insert(origin, s.to.clone());
         }
     }
-    names
+    paths
 }
 
 /// Start of the temporary names of the two-step renames.
@@ -635,12 +648,38 @@ fn is_temp(path: &Path) -> bool {
         .is_some_and(|n| n.starts_with(TEMP_PREFIX))
 }
 
-/// Renames in `dir`, never overwriting. A new name that an item of the
+/// Renames each (path, new name) in its folder, one folder after the
+/// other, never overwriting. Stops at the first failure: the rest stays;
+/// [`undo`] the steps to take the whole run back.
+pub fn execute(renames: &[(PathBuf, OsString)]) -> Run {
+    let mut folders: Vec<(&Path, Vec<(OsString, OsString)>)> = Vec::new();
+    for (path, new) in renames {
+        let (Some(dir), Some(old)) = (path.parent(), path.file_name()) else {
+            continue;
+        };
+        let pair = (old.to_os_string(), new.clone());
+        match folders.iter_mut().find(|(d, _)| *d == dir) {
+            Some((_, pairs)) => pairs.push(pair),
+            None => folders.push((dir, vec![pair])),
+        }
+    }
+    let mut run = Run::default();
+    for (dir, pairs) in folders {
+        let one = execute_in(dir, &pairs);
+        run.steps.extend(one.steps);
+        run.failed = one.failed;
+        if run.failed.is_some() {
+            break;
+        }
+    }
+    run
+}
+
+/// Renames in `dir`. A new name that an item of the
 /// run still holds (swaps, a change of letter case only) goes through a
-/// temporary name first. Stops at the first failure: items still under a
-/// temporary name get their old name back, the rest stays; [`undo`] the
-/// steps to take the whole run back.
-pub fn execute(dir: &Path, renames: &[(OsString, OsString)]) -> Run {
+/// temporary name first. After a failure items still under a temporary
+/// name get their old name back.
+fn execute_in(dir: &Path, renames: &[(OsString, OsString)]) -> Run {
     let mut run = execute_steps(dir, renames);
     if run.failed.is_some() {
         restore_temps(&mut run);
@@ -746,11 +785,13 @@ pub struct Undone {
     /// Items left as they are: the file under the new name is gone or
     /// another one, the old name was taken since, or the undo stopped.
     pub failed: Vec<(PathBuf, OpError)>,
+    /// Path before the undo → restored path.
+    pub moved: HashMap<PathBuf, PathBuf>,
 }
 
 /// Takes `steps` back: each item from where it is now to its old name, as
-/// one more run (swaps through temporary names, never overwriting). Items
-/// changed since are skipped.
+/// one more run per folder (swaps through temporary names, never
+/// overwriting). Items changed since are skipped.
 pub fn undo(steps: &[Step]) -> Undone {
     let mut done = Undone::default();
     // Where each item is now (last step's `to`): its old name and stamp.
@@ -762,17 +803,20 @@ pub fn undo(steps: &[Step]) -> Undone {
         };
         now.insert(s.to.clone(), (origin, s.stamp.clone()));
     }
-    let mut items: Vec<(PathBuf, OsString, Option<Stamp>)> =
-        now.into_iter().map(|(p, (o, s))| (p, o, s)).collect();
-    items.sort_by(|a, b| a.0.cmp(&b.0));
-    let Some(dir) = items
-        .first()
-        .and_then(|(p, ..)| p.parent())
-        .map(Path::to_path_buf)
-    else {
-        return done;
-    };
+    let mut folders: BTreeMap<PathBuf, Vec<(PathBuf, OsString, Option<Stamp>)>> = BTreeMap::new();
+    for (path, (origin, stamp)) in now {
+        let dir = path.parent().unwrap_or(Path::new("")).to_path_buf();
+        folders.entry(dir).or_default().push((path, origin, stamp));
+    }
+    for (dir, mut items) in folders {
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        undo_in(&dir, items, &mut done);
+    }
+    done
+}
 
+/// [`undo`] in one folder: (path now, old name, stamp) of each item.
+fn undo_in(dir: &Path, items: Vec<(PathBuf, OsString, Option<Stamp>)>, done: &mut Undone) {
     // The file under the new name must still be the renamed one.
     let mut back = Vec::new();
     for (path, origin, recorded) in items {
@@ -802,17 +846,18 @@ pub fn undo(steps: &[Step]) -> Undone {
         }
     }
 
-    let run = execute(&dir, &renames);
-    done.restored = run.renamed();
+    let run = execute_in(dir, &renames);
+    done.restored += run.renamed();
+    let restored = final_paths(&run.steps);
     if let Some((_, e)) = &run.failed {
-        let restored = final_names(&run.steps);
         for (current, _) in &renames {
-            if !restored.contains_key(current) {
-                done.failed.push((dir.join(current), e.clone()));
+            let path = dir.join(current);
+            if !restored.contains_key(&path) {
+                done.failed.push((path, e.clone()));
             }
         }
     }
-    done
+    done.moved.extend(restored);
 }
 
 #[cfg(test)]
@@ -821,8 +866,24 @@ mod tests {
     use chrono::TimeZone;
     use tempfile::TempDir;
 
+    /// [`plan`] with every item in one folder named `parent`.
+    fn plan_in(
+        items: &[Item],
+        parent: &OsStr,
+        rules: &Rules,
+        existing: &HashSet<String>,
+    ) -> Result<Vec<Planned>, RuleError> {
+        let mut items = items.to_vec();
+        for item in &mut items {
+            item.folder = parent.into();
+        }
+        let existing = Existing::from([(parent.into(), existing.clone())]);
+        plan(&items, rules, &existing)
+    }
+
     fn file(name: &str) -> Item {
         Item {
+            folder: PathBuf::new(),
             name: name.into(),
             is_dir: false,
             modified: None,
@@ -839,7 +900,7 @@ mod tests {
 
     /// New names in order (`?` when there is none).
     fn new_names(items: &[Item], r: &Rules) -> Vec<String> {
-        plan(items, OsStr::new("photos"), r, &HashSet::new())
+        plan_in(items, OsStr::new("photos"), r, &HashSet::new())
             .unwrap()
             .into_iter()
             .map(|p| p.new.unwrap_or_else(|| "?".into()))
@@ -851,7 +912,7 @@ mod tests {
             .iter()
             .map(|n| name::compare_key(OsStr::new(n)))
             .collect();
-        plan(items, OsStr::new("d"), r, &existing)
+        plan_in(items, OsStr::new("d"), r, &existing)
             .unwrap()
             .into_iter()
             .map(|p| p.status)
@@ -866,7 +927,7 @@ mod tests {
             [Status::Unchanged, Status::Unchanged, Status::Unchanged]
         );
         assert!(!runnable(
-            &plan(&items, OsStr::new("d"), &Rules::default(), &HashSet::new()).unwrap()
+            &plan_in(&items, OsStr::new("d"), &Rules::default(), &HashSet::new()).unwrap()
         ));
     }
 
@@ -890,6 +951,7 @@ mod tests {
     #[test]
     fn folders_have_no_extension() {
         let dir = Item {
+            folder: PathBuf::new(),
             name: "v1.2".into(),
             is_dir: true,
             modified: None,
@@ -979,7 +1041,7 @@ mod tests {
     #[test]
     fn bad_rules_are_errors() {
         let items = [file("a")];
-        let err = |r: Rules| plan(&items, OsStr::new("d"), &r, &HashSet::new()).unwrap_err();
+        let err = |r: Rules| plan_in(&items, OsStr::new("d"), &r, &HashSet::new()).unwrap_err();
         assert!(matches!(err(rules("[N", "[E]")), RuleError::NameMask(_)));
         assert!(matches!(err(rules("[X]", "[E]")), RuleError::NameMask(_)));
         assert!(matches!(
@@ -1023,7 +1085,7 @@ mod tests {
             Status::Invalid(NameProblem::ForbiddenChar('/'))
         ));
         assert!(!runnable(
-            &plan(
+            &plan_in(
                 &[file("a")],
                 OsStr::new("d"),
                 &rules("", ""),
@@ -1036,7 +1098,7 @@ mod tests {
     #[test]
     fn nfd_name_left_as_is_is_unchanged() {
         let nfd = "\u{1107}\u{1161}\u{1102}\u{1161}.txt"; // 바나.txt
-        let got = plan(
+        let got = plan_in(
             &[file(nfd)],
             OsStr::new("d"),
             &Rules::default(),
@@ -1052,11 +1114,12 @@ mod tests {
     fn name_not_text_is_left_alone() {
         use std::os::unix::ffi::OsStringExt;
         let item = Item {
+            folder: PathBuf::new(),
             name: OsString::from_vec(vec![b'a', 0xff]),
             is_dir: false,
             modified: None,
         };
-        let got = plan(
+        let got = plan_in(
             &[item, file("b")],
             OsStr::new("d"),
             &rules("x[N]", "[E]"),
@@ -1069,14 +1132,14 @@ mod tests {
         // A parent that is not text: `[P]` refused (no lossy text in real
         // names), other masks fine.
         let parent = OsString::from_vec(vec![b'p', 0xff]);
-        let err = plan(
+        let err = plan_in(
             &[file("b")],
             &parent,
             &rules("[P]_[N]", ""),
             &HashSet::new(),
         );
         assert!(matches!(err, Err(RuleError::NameMask(_))));
-        assert!(plan(&[file("b")], &parent, &rules("x[N]", ""), &HashSet::new()).is_ok());
+        assert!(plan_in(&[file("b")], &parent, &rules("x[N]", ""), &HashSet::new()).is_ok());
     }
 
     fn names_in(dir: &Path) -> Vec<String> {
@@ -1103,7 +1166,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path();
         touch(dir, &["a.txt", "b.txt", "keep.txt"]);
-        let run = execute(dir, &pairs(&[("a.txt", "1.txt"), ("b.txt", "2.txt")]));
+        let run = execute_in(dir, &pairs(&[("a.txt", "1.txt"), ("b.txt", "2.txt")]));
         assert!(run.failed.is_none());
         assert_eq!(run.renamed(), 2);
         assert_eq!(names_in(dir), ["1.txt", "2.txt", "keep.txt"]);
@@ -1121,7 +1184,7 @@ mod tests {
         touch(dir, &["a", "b", "c", "x"]);
         // a <-> b swap; x takes c's name while c moves on to d.
         let list = pairs(&[("a", "b"), ("b", "a"), ("c", "d"), ("x", "c")]);
-        let run = execute(dir, &list);
+        let run = execute_in(dir, &list);
         assert!(run.failed.is_none(), "{:?}", run.failed);
         assert_eq!(run.renamed(), 4);
         assert_eq!(names_in(dir), ["a", "b", "c", "d"]);
@@ -1134,10 +1197,10 @@ mod tests {
         assert_eq!(names_in(dir), ["a", "b", "c", "x"]);
         assert_eq!(fs::read(dir.join("a")).unwrap(), b"a");
 
-        let run = execute(dir, &pairs(&[("a", "A")]));
+        let run = execute_in(dir, &pairs(&[("a", "A")]));
         assert!(run.failed.is_none(), "{:?}", run.failed);
         assert_eq!(names_in(dir), ["A", "b", "c", "x"]);
-        assert_eq!(final_names(&run.steps)[OsStr::new("a")], "A");
+        assert_eq!(final_paths(&run.steps)[&dir.join("a")], dir.join("A"));
     }
 
     #[test]
@@ -1145,12 +1208,12 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path();
         touch(dir, &["a", "b", "c"]);
-        let run = execute(dir, &pairs(&[("a", "b"), ("b", "a"), ("c", "z")]));
-        let names = final_names(&run.steps);
-        assert_eq!(names.len(), 3);
-        assert_eq!(names[OsStr::new("a")], "b");
-        assert_eq!(names[OsStr::new("b")], "a");
-        assert_eq!(names[OsStr::new("c")], "z");
+        let run = execute_in(dir, &pairs(&[("a", "b"), ("b", "a"), ("c", "z")]));
+        let paths = final_paths(&run.steps);
+        assert_eq!(paths.len(), 3);
+        for (old, new) in [("a", "b"), ("b", "a"), ("c", "z")] {
+            assert_eq!(paths[&dir.join(old)], dir.join(new));
+        }
     }
 
     /// A failure after the temporary step leaves no temporary names: those
@@ -1161,7 +1224,7 @@ mod tests {
         let dir = tmp.path();
         touch(dir, &["a", "b", "late"]);
         // a <-> b go through temp names first; then `q` (gone) fails.
-        let run = execute(dir, &pairs(&[("a", "b"), ("b", "a"), ("q", "late")]));
+        let run = execute_in(dir, &pairs(&[("a", "b"), ("b", "a"), ("q", "late")]));
         assert!(run.failed.is_some());
         assert_eq!(names_in(dir), ["a", "b", "late"]);
         assert!(run.steps.is_empty(), "{:?}", run.steps);
@@ -1174,7 +1237,7 @@ mod tests {
         let dir = tmp.path();
         touch(dir, &["a", "b", "taken"]);
         // `b -> taken`: the name appeared after planning. Never overwritten.
-        let run = execute(dir, &pairs(&[("a", "1"), ("b", "taken")]));
+        let run = execute_in(dir, &pairs(&[("a", "1"), ("b", "taken")]));
         let (item, err) = run.failed.clone().unwrap();
         assert_eq!(item, "b");
         assert_eq!(err, OpError::AlreadyExists);
@@ -1183,7 +1246,7 @@ mod tests {
         undo(&run.steps);
         assert_eq!(names_in(dir), ["a", "b", "taken"]);
         // A missing item fails too.
-        let run = execute(dir, &pairs(&[("gone", "x")]));
+        let run = execute_in(dir, &pairs(&[("gone", "x")]));
         assert!(run.failed.is_some());
         assert!(run.steps.is_empty());
     }
@@ -1193,7 +1256,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path();
         touch(dir, &["a", "b"]);
-        let run = execute(dir, &pairs(&[("a", "1"), ("b", "2")]));
+        let run = execute_in(dir, &pairs(&[("a", "1"), ("b", "2")]));
         // Since then: "1" renamed by hand, "b" made again.
         fs::rename(dir.join("1"), dir.join("one")).unwrap();
         touch(dir, &["b"]);
@@ -1210,7 +1273,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path();
         touch(dir, &["a.txt", "b.txt"]);
-        let run = execute(dir, &pairs(&[("a.txt", "1.txt"), ("b.txt", "2.txt")]));
+        let run = execute_in(dir, &pairs(&[("a.txt", "1.txt"), ("b.txt", "2.txt")]));
         fs::remove_file(dir.join("1.txt")).unwrap();
         fs::write(dir.join("1.txt"), b"unrelated, longer content").unwrap();
         let undone = undo(&run.steps);
@@ -1229,19 +1292,102 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path();
         touch(dir, &["a", "b"]);
-        let run = execute(dir, &pairs(&[("a", "b"), ("b", "a")]));
+        let run = execute_in(dir, &pairs(&[("a", "b"), ("b", "a")]));
         assert_eq!(undo(&run.steps).restored, 2);
         assert_eq!(fs::read(dir.join("a")).unwrap(), b"a");
 
         // Case-sensitive file systems only: `x` again next to `X`.
         if cfg!(target_os = "linux") {
             touch(dir, &["x"]);
-            let run = execute(dir, &pairs(&[("x", "X")]));
+            let run = execute_in(dir, &pairs(&[("x", "X")]));
             assert!(run.failed.is_none());
             touch(dir, &["x"]);
             let undone = undo(&run.steps);
             assert_eq!((undone.restored, undone.failed.len()), (0, 1));
             assert_eq!(names_in(dir), ["X", "a", "b", "x"]);
         }
+    }
+
+    /// Items of a search result list: each folder has its own names, the
+    /// numbers run through, and one undo takes all of it back.
+    #[test]
+    fn items_in_several_folders() {
+        let t = TempDir::new().unwrap();
+        let (one, two) = (t.path().join("one"), t.path().join("two"));
+        for dir in [&one, &two] {
+            fs::create_dir(dir).unwrap();
+        }
+        let files = [one.join("a.txt"), one.join("b.txt"), two.join("a.txt")];
+        for f in &files {
+            fs::write(f, f.to_str().unwrap()).unwrap();
+        }
+        fs::write(two.join("same.txt"), b"other").unwrap();
+        let items: Vec<Item> = files
+            .iter()
+            .map(|f| Item {
+                folder: f.parent().unwrap().into(),
+                name: f.file_name().unwrap().into(),
+                is_dir: false,
+                modified: None,
+            })
+            .collect();
+        let existing = read_existing(&items);
+        let statuses = |r: &Rules| -> Vec<Status> {
+            let planned = plan(&items, r, &existing).unwrap();
+            planned.into_iter().map(|p| p.status).collect()
+        };
+        // One name for all: twice in `one`, taken in `two`.
+        assert_eq!(
+            statuses(&rules("same", "[E]")),
+            [Status::Duplicate, Status::Duplicate, Status::Exists]
+        );
+        // The same new name in two folders is no clash.
+        let mut swap = rules("[N]", "[E]");
+        swap.search = "a.txt".into();
+        swap.replace = "z.txt".into();
+        assert_eq!(
+            statuses(&swap),
+            [Status::Rename, Status::Unchanged, Status::Rename]
+        );
+
+        let planned = plan(&items, &rules("[P]_[C]", "[E]"), &existing).unwrap();
+        let run = execute(&renames(&planned));
+        assert!(run.failed.is_none());
+        let after = [
+            one.join("one_1.txt"),
+            one.join("one_2.txt"),
+            two.join("two_3.txt"),
+        ];
+        let moved = final_paths(&run.steps);
+        for (before, now) in files.iter().zip(&after) {
+            assert_eq!(&moved[before], now);
+            assert_eq!(fs::read(now).unwrap(), before.to_str().unwrap().as_bytes());
+        }
+        let undone = undo(&run.steps);
+        assert_eq!((undone.restored, undone.failed.len()), (3, 0));
+        for (before, now) in files.iter().zip(&after) {
+            assert_eq!(&undone.moved[now], before);
+            assert!(before.is_file() && !now.exists());
+        }
+    }
+
+    /// A failure in a later folder keeps what the earlier one did, for the
+    /// undo; folders after it are not touched.
+    #[test]
+    fn a_failure_stops_before_the_next_folder() {
+        let t = TempDir::new().unwrap();
+        let dir = |n: &str| t.path().join(n);
+        for d in ["1", "2", "3"] {
+            fs::create_dir(dir(d)).unwrap();
+        }
+        fs::write(dir("1").join("a"), b"1").unwrap();
+        fs::write(dir("3").join("a"), b"3").unwrap();
+        let all = ["1", "2", "3"].map(|d| (dir(d).join("a"), OsString::from("b")));
+        let run = execute(&all);
+        assert_eq!(run.failed.as_ref().unwrap().0, "a");
+        assert_eq!(run.renamed(), 1);
+        assert!(dir("1").join("b").exists() && dir("3").join("a").exists());
+        assert_eq!(undo(&run.steps).restored, 1);
+        assert!(dir("1").join("a").exists());
     }
 }

@@ -80,17 +80,17 @@ pub enum JobResult {
         id: u64,
         result: std::io::Result<super::preview::Loaded>,
     },
-    /// `Ctrl+M` run in `dir`: what was renamed, where it stopped.
-    MultiRenamed {
-        pane: usize,
+    /// `Ctrl+M` in a search result list (search root `dir`): the names in
+    /// the folders of `items` were read.
+    RenameItems {
         dir: PathBuf,
-        run: multi_rename::Run,
+        items: Vec<multi_rename::Item>,
+        existing: multi_rename::Existing,
     },
+    /// `Ctrl+M` run: what was renamed, where it stopped.
+    MultiRenamed(multi_rename::Run),
     /// The last multi rename taken back.
-    RenameUndone {
-        dir: PathBuf,
-        undone: multi_rename::Undone,
-    },
+    RenameUndone(multi_rename::Undone),
     /// Whether the cut files put on the OS clipboard as `seq` are all
     /// gone (moved by Explorer's paste).
     CutChecked { seq: u32, gone: bool },

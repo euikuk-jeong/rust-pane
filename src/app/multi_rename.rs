@@ -5,22 +5,25 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Align2, Color32, Key, Modifiers, Rect, Sense, TextStyle, Vec2};
 
 use super::buttons;
+use super::pane::name_under;
 use super::tasks;
 use super::theme::Palette;
 use crate::config::RenamePreset;
-use crate::filesystem::multi_rename::{self, Case, Item, Planned, RuleError, Rules, Status};
+use crate::filesystem::multi_rename::{
+    self, Case, Existing, Item, Planned, RuleError, Rules, Status,
+};
 use crate::filesystem::name;
 
 /// What the window asks the app to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// Rename (old, new) in the window's folder.
-    Run(Vec<(OsString, OsString)>),
+    /// Rename each (path, new name) in its folder.
+    Run(Vec<(PathBuf, OsString)>),
     /// Take back the last run (also a failed one).
     Undo,
     /// Save the current rules under this name (replacing one).
@@ -42,10 +45,10 @@ pub enum Phase {
 }
 
 pub struct RenameWindow {
-    pub pane: usize,
-    pub dir: PathBuf,
+    /// The tab's folder (a search result list: its search root).
+    dir: PathBuf,
     items: Vec<Item>,
-    existing: HashSet<String>,
+    existing: Existing,
     pub rules: Rules,
     /// Plan of `planned_for` (redone when the rules change).
     planned: Result<Vec<Planned>, RuleError>,
@@ -58,15 +61,8 @@ pub struct RenameWindow {
 }
 
 impl RenameWindow {
-    pub fn new(
-        pane: usize,
-        dir: PathBuf,
-        items: Vec<Item>,
-        existing: HashSet<String>,
-        rules: Rules,
-    ) -> Self {
+    pub fn new(dir: PathBuf, items: Vec<Item>, existing: Existing, rules: Rules) -> Self {
         Self {
-            pane,
             dir,
             items,
             existing,
@@ -84,8 +80,7 @@ impl RenameWindow {
     /// The plan for the current rules (made again only when they changed).
     pub fn plan(&mut self) -> &Result<Vec<Planned>, RuleError> {
         if self.planned_for.as_ref() != Some(&self.rules) {
-            let parent = self.dir.file_name().unwrap_or_default();
-            self.planned = multi_rename::plan(&self.items, parent, &self.rules, &self.existing);
+            self.planned = multi_rename::plan(&self.items, &self.rules, &self.existing);
             self.planned_for = Some(self.rules.clone());
         }
         &self.planned
@@ -110,6 +105,16 @@ impl RenameWindow {
         }
     }
 
+    /// Where the items are, for the title.
+    fn place(&self) -> String {
+        let folders: HashSet<&Path> = self.items.iter().map(|i| i.folder.as_path()).collect();
+        if folders.len() > 1 {
+            return format!("폴더 {}곳", folders.len());
+        }
+        let folder = folders.into_iter().next().unwrap_or(&self.dir);
+        folder.file_name().map(name::display).unwrap_or_default()
+    }
+
     /// Draws the window (its own OS window where the backend has them).
     /// `undo`: items the last run renamed, if it can be taken back.
     pub fn show(
@@ -122,8 +127,7 @@ impl RenameWindow {
         if std::mem::take(&mut self.focus) {
             ctx.send_viewport_cmd_to(self.viewport, egui::ViewportCommand::Focus);
         }
-        let folder = self.dir.file_name().map(name::display).unwrap_or_default();
-        let title = format!("이름 여러 개 바꾸기 — {folder}");
+        let title = format!("이름 여러 개 바꾸기 — {}", self.place());
         let builder = egui::ViewportBuilder::default()
             .with_title(&title)
             .with_inner_size([860.0, 640.0])
@@ -407,6 +411,7 @@ impl RenameWindow {
                 .items
                 .iter()
                 .map(|i| Planned {
+                    folder: i.folder.clone(),
                     old: i.name.clone(),
                     new: None,
                     status: Status::Unchanged,
@@ -434,7 +439,11 @@ impl RenameWindow {
                     };
                     let mut x = rect.left();
                     let texts = [
-                        (name::display(&p.old), pal.text_fg),
+                        // With its folder where that is not the tab's.
+                        (
+                            name::display(&name_under(&self.dir, &p.folder.join(&p.old))),
+                            pal.text_fg,
+                        ),
                         (new.to_string(), new_color),
                         (status, color),
                     ];
@@ -496,6 +505,7 @@ mod tests {
         let items = names
             .iter()
             .map(|n| Item {
+                folder: "/d/pics".into(),
                 name: n.into(),
                 is_dir: false,
                 modified: None,
@@ -505,7 +515,20 @@ mod tests {
             .iter()
             .map(|n| name::compare_key(std::ffi::OsStr::new(n)))
             .collect();
-        RenameWindow::new(0, "/d/pics".into(), items, existing, Rules::default())
+        let existing = Existing::from([("/d/pics".into(), existing)]);
+        RenameWindow::new("/d/pics".into(), items, existing, Rules::default())
+    }
+
+    #[test]
+    fn title_names_the_folder_or_counts_them() {
+        let mut w = window(&["a.txt", "b.txt"]);
+        assert_eq!(w.place(), "pics");
+        w.items[1].folder = "/d/other".into();
+        assert_eq!(w.place(), "폴더 2곳");
+        w.items.remove(0);
+        assert_eq!(w.place(), "other");
+        w.items.clear();
+        assert_eq!(w.place(), "pics");
     }
 
     #[test]
