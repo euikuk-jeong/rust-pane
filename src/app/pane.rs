@@ -19,6 +19,7 @@ use crate::filesystem::listing::{Entry, Listing};
 use crate::filesystem::matcher::{self, PatternSet};
 use crate::filesystem::multi_rename;
 use crate::filesystem::name;
+use crate::filesystem::ops::transfer::moved_to;
 use crate::filesystem::sort::{self, SortKey, SortOrder};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,11 +279,24 @@ impl TabState {
                     focus = None;
                     self.folder_sizes.clear();
                 }
+                // A result list keeps its rows where they are: a moved
+                // file changes its path, not its place (2026-12-22).
+                let places: HashMap<OsString, usize> = if self.is_results() {
+                    let names = self.entries.iter().map(|e| e.name.clone());
+                    names.zip(0..).collect()
+                } else {
+                    HashMap::new()
+                };
                 self.path = listing.path;
                 self.entries = listing.entries;
                 self.skipped = listing.skipped;
                 self.attach_folder_sizes();
-                sort::sort_entries(&mut self.entries, self.sort);
+                if places.is_empty() {
+                    sort::sort_entries(&mut self.entries, self.sort);
+                } else {
+                    self.entries
+                        .sort_by_key(|e| places.get(&e.name).copied().unwrap_or(usize::MAX));
+                }
                 self.load = LoadState::Ready;
                 self.rebuild(show_hidden, focus);
             }
@@ -299,6 +313,50 @@ impl TabState {
             }
         }
         true
+    }
+
+    /// A result list follows what a move took elsewhere: entries at or
+    /// under a moved source ([`moved_to`]) get their new path as their
+    /// name ([`name_under`]) and keep their row. Other tabs do nothing.
+    pub fn follow_moves(&mut self, moved: &HashMap<&Path, &Path>) {
+        if !self.is_results() || moved.is_empty() {
+            return;
+        }
+        let root = self.path.clone();
+        let renames: HashMap<OsString, OsString> = self
+            .result_names
+            .iter()
+            .filter_map(|n| {
+                let to = moved_to(&root.join(n), moved)?;
+                Some((n.clone(), name_under(&root, &to)))
+            })
+            .collect();
+        if renames.is_empty() {
+            return;
+        }
+        // A file the move wrote over is gone: its name now means the
+        // moved one, so one row stays for it.
+        let taken: HashSet<&OsString> = renames.values().collect();
+        let stays = |n: &OsString| renames.contains_key(n) || !taken.contains(n);
+        let renamed = |n: OsString| renames.get(&n).cloned().unwrap_or(n);
+        let focus = self.cursor_name().filter(stays).map(renamed);
+        self.entries.retain(|e| stays(&e.name));
+        for e in &mut self.entries {
+            e.name = renamed(std::mem::take(&mut e.name));
+        }
+        self.result_names.retain(stays);
+        for n in &mut self.result_names {
+            *n = renamed(std::mem::take(n));
+        }
+        self.selection = self.selection.drain().filter(stays).map(renamed).collect();
+        self.folder_sizes = self
+            .folder_sizes
+            .drain()
+            .filter(|(n, _)| stays(n))
+            .map(|(n, size)| (renamed(n), size))
+            .collect();
+        self.focus_after_load = self.focus_after_load.take().map(renamed);
+        self.rebuild(true, focus);
     }
 
     pub fn set_sort(&mut self, order: SortOrder, show_hidden: bool) {
@@ -550,10 +608,14 @@ impl TabState {
     }
 
     /// A cursor key in the current view (`steps` from the last frame);
-    /// `extend` (`Shift`) marks the rows passed: it selects them, or
+    /// `extend` (`Shift`) marks the rows left: it selects them, or
     /// deselects them when the first `Shift` move of a press starts on a
     /// selected row (Total Commander). The choice holds until
     /// [`Self::end_shift`] or a move without `Shift`.
+    ///
+    /// The row arrived at stays as it is (2026-12-22). `Home`/`End` mark
+    /// it too (a range to the end), as does a move that cannot go further
+    /// (the last row would be out of reach otherwise).
     pub fn move_by(&mut self, to: Move, extend: bool, steps: Steps) {
         let target = grid::target(self.cursor(), self.row_count(), to, steps);
         // `←/→` that go nowhere (details view, first or last list column)
@@ -565,7 +627,8 @@ impl TabState {
         if extend {
             let start_selected = self.cursor_entry().is_some_and(|e| self.is_selected(e));
             let select = *self.shift_select.get_or_insert(!start_selected);
-            self.mark_to(target, select);
+            let arrive = matches!(to, Move::Home | Move::End) || target == self.cursor;
+            self.mark_to(target, select, arrive);
         } else {
             self.shift_select = None;
             self.set_cursor(target);
@@ -582,15 +645,16 @@ impl TabState {
     /// included, `..` skipped) to the selection, then move the cursor to
     /// `row`.
     pub fn extend_to(&mut self, row: usize) {
-        self.mark_to(row, true);
+        self.mark_to(row, true, true);
     }
 
     /// Selects (`select`) or deselects the rows from the cursor to `row`
-    /// (both ends included, `..` skipped), then moves the cursor to `row`.
-    fn mark_to(&mut self, row: usize, select: bool) {
+    /// (`row` itself only with `with_row`, `..` skipped), then moves the
+    /// cursor to `row`.
+    fn mark_to(&mut self, row: usize, select: bool, with_row: bool) {
         let row = row.min(self.row_count().saturating_sub(1));
         let (lo, hi) = (self.cursor.min(row), self.cursor.max(row));
-        for r in lo..=hi {
+        for r in (lo..=hi).filter(|&r| with_row || r != row) {
             if let Some(Row::Entry(e)) = self.row(r) {
                 let name = e.name.clone();
                 if select {
@@ -763,10 +827,13 @@ impl TabState {
             .collect()
     }
 
-    pub fn deselect(&mut self, names: &[OsString]) {
-        for n in names {
-            self.selection.remove(n);
-        }
+    /// Deselects the entries at or under `paths` (in a result list also
+    /// those inside a folder among them).
+    pub fn deselect_under(&mut self, paths: &[PathBuf]) {
+        let done: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        let root = &self.path;
+        self.selection
+            .retain(|n| !root.join(n).ancestors().any(|a| done.contains(a)));
     }
 
     pub fn cursor_name(&self) -> Option<OsString> {
@@ -858,6 +925,15 @@ fn outermost(names: Vec<OsString>) -> Vec<OsString> {
         .zip(inside)
         .filter_map(|(n, inside)| (!inside).then_some(n))
         .collect()
+}
+
+/// How a result list with search root `root` names `path`: the path from
+/// the root, or the whole path outside it (which `root.join` keeps).
+pub fn name_under(root: &Path, path: &Path) -> OsString {
+    match path.strip_prefix(root) {
+        Ok(rest) if !rest.as_os_str().is_empty() => rest.as_os_str().to_owned(),
+        _ => path.as_os_str().to_owned(),
+    }
 }
 
 /// A file name two of `sources` end in: copied or moved into one folder
@@ -1165,29 +1241,65 @@ mod tests {
         tab.set_cursor(1);
         tab.move_by(Move::Down, true, list);
         assert_eq!(tab.cursor(), 2);
-        assert_eq!(tab.selection_len(), 2, "rows 1 and 2 deselected");
-        // Still held: row 2 is now unselected, yet the move keeps
-        // deselecting instead of flipping to select.
+        assert_eq!(selected_rows(&tab), [2, 3, 4], "only row 1 deselected");
+        // Still held: the move keeps deselecting.
         tab.move_by(Move::Down, true, list);
-        assert_eq!(tab.selection_len(), 1);
+        assert_eq!(selected_rows(&tab), [3, 4]);
         assert_eq!(tab.cursor(), 3);
-        // Released, then pressed again on an unselected row: selects.
+        // Released, then pressed again on a selected row: deselects.
         tab.end_shift();
         tab.move_by(Move::Up, true, list);
-        assert_eq!(tab.selection_len(), 3, "rows 2 and 3 selected again");
-        // A move without Shift ends the choice too.
-        tab.move_by(Move::Down, false, list);
-        tab.move_by(Move::Down, true, list); // starts on row 3 (selected)
-        assert_eq!(tab.cursor(), 4);
-        assert_eq!(tab.selection_len(), 1, "rows 3 and 4 deselected");
+        assert_eq!(selected_rows(&tab), [4], "row 3 left, row 2 untouched");
+        // A move without Shift ends the choice too: row 2 is unselected,
+        // so this one selects.
+        tab.move_by(Move::Down, true, list);
+        assert_eq!(selected_rows(&tab), [4], "same hold: still deselects");
+        tab.move_by(Move::Up, false, list);
+        tab.move_by(Move::Down, true, list);
+        assert_eq!(selected_rows(&tab), [2, 4]);
+        assert_eq!(tab.cursor(), 3);
     }
 
-    /// Starting on `..` (never selected) selects.
+    /// `Shift+↓` marks the row left, not the one arrived at; at the end of
+    /// the list the cursor row itself.
+    #[test]
+    fn shift_move_leaves_the_arrived_row() {
+        let mut tab = loaded(false);
+        let list = Steps::default();
+        tab.set_cursor(1);
+        tab.move_by(Move::Down, true, list);
+        assert_eq!((selected_rows(&tab), tab.cursor()), (vec![1], 2));
+        tab.move_by(Move::Down, true, list);
+        assert_eq!((selected_rows(&tab), tab.cursor()), (vec![1, 2], 3));
+        tab.move_by(Move::Down, true, list);
+        assert_eq!((selected_rows(&tab), tab.cursor()), (vec![1, 2, 3], 3));
+        // Upwards the same: the row left.
+        tab.clear_selection();
+        tab.end_shift();
+        tab.move_by(Move::Up, true, list);
+        assert_eq!((selected_rows(&tab), tab.cursor()), (vec![3], 2));
+        // `Home`/`End` mark the whole range.
+        tab.clear_selection();
+        tab.end_shift();
+        tab.move_by(Move::End, true, list);
+        assert_eq!(selected_rows(&tab), [2, 3]);
+    }
+
+    fn selected_rows(tab: &TabState) -> Vec<usize> {
+        (0..tab.row_count())
+            .filter(|&r| matches!(tab.row(r), Some(Row::Entry(e)) if tab.is_selected(e)))
+            .collect()
+    }
+
+    /// Starting on `..` (never selected): nothing is marked until a row
+    /// is left, then the hold selects.
     #[test]
     fn shift_move_from_parent_selects() {
         let mut tab = loaded(false);
         tab.move_by(Move::Down, true, Steps::default());
-        assert_eq!(tab.selection_len(), 1);
+        assert_eq!(tab.selection_len(), 0);
+        tab.move_by(Move::Down, true, Steps::default());
+        assert_eq!(selected_rows(&tab), [1]);
     }
 
     #[test]
@@ -1476,8 +1588,74 @@ mod tests {
         tab.set_cursor(1);
         tab.toggle_cursor();
         assert_eq!(tab.operation_names(), names(&["docs", "b.txt"]));
-        tab.deselect(&names(&["docs"]));
+        tab.deselect_under(&["/home/u/docs".into()]);
         assert_eq!(tab.operation_names(), names(&["b.txt"]));
+    }
+
+    fn rows_as_paths(tab: &TabState) -> Vec<PathBuf> {
+        row_names(tab).into_iter().map(PathBuf::from).collect()
+    }
+
+    /// A result list follows moved files: the new path as the name (the
+    /// whole path outside the search root), same row, cursor, selection.
+    /// Paths are compared as paths: `\` and `/` on Windows.
+    #[test]
+    fn result_list_follows_moves() {
+        let mut tab = TabState::new("/w".into());
+        let found = vec![
+            entry("a.txt", EntryKind::File, false, 1),
+            entry("b.txt", EntryKind::File, false, 2),
+            entry("d", EntryKind::Dir, false, 0),
+            entry("d/c.txt", EntryKind::File, false, 3),
+        ];
+        tab.show_results("/w".into(), found, "x".into(), 1, false);
+        tab.set_cursor(2);
+        tab.toggle_cursor();
+        let moved = HashMap::from([
+            (Path::new("/w/a.txt"), Path::new("/w/z/a.txt")),
+            (Path::new("/w/d"), Path::new("/x/d")),
+        ]);
+        tab.follow_moves(&moved);
+        let after = ["..", "/x/d", "z/a.txt", "b.txt", "/x/d/c.txt"].map(PathBuf::from);
+        assert_eq!(rows_as_paths(&tab), after);
+        assert_eq!(cursor_name(&tab), "z/a.txt");
+        assert_eq!(tab.operation_names(), names(&["z/a.txt"]));
+        // The listing after the job keeps the rows where they are.
+        tab.refresh(2);
+        let mut listed: Vec<Entry> = (1..tab.row_count())
+            .map(|r| match tab.row(r) {
+                Some(Row::Entry(e)) => e.clone(),
+                _ => unreachable!("rows after `..` are entries"),
+            })
+            .collect();
+        listed.reverse();
+        assert!(tab.apply(2, listing("/w", listed), false));
+        assert_eq!(rows_as_paths(&tab), after);
+        assert_eq!(cursor_name(&tab), "z/a.txt");
+    }
+
+    /// Moved over another row's file: one row for that path. A folder tab
+    /// has nothing to follow.
+    #[test]
+    fn follow_moves_over_a_row_and_in_folders() {
+        let moved = HashMap::from([(Path::new("/w/a.txt"), Path::new("/w/z/a.txt"))]);
+        let mut tab = TabState::new("/w".into());
+        let found = vec![
+            entry("a.txt", EntryKind::File, false, 1),
+            entry("z/a.txt", EntryKind::File, false, 2),
+        ];
+        tab.show_results("/w".into(), found, "a".into(), 1, false);
+        tab.follow_moves(&moved);
+        assert_eq!(row_names(&tab), ["..", "z/a.txt"]);
+        assert_eq!(tab.result_names(), names(&["z/a.txt"]));
+
+        let mut folder = loaded(false);
+        let before = row_names(&folder);
+        folder.follow_moves(&HashMap::from([(
+            Path::new("/home/u/a.txt"),
+            Path::new("/t/a.txt"),
+        )]));
+        assert_eq!(row_names(&folder), before);
     }
 
     /// Rows: `..`, docs, a.txt, b.txt. Selection: docs, b.txt.

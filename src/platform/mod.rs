@@ -9,6 +9,7 @@ pub mod fonts;
 pub mod icons;
 pub mod names;
 pub mod shell;
+pub mod terminal;
 pub mod volumes;
 
 use std::ffi::OsStr;
@@ -235,10 +236,20 @@ mod imp {
     // winbase.h
     const DRIVE_FIXED: u32 = 3;
 
-    /// `ShellExecuteExW` with the default verb and `lpDirectory` set to the
-    /// parent folder. The `open` crate cannot pass a folder: it starts
-    /// PowerShell, which hands our working folder on to the file.
+    /// `lpDirectory` is the parent folder. The `open` crate cannot pass a
+    /// folder: it starts PowerShell, which hands our working folder on to
+    /// the file.
     pub fn open_with_default_app(path: &Path) -> io::Result<()> {
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+        shell_execute(path.as_os_str(), None, dir)
+    }
+
+    /// `ShellExecuteExW` with the default verb.
+    pub fn shell_execute(
+        file: &OsStr,
+        parameters: Option<&OsStr>,
+        dir: Option<&Path>,
+    ) -> io::Result<()> {
         use std::os::windows::ffi::OsStrExt;
         use windows::Win32::Foundation::ERROR_CANCELLED;
         use windows::Win32::System::Com::{
@@ -249,17 +260,17 @@ mod imp {
         use windows::core::PCWSTR;
 
         let wide = |s: &OsStr| -> Vec<u16> { s.encode_wide().chain([0]).collect() };
-        let file = wide(path.as_os_str());
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| wide(p.as_os_str()));
+        let file = wide(file);
+        let parameters = parameters.map(wide);
+        let dir = dir.map(|p| wide(p.as_os_str()));
+        let text = |s: &Option<Vec<u16>>| s.as_ref().map_or(PCWSTR::null(), |s| PCWSTR(s.as_ptr()));
         let mut info = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
             // The caller's thread may end at once and has no message loop.
             fMask: SEE_MASK_NOASYNC,
             lpFile: PCWSTR(file.as_ptr()),
-            lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+            lpParameters: text(&parameters),
+            lpDirectory: text(&dir),
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()
         };

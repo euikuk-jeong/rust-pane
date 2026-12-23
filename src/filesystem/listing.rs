@@ -218,6 +218,14 @@ mod tests {
         assert!(got.entries[1].is_dir());
         // Extension of the last part only.
         assert_eq!(got.entries[0].extension(), Some(OsStr::new("txt")));
+        // A name outside the root (a moved result) is the whole path.
+        let other = TempDir::new().unwrap();
+        let moved = other.path().join("moved.txt");
+        fs::write(&moved, b"1").unwrap();
+        let name = moved.into_os_string();
+        let got = stat_entries(dir.path(), std::slice::from_ref(&name));
+        assert_eq!(got.entries[0].name, name);
+        assert_eq!(got.entries[0].size, Some(1));
     }
 
     #[test]

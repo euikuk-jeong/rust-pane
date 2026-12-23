@@ -47,6 +47,7 @@ Press `F1` in the app for the full list.
 | `Tab` | Switch pane |
 | `Enter` / `Alt+↑` (mac `Option+↑`, `Cmd+↑`) | Open / parent folder |
 | `Space`, `Insert`, `Shift+↑/↓` | Select |
+| `←/→` | Command field (list and thumbnail views: at the first or last column). `Enter` runs the command in a terminal in the folder, `Esc`/`↑`/`↓` go back |
 | Typing letters | Quick search (Korean initial consonants too) |
 | `F3` | Preview text or image in its own window |
 | `F4` | Open in an external app (see below) |
