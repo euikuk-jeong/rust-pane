@@ -167,6 +167,7 @@ pub fn pane_ui(
     tabs: Option<(&[TabInfo], usize)>,
     edit: Option<&mut PathEdit>,
     command: &mut CommandLine,
+    history: &[String],
     rename: Option<&mut RenameEdit>,
     cut_names: Option<&HashSet<OsString>>,
     drives: Option<&[(PathBuf, String)]>,
@@ -240,8 +241,8 @@ pub fn pane_ui(
                     ui.spacing_mut().item_spacing.y = gap;
                     ui.set_min_size(ui.available_size());
                     body(
-                        ui, id, tab, edit, command, rename, cut_names, thumbs, icons, look, pal,
-                        &mut out,
+                        ui, id, tab, edit, command, history, rename, cut_names, thumbs, icons,
+                        look, pal, &mut out,
                     );
                 });
         });
@@ -266,6 +267,7 @@ fn body(
     tab: &mut TabState,
     edit: Option<&mut PathEdit>,
     command: &mut CommandLine,
+    history: &[String],
     rename: Option<&mut RenameEdit>,
     cut_names: Option<&HashSet<OsString>>,
     thumbs: &mut Thumbs,
@@ -290,7 +292,7 @@ fn body(
     out.path_events = events;
     out.path_bar_rect = rect;
     let field = row.with_min_x(row.right() - command_width);
-    out.command_events = command_line::command_field(ui, id, field, command);
+    out.command_events = command_line::command_field(ui, id, field, command, history);
     if out.command_events.contains(&CommandEvent::Activated) {
         out.interacted = true;
     }
@@ -1726,6 +1728,7 @@ mod tests {
                         None,
                         None,
                         &mut command,
+                        &[],
                         None,
                         None,
                         None,

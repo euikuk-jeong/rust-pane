@@ -264,6 +264,8 @@ pub struct RustPaneApp {
     multi_rename: config::MultiRenameSettings,
     /// `Alt+F7` searches, newest first (saved).
     search_history: Vec<config::SavedSearch>,
+    /// Commands run from the command fields, newest first (saved).
+    command_history: Vec<String>,
     /// `None`: do not write (no config folder, or a file we must not
     /// overwrite: unreadable, or from a newer version).
     saver: Option<Saver>,
@@ -419,6 +421,11 @@ impl RustPaneApp {
                 h.truncate(config::SEARCH_HISTORY_MAX);
                 h
             },
+            command_history: {
+                let mut h = s.command_history.clone();
+                h.truncate(config::COMMAND_HISTORY_MAX);
+                h
+            },
             saver,
             settings_path,
             last_saved: Some(s),
@@ -460,6 +467,7 @@ impl RustPaneApp {
             external_apps: self.external_apps.clone(),
             multi_rename: self.multi_rename.clone(),
             search_history: self.search_history.clone(),
+            command_history: self.command_history.clone(),
             panes: self
                 .panes
                 .iter()
@@ -1861,6 +1869,7 @@ impl RustPaneApp {
             CommandEvent::Run(command) => {
                 leave(ctx);
                 self.command_line[p].text.clear();
+                command_line::remember(&mut self.command_history, &command);
                 self.run_command(ctx, p, command);
             }
             CommandEvent::Leave { switch } => {
@@ -3455,6 +3464,10 @@ impl RustPaneApp {
                 self.path_edit[p] = Some(PathEdit::new(&self.panes[p].tab().path));
             }
             PathBarEvent::Cancel => self.close_path_edit(ctx, p),
+            PathBarEvent::SwitchPane => {
+                self.close_path_edit(ctx, p);
+                self.set_active(1 - p);
+            }
             PathBarEvent::CopyPath => {
                 ctx.copy_text(name::display(self.panes[p].tab().path.as_os_str()));
                 self.notice = Some(Notice {
@@ -3822,6 +3835,7 @@ impl RustPaneApp {
                 let id = egui::Id::new(("pane", p));
                 let edit = self.path_edit[p].as_mut();
                 let command = &mut self.command_line[p];
+                let history = self.command_history.as_slice();
                 let rename = self.rename.as_mut().filter(|r| r.pane == p);
                 let infos = tab_infos[p].take();
                 let active_tab = self.panes[p].active;
@@ -3848,8 +3862,8 @@ impl RustPaneApp {
                             thumbnail_size,
                         };
                         view::pane_ui(
-                            ui, id, tab, tabs, edit, command, rename, cut, drives, thumbs, icons,
-                            look, pal,
+                            ui, id, tab, tabs, edit, command, history, rename, cut, drives, thumbs,
+                            icons, look, pal,
                         )
                     })
                     .inner;
