@@ -13,6 +13,7 @@ mod context_menu;
 mod dialogs;
 mod drop;
 mod elide;
+mod external_apps;
 mod fonts;
 mod glyphs;
 mod grid;
@@ -179,6 +180,8 @@ pub struct RustPaneApp {
     drop_kind_memo: Option<(PathBuf, drop::Keys, Option<Kind>)>,
     /// ⚙ "정보…" window.
     about: Option<about::About>,
+    /// ⚙ "F4 연결 앱…".
+    apps_editor: Option<external_apps::Editor>,
 
     // File operations.
     /// `None` if the worker thread could not start (shown at startup).
@@ -258,7 +261,7 @@ pub struct RustPaneApp {
     favorites: Vec<PathBuf>,
     /// Last normal (not maximized) window size and position.
     window: Option<WindowGeometry>,
-    /// `F4` apps from the settings file, written back unchanged.
+    /// `F4` apps (⚙ "F4 연결 앱…").
     external_apps: config::ExternalApps,
     /// `Ctrl+M` last rules and presets.
     multi_rename: config::MultiRenameSettings,
@@ -280,6 +283,11 @@ pub struct RustPaneApp {
     home: Option<PathBuf>,
     volumes: Vec<PathBuf>,
     volumes_generation: u64,
+    /// Kind and space of `volumes`, as far as known.
+    volume_info: HashMap<PathBuf, platform::volumes::Info>,
+    /// Volumes asked and not answered yet: a dead network drive is not
+    /// asked again while a thread waits on it.
+    volumes_asked: HashSet<PathBuf>,
 }
 
 impl RustPaneApp {
@@ -393,6 +401,7 @@ impl RustPaneApp {
             external_ask: None,
             import_ask: None,
             about: None,
+            apps_editor: None,
             rename_window: None,
             search_window: None,
             last_rename: None,
@@ -434,6 +443,8 @@ impl RustPaneApp {
             home,
             volumes: Vec::new(),
             volumes_generation: 0,
+            volume_info: HashMap::new(),
+            volumes_asked: HashSet::new(),
         };
         for pane in 0..2 {
             let path = app.panes[pane].tab().path.clone();
@@ -563,16 +574,39 @@ impl RustPaneApp {
         });
     }
 
+    /// Kind and space of every volume again, each on its own thread. The
+    /// old numbers stay until the new ones come.
+    fn refresh_volume_info(&mut self, ctx: &egui::Context) {
+        for path in &self.volumes {
+            if self.volumes_asked.contains(path) {
+                continue;
+            }
+            let asked = path.clone();
+            let started = self.jobs.spawn(ctx, move || JobResult::VolumeInfo {
+                info: platform::volumes::info(&asked),
+                path: asked,
+            });
+            if started {
+                self.volumes_asked.insert(path.clone());
+            }
+        }
+    }
+
     /// Drive tabs: volumes, plus home on macOS/Linux (`~`).
-    fn drive_tabs(&self) -> Vec<(PathBuf, String)> {
-        let mut v: Vec<(PathBuf, String)> = self
-            .volumes
-            .iter()
-            .map(|p| (p.clone(), sidebar::place_label(p)))
-            .collect();
+    fn drive_tabs(&self) -> Vec<view::DriveTab> {
+        let volume = |p: &PathBuf| view::DriveTab {
+            path: p.clone(),
+            label: sidebar::place_label(p),
+            hover: sidebar::volume_hover(p, self.volume_info.get(p).copied().unwrap_or_default()),
+        };
+        let mut v: Vec<view::DriveTab> = self.volumes.iter().map(volume).collect();
         if !IS_WINDOWS {
             if let Some(home) = &self.home {
-                v.push((home.clone(), "~".into()));
+                v.push(view::DriveTab {
+                    path: home.clone(),
+                    label: "~".into(),
+                    hover: name::display(home.as_os_str()),
+                });
             }
         }
         v
@@ -970,6 +1004,8 @@ impl RustPaneApp {
     fn finish_task(&mut self, ctx: &egui::Context, task: Task) {
         let (text, error) = tasks::result_text(&task);
         self.notice = Some(Notice { text, error });
+        // Copies and deletes change the free space.
+        self.refresh_volume_info(ctx);
         if let (Some(stamp), Some(report)) = (&task.stamp, &task.report) {
             let tab = self.panes[stamp.pane].tab_by_id_mut(stamp.tab);
             if let Some(tab) = tab.filter(|t| t.path == stamp.path && t.moves() == stamp.moves) {
@@ -1136,6 +1172,15 @@ impl RustPaneApp {
             JobResult::Volumes { generation, list } => {
                 if generation == self.volumes_generation {
                     self.volumes = list;
+                    let volumes = &self.volumes;
+                    self.volume_info.retain(|p, _| volumes.contains(p));
+                    self.refresh_volume_info(ctx);
+                }
+            }
+            JobResult::VolumeInfo { path, info } => {
+                self.volumes_asked.remove(&path);
+                if self.volumes.contains(&path) {
+                    self.volume_info.insert(path, info);
                 }
             }
             JobResult::Created { pane, result } => {
@@ -1740,6 +1785,7 @@ impl RustPaneApp {
                 || self.external_ask.is_some()
                 || self.import_ask.is_some()
                 || self.about.is_some()
+                || self.apps_editor.is_some()
                 || self.trash_failed.as_ref().is_some_and(|t| !t.just_opened)
                 || (self.conflict_open && self.tasks.waiting().is_some()),
             menu: egui::Popup::is_any_open(ctx) || self.context_menu.is_some(),
@@ -3286,6 +3332,31 @@ impl RustPaneApp {
         self.refresh_renamed(ctx, &undone.moved);
     }
 
+    /// ⚙ "F4 연결 앱…".
+    fn external_apps_dialog(&mut self, ctx: &egui::Context, pal: &Palette) {
+        let Some(editor) = self.apps_editor.as_mut() else {
+            return;
+        };
+        match external_apps::show(ctx, editor, pal) {
+            None => {}
+            Some(external_apps::Event::Pick(slot)) => {
+                let now = editor.program(slot);
+                if let Some(program) = pick_program(now.as_deref()) {
+                    editor.picked(slot, program);
+                }
+            }
+            Some(external_apps::Event::Save(apps)) => {
+                self.external_apps = apps;
+                self.apps_editor = None;
+                self.notice = Some(Notice {
+                    text: "F4 연결 앱을 저장했습니다".into(),
+                    error: false,
+                });
+            }
+            Some(external_apps::Event::Cancel) => self.apps_editor = None,
+        }
+    }
+
     /// ⚙ "설정 내보내기…": preferences only (see [`config::export_toml`]).
     fn export_settings(&mut self) {
         let Some(file) = rfd::FileDialog::new()
@@ -3804,6 +3875,7 @@ impl RustPaneApp {
                         home: self.home.as_deref(),
                         favorites: &self.favorites,
                         volumes: &self.volumes,
+                        volume_info: &self.volume_info,
                     };
                     out = sidebar::sidebar_ui(ui, &places, &current, pal);
                 });
@@ -4156,6 +4228,9 @@ impl eframe::App for RustPaneApp {
             Some(status::MenuAction::Export) => self.export_settings(),
             Some(status::MenuAction::Import) => self.pick_import(),
             Some(status::MenuAction::About) => self.about = Some(about::About::default()),
+            Some(status::MenuAction::ExternalApps) => {
+                self.apps_editor = Some(external_apps::Editor::new(&self.external_apps));
+            }
             None => {}
         }
         if status_out.jobs_clicked {
@@ -4199,6 +4274,7 @@ impl eframe::App for RustPaneApp {
         {
             self.about = None;
         }
+        self.external_apps_dialog(ctx, &pal);
         self.auto_open_conflict(ctx);
         self.conflict_dialog(ctx, &pal);
         self.trash_failed_dialog(ctx, &pal);
@@ -4245,6 +4321,29 @@ impl eframe::App for RustPaneApp {
         // Cancels running jobs and waits briefly for `.part` cleanup.
         self.queue = None;
     }
+}
+
+/// The OS file dialog for an app, in the folder of `now` or where apps
+/// are. Blocks the frame like the other file dialogs.
+fn pick_program(now: Option<&Path>) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new().set_title("앱 선택");
+    if IS_WINDOWS {
+        dialog = dialog
+            .add_filter("프로그램", &["exe", "com", "bat", "cmd"])
+            .add_filter("모든 파일", &["*"]);
+    } else if IS_MAC {
+        dialog = dialog.add_filter("앱", &["app"]);
+    }
+    let apps = if IS_MAC {
+        Some(PathBuf::from("/Applications"))
+    } else {
+        std::env::var_os("ProgramFiles").map(PathBuf::from)
+    };
+    let now = now.and_then(Path::parent).filter(|d| d.is_dir());
+    if let Some(dir) = now.map(Path::to_path_buf).or(apps) {
+        dialog = dialog.set_directory(dir);
+    }
+    dialog.pick_file()
 }
 
 #[cfg(test)]
@@ -4446,8 +4545,10 @@ mod tests {
             ]
         };
         frame(vec![]);
-        // CentralPanel margin ~8; tabs are 200 wide here (1000 px window).
-        let second = egui::pos2(8.0 + 200.0 + 2.0 + 40.0, 18.0);
+        // CentralPanel margin ~8, then the picture; tabs are 200 wide here
+        // (1000 px window).
+        let first = 8.0 + glyphs::MARK + tab_bar::MARK_GAP + 2.0;
+        let second = egui::pos2(first + 200.0 + 2.0 + 40.0, 18.0);
         let out = frame(click(second, egui::PointerButton::Primary));
         assert_eq!(out, vec![TabEvent::Activate(1)]);
         frame(vec![]);
@@ -4455,7 +4556,7 @@ mod tests {
         assert_eq!(out, vec![TabEvent::Close(1)]);
         // `×` of the inactive tab: shown on hover, then clicked. The tab
         // must stay "hovered" while the pointer is on its `×`.
-        let cross = egui::pos2(8.0 + 200.0 + 2.0 + 200.0 - 6.0 - 8.0, 18.0);
+        let cross = egui::pos2(first + 200.0 + 2.0 + 200.0 - 6.0 - 8.0, 18.0);
         frame(vec![egui::Event::PointerMoved(cross)]);
         frame(vec![]);
         let out = frame(click(cross, egui::PointerButton::Primary));

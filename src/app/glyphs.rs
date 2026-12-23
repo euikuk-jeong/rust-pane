@@ -2,7 +2,9 @@
 //! with the painter instead of font symbols: a symbol's look depends on
 //! the font, and some showed as a box (`✕`, see the preview's find bar).
 
-use eframe::egui::{self, Color32, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Vec2};
+use eframe::egui::{
+    self, Color32, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Glyph {
@@ -11,6 +13,25 @@ pub enum Glyph {
     FoldLeft,
     Up,
     Down,
+    /// A built-in disk, and drives in general.
+    Disk,
+    Usb,
+    Network,
+    Optical,
+    /// Folder tabs.
+    Tabs,
+}
+
+impl Glyph {
+    pub fn of_volume(kind: crate::platform::volumes::Kind) -> Self {
+        use crate::platform::volumes::Kind;
+        match kind {
+            Kind::Fixed => Self::Disk,
+            Kind::Removable => Self::Usb,
+            Kind::Network => Self::Network,
+            Kind::Optical => Self::Optical,
+        }
+    }
 }
 
 /// Draws `glyph` in `rect` (a square works best) in `color`.
@@ -45,7 +66,57 @@ pub fn paint(painter: &Painter, rect: Rect, glyph: Glyph, color: Color32) {
         }
         Glyph::Up => chevron(painter, c, r * 0.6, Vec2::UP, stroke),
         Glyph::Down => chevron(painter, c, r * 0.6, Vec2::DOWN, stroke),
+        Glyph::Disk => drive_box(painter, c, r, stroke),
+        Glyph::Usb => {
+            // A stick: the plug above the body.
+            let at = |x: f32, y: f32| c + Vec2::new(x, y) * r;
+            let body = Rect::from_min_max(at(-0.55, -0.25), at(0.55, 0.95));
+            let plug = Rect::from_min_max(at(-0.32, -0.95), at(0.32, -0.25));
+            painter.rect_stroke(body, r * 0.2, stroke, StrokeKind::Middle);
+            painter.rect_stroke(plug, 0.0, stroke, StrokeKind::Middle);
+        }
+        Glyph::Network => {
+            // A drive on a cable.
+            drive_box(painter, c - Vec2::new(0.0, r * 0.4), r, stroke);
+            let y = c.y + r * 0.75;
+            painter.vline(c.x, (c.y + r * 0.1)..=y, stroke);
+            painter.hline((c.x - r * 0.9)..=(c.x + r * 0.9), y, stroke);
+            painter.circle_filled(Pos2::new(c.x, y), r * 0.24, color);
+        }
+        Glyph::Optical => {
+            painter.circle_stroke(c, r * 0.9, stroke);
+            painter.circle_stroke(c, r * 0.28, stroke);
+        }
+        Glyph::Tabs => {
+            // A window with two tabs, the first one in front.
+            let at = |x: f32, y: f32| c + Vec2::new(x, y) * r;
+            let page = Rect::from_min_max(at(-0.95, -0.25), at(0.95, 0.8));
+            painter.rect_stroke(page, r * 0.1, stroke, StrokeKind::Middle);
+            let front = Rect::from_min_max(at(-0.95, -0.8), at(-0.05, -0.25));
+            painter.rect_filled(front.expand(stroke.width / 2.0), r * 0.1, color);
+            let back = vec![at(0.2, -0.75), at(0.95, -0.75), at(0.95, -0.25)];
+            painter.add(Shape::line(back, stroke));
+        }
     }
+}
+
+/// A flat drive with its light, `r` = half of the width.
+fn drive_box(painter: &Painter, c: Pos2, r: f32, stroke: Stroke) {
+    let body = Rect::from_center_size(c, Vec2::new(r * 1.9, r * 1.05));
+    painter.rect_stroke(body, r * 0.2, stroke, StrokeKind::Middle);
+    painter.circle_filled(c + Vec2::new(r * 0.55, 0.0), r * 0.17, stroke.color);
+    painter.hline((c.x - r * 0.6)..=(c.x + r * 0.05), c.y, stroke);
+}
+
+/// Side of a [`mark`].
+pub const MARK: f32 = 16.0;
+
+/// A picture that tells what its row is (drives, tabs), not a button.
+pub fn mark(ui: &mut Ui, glyph: Glyph, height: f32, color: Color32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(MARK, height), Sense::hover());
+    let square = Rect::from_center_size(rect.center(), Vec2::splat(MARK - 2.0));
+    paint(ui.painter(), square, glyph, color);
+    resp
 }
 
 /// A `>`-like stroke of half size `h` pointing toward `dir` (a unit axis).

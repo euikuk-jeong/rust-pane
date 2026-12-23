@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::command_line::{self, CommandEvent, CommandLine};
+use super::glyphs::{self, Glyph};
 use super::grid::{self, Steps};
 use super::icons::Icons;
 use super::pane::{LoadState, Row, TabState};
@@ -170,7 +171,7 @@ pub fn pane_ui(
     history: &[String],
     rename: Option<&mut RenameEdit>,
     cut_names: Option<&HashSet<OsString>>,
-    drives: Option<&[(PathBuf, String)]>,
+    drives: Option<&[DriveTab]>,
     thumbs: &mut Thumbs,
     icons: &Icons,
     look: PaneLook,
@@ -324,37 +325,49 @@ fn body(
     }
 }
 
-/// One chip per volume (path, label); the one holding the pane's folder
+/// A button of the drive row.
+pub struct DriveTab {
+    pub path: PathBuf,
+    pub label: String,
+    pub hover: String,
+}
+
+/// A picture of a drive, then one chip per volume; the one holding the pane's folder
 /// is raised (list fill, outline). Neutral colors: the accent belongs to
 /// the active pane's outline only.
 fn drive_tabs(
     ui: &mut Ui,
-    drives: &[(PathBuf, String)],
+    drives: &[DriveTab],
     current: &Path,
     pal: &Palette,
     out: &mut PaneOutput,
 ) {
-    let paths: Vec<PathBuf> = drives.iter().map(|(p, _)| p.clone()).collect();
+    let paths: Vec<PathBuf> = drives.iter().map(|d| d.path.clone()).collect();
     let selected = layout::best_match(&paths, current);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
-        for (i, (drive, label)) in drives.iter().enumerate() {
-            let resp = drive_chip(ui, label, selected == Some(i), pal)
-                .on_hover_text(name::display(drive.as_os_str()));
+        let height = ui.text_style_height(&TextStyle::Body) + CHIP_PAD.y;
+        glyphs::mark(ui, Glyph::Disk, height, pal.weak_fg).on_hover_text("드라이브");
+        ui.add_space(tab_bar::MARK_GAP);
+        for (i, drive) in drives.iter().enumerate() {
+            let resp =
+                drive_chip(ui, &drive.label, selected == Some(i), pal).on_hover_text(&drive.hover);
             if resp.clicked() {
-                out.drive_clicked = Some(drive.clone());
+                out.drive_clicked = Some(drive.path.clone());
                 out.interacted = true;
             }
         }
     });
 }
 
+const CHIP_PAD: Vec2 = Vec2::new(16.0, 6.0);
+
 fn drive_chip(ui: &mut Ui, label: &str, selected: bool, pal: &Palette) -> egui::Response {
     let font = TextStyle::Body.resolve(ui.style());
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
-    let size = galley.size() + Vec2::new(16.0, 6.0);
+    let size = galley.size() + CHIP_PAD;
     let (rect, resp) = ui.allocate_exact_size(size, Sense::CLICK);
     resp.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label)

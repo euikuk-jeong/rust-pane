@@ -68,7 +68,7 @@ pub fn sections(is_mac: bool) -> Vec<Section> {
             title: "파일 작업",
             rows: vec![
                 (k("F3"), "미리보기 (별도 창, Markdown은 서식 · M 원문)"),
-                (k("F4"), "외부 앱으로 열기"),
+                (k("F4"), "외부 앱으로 열기 (⚙ F4 연결 앱에서 지정)"),
                 (k("F6 / Shift+F6"), "다른 pane으로 복사 / 이동 (확인창)"),
                 (k("F2"), "이름 변경 (F2 다시: 선택 범위 바꾸기)"),
                 (

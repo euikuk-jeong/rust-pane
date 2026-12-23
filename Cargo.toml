@@ -64,10 +64,6 @@ rfd = "0.17"
 pulldown-cmark = { version = "0.13", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# `statfs` `MNT_LOCAL`: no thumbnails on network volumes by default.
-# Already in the tree (std, eframe). Alternative: `nix` (a larger wrapper
-# for one call).
-libc = "0.2"
 # Right-click menu: "Finder에서 보기" and "다음으로 열기" (NSWorkspace,
 # Launch Services). Already in the tree (arboard, rfd). Alternative:
 # `open -R` (one file at a time, no app list).
@@ -79,6 +75,10 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 trash = { version = "~5.2", default-features = false, features = ["chrono"] }
 
 [target.'cfg(unix)'.dependencies]
+# `statfs`: total and free space of a volume (sidebar), and on macOS
+# `MNT_LOCAL` (no thumbnails on network volumes by default). Already in the
+# tree (std, eframe). Alternative: `nix` (a larger wrapper for one call).
+libc = "0.2"
 # Open a file with the OS default app (macOS `open`, Linux `xdg-open`)
 # from an OsStr path. Alternative: own `open` command (more code).
 # Windows calls `ShellExecuteExW` itself (`platform`): this crate cannot
@@ -90,7 +90,9 @@ open = "5.4.5"
 # mask, touches no drive, so a dead network drive cannot stall it).
 # Alternative: probe `A:\`..`Z:\` with `fs::metadata` (can hang per drive).
 # 0.61 is already in the tree via winit's dependencies.
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+# `Win32_System_Diagnostics_Debug`: `SetThreadErrorMode`, no "insert a disk"
+# box when an empty card reader is asked for its free space.
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug"] }
 # Right-click menu: Explorer's own menu (`IContextMenu`, COM). 0.62 is
 # already in the tree via `trash`. Alternative: `windows-sys` (raw COM
 # vtables by hand: much more unsafe code).

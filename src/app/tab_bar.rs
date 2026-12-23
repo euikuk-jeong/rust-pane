@@ -10,6 +10,7 @@ use eframe::egui::{
 };
 
 use super::elide;
+use super::glyphs::{self, Glyph};
 use super::tabs::LockKind;
 use super::theme::Palette;
 use super::view::DragFiles;
@@ -18,6 +19,9 @@ const MIN_TAB_WIDTH: f32 = 80.0;
 const MAX_TAB_WIDTH: f32 = 200.0;
 const PLUS_WIDTH: f32 = 24.0;
 const GAP: f32 = 2.0;
+/// Extra space after the picture at the start of the bar (the drive row
+/// has the same, so the first tab and the first drive line up).
+pub const MARK_GAP: f32 = 4.0;
 
 /// What the bar shows of one tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,7 +90,8 @@ pub fn tab_bar(
     let mut events = Vec::new();
     let height = ui.text_style_height(&TextStyle::Body) + 8.0;
     let font = TextStyle::Body.resolve(ui.style());
-    let width = tab_width(ui.available_width() - PLUS_WIDTH - GAP, tabs.len());
+    let mark = glyphs::MARK + MARK_GAP + GAP;
+    let width = tab_width(ui.available_width() - mark - PLUS_WIDTH - GAP, tabs.len());
     // Scroll the active tab into view when it changes (new tab, Ctrl+Tab)
     // or the bar width does (window resized: E2E E1).
     let shown_id = id.with("tab-bar-active");
@@ -97,6 +102,8 @@ pub fn tab_bar(
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = GAP;
+        glyphs::mark(ui, Glyph::Tabs, height, pal.weak_fg).on_hover_text("폴더 탭");
+        ui.add_space(MARK_GAP);
         // A plain mouse wheel scrolls the tabs (egui scrolls a
         // horizontal-only area only with Shift otherwise), as in the list
         // view.
@@ -515,8 +522,9 @@ mod tests {
         for _ in 0..3 {
             frame(&ctx, 600.0, &tabs, 0, vec![]);
         }
-        // The left part of a tab (its `×` is on the right).
-        let at = Pos2::new(24.0, 20.0);
+        // The left part of the first tab (its `×` is on the right), past
+        // the picture.
+        let at = Pos2::new(24.0 + glyphs::MARK + MARK_GAP + GAP, 20.0);
         let wheel = egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
             delta: Vec2::new(0.0, -2000.0),

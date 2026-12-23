@@ -16,6 +16,77 @@ pub fn list() -> Vec<PathBuf> {
     imp::list()
 }
 
+/// What a volume is, for its picture in the sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Kind {
+    #[default]
+    Fixed,
+    /// USB stick, card reader; on macOS any other local volume in
+    /// `/Volumes`.
+    Removable,
+    Network,
+    Optical,
+}
+
+/// Bytes of a volume. `free` is what this user may still write (quotas).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Space {
+    pub total: u64,
+    pub free: u64,
+}
+
+impl Space {
+    /// Used part, 0 to 1.
+    pub fn used(self) -> f32 {
+        let used = self.total.saturating_sub(self.free);
+        (used as f64 / self.total.max(1) as f64) as f32
+    }
+
+    /// Less than a tenth free, as Explorer's red bar.
+    pub fn low(self) -> bool {
+        self.free < self.total / 10
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Info {
+    pub kind: Kind,
+    /// `None`: no disk in the drive, a share out of reach.
+    pub space: Option<Space>,
+}
+
+/// Kind and space of the volume mounted at `root`. Waits on a dead network
+/// drive (maybe a minute): off the UI thread, one thread per volume.
+pub fn info(root: &Path) -> Info {
+    let (kind, space) = imp::info(root);
+    Info {
+        kind,
+        // A drive without a disk may report zero bytes.
+        space: space.filter(|s| s.total > 0),
+    }
+}
+
+/// Total and free bytes from `statfs`, and its answer for more.
+#[cfg(unix)]
+fn statfs(root: &Path) -> Option<(Space, libc::statfs)> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(root.as_os_str().as_bytes()).ok()?;
+    // SAFETY: a plain C struct the call below fills in.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is NUL-terminated and outlives the call.
+    if unsafe { libc::statfs(path.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    // The field types differ between macOS and Linux.
+    #[allow(clippy::unnecessary_cast)]
+    let (block, blocks, free) = (st.f_bsize as u64, st.f_blocks as u64, st.f_bavail as u64);
+    let space = Space {
+        total: blocks.saturating_mul(block),
+        free: free.saturating_mul(block),
+    };
+    Some((space, st))
+}
+
 /// Folders directly inside `dir`, sorted by name; `skip` drops entries
 /// that are the same folder as it (e.g. `/Volumes/Macintosh HD` → `/`).
 /// A missing or unreadable `dir` gives none.
@@ -36,6 +107,7 @@ pub fn mounts_in(dir: &Path, skip: Option<&Path>) -> Vec<PathBuf> {
 
 #[cfg(target_os = "macos")]
 mod imp {
+    use super::{Kind, Space};
     use std::path::{Path, PathBuf};
 
     pub fn list() -> Vec<PathBuf> {
@@ -44,21 +116,80 @@ mod imp {
         v.extend(super::mounts_in(Path::new("/Volumes"), Some(root)));
         v
     }
+
+    pub fn info(root: &Path) -> (Kind, Option<Space>) {
+        let Some((space, st)) = super::statfs(root) else {
+            return (Kind::default(), None);
+        };
+        let fs: Vec<u8> = st
+            .f_fstypename
+            .iter()
+            .take_while(|c| **c != 0)
+            .map(|c| *c as u8)
+            .collect();
+        let kind = if st.f_flags & libc::MNT_LOCAL as u32 == 0 {
+            Kind::Network
+        } else if matches!(fs.as_slice(), b"cd9660" | b"udf" | b"cddafs") {
+            Kind::Optical
+        } else if root == Path::new("/") {
+            Kind::Fixed
+        } else {
+            Kind::Removable
+        };
+        (kind, Some(space))
+    }
 }
 
 #[cfg(windows)]
 mod imp {
-    use std::path::PathBuf;
+    use super::{Kind, Space};
+    use std::path::{Path, PathBuf};
 
     pub fn list() -> Vec<PathBuf> {
         // SAFETY: no arguments; returns a bit mask (0 on failure).
         let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
         super::drives_from_mask(mask)
     }
+
+    pub fn info(root: &Path) -> (Kind, Option<Space>) {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW};
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            SEM_FAILCRITICALERRORS, SetThreadErrorMode,
+        };
+        // winbase.h
+        const DRIVE_REMOVABLE: u32 = 2;
+        const DRIVE_REMOTE: u32 = 4;
+        const DRIVE_CDROM: u32 = 5;
+
+        let wide: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: `wide` is NUL-terminated.
+        let kind = match unsafe { GetDriveTypeW(wide.as_ptr()) } {
+            DRIVE_REMOVABLE => Kind::Removable,
+            DRIVE_REMOTE => Kind::Network,
+            DRIVE_CDROM => Kind::Optical,
+            _ => Kind::Fixed,
+        };
+        let (mut free, mut total, mut old_mode) = (0u64, 0u64, 0u32);
+        // SAFETY: `wide` is NUL-terminated, the out pointers are valid for
+        // the calls. The error mode is this thread's own and is put back.
+        let ok = unsafe {
+            // No "insert a disk" box for an empty drive.
+            let set = SetThreadErrorMode(SEM_FAILCRITICALERRORS, &mut old_mode);
+            let ok =
+                GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, std::ptr::null_mut());
+            if set != 0 {
+                SetThreadErrorMode(old_mode, std::ptr::null_mut());
+            }
+            ok
+        };
+        (kind, (ok != 0).then_some(Space { total, free }))
+    }
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
 mod imp {
+    use super::{Kind, Space};
     use std::path::{Path, PathBuf};
 
     pub fn list() -> Vec<PathBuf> {
@@ -70,6 +201,11 @@ mod imp {
         }
         v.extend(super::mounts_in(Path::new("/mnt"), None));
         v
+    }
+
+    /// Kinds are not told apart (development only).
+    pub fn info(root: &Path) -> (Kind, Option<Space>) {
+        (Kind::default(), super::statfs(root).map(|(space, _)| space))
     }
 }
 
@@ -99,6 +235,45 @@ mod tests {
                 PathBuf::from("Z:\\")
             ]
         );
+    }
+
+    #[test]
+    fn info_of_the_system_volume_and_of_none() {
+        let root = list().into_iter().find(|p| info(p).space.is_some());
+        let got = info(&root.expect("a readable volume"));
+        let space = got.space.unwrap();
+        assert!(space.total > 0 && space.free <= space.total, "{space:?}");
+        let dir = TempDir::new().unwrap();
+        assert_eq!(info(&dir.path().join("gone")).space, None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn system_drive_is_fixed_with_space() {
+        let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        let got = info(&PathBuf::from(format!("{sys}\\")));
+        assert_eq!(got.kind, Kind::Fixed);
+        assert!(got.space.is_some());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn root_is_fixed_with_space() {
+        let got = info(Path::new("/"));
+        assert_eq!(got.kind, Kind::Fixed);
+        assert!(got.space.is_some());
+    }
+
+    #[test]
+    fn used_part_and_low_space() {
+        let space = |total, free| Space { total, free };
+        assert_eq!(space(100, 25).used(), 0.75);
+        assert_eq!(space(100, 0).used(), 1.0);
+        // Free above total (odd quotas) and an empty answer stay in range.
+        assert_eq!(space(100, 150).used(), 0.0);
+        assert_eq!(space(0, 0).used(), 0.0);
+        assert!(space(100, 9).low());
+        assert!(!space(100, 10).low());
     }
 
     #[test]
