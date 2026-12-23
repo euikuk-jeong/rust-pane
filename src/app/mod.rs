@@ -2164,8 +2164,7 @@ impl RustPaneApp {
                     Some(show) => self.show_sidebar = show,
                     None => {
                         self.notice = Some(Notice {
-                            text: "창이 좁아 사이드바를 표시할 수 없습니다. 창을 넓혀 주세요"
-                                .into(),
+                            text: sidebar::NO_ROOM.into(),
                             error: false,
                         });
                     }

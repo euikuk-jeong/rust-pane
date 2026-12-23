@@ -109,28 +109,14 @@ pub fn status_bar(
     let mut out = StatusOutput::default();
     let h = ui.spacing().interact_size.y;
     let total = ui.available_width();
-    // The jobs area shares the right zone with ⚙.
-    let right_w = 240.0_f32.min(total * 0.3);
     let left_w = (total * 0.3).min(360.0);
     ui.horizontal(|ui| {
         zone(ui, left_w, h, |ui| {
             ui.add(egui::Label::new(info).truncate());
         });
         ui.separator();
-        let mid_w = (ui.available_width() - right_w).max(0.0);
-        zone(ui, mid_w, h, |ui| {
-            if let Some((text, tone)) = msg {
-                let color = match tone {
-                    Tone::Normal => pal.text_fg,
-                    Tone::Weak => pal.weak_fg,
-                    Tone::Warn => pal.warn_fg,
-                    Tone::Error => pal.error_fg,
-                };
-                let resp =
-                    ui.add(egui::Label::new(egui::RichText::new(&text).color(color)).truncate());
-                resp.on_hover_text(text);
-            }
-        });
+        // ⚙ and the jobs from the right end, then the message in all that
+        // is left.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let (resp, chosen) =
                 glyphs::menu_button(ui, Glyph::Gear, pal, |ui| prefs_menu(ui, prefs));
@@ -146,6 +132,19 @@ pub fn status_bar(
                     .on_hover_text("작업 창 (Cmd/Ctrl+J)");
                 out.jobs_clicked = resp.clicked();
             }
+            let rest = ui.available_width().max(0.0);
+            zone(ui, rest, h, |ui| {
+                if let Some((text, tone)) = msg {
+                    let color = match tone {
+                        Tone::Normal => pal.text_fg,
+                        Tone::Weak => pal.weak_fg,
+                        Tone::Warn => pal.warn_fg,
+                        Tone::Error => pal.error_fg,
+                    };
+                    // A cut label shows all of its text as a tooltip itself.
+                    ui.add(egui::Label::new(egui::RichText::new(text).color(color)).truncate());
+                }
+            });
         });
     });
     out
@@ -279,5 +278,93 @@ mod tests {
             message(None, None, &failed, 0),
             Some(("오류: denied".into(), Tone::Error))
         );
+    }
+
+    /// Texts of the bar in a window `width` wide, with their boxes; the
+    /// pointer rests on `hover`.
+    fn drawn(
+        width: f32,
+        msg: &str,
+        jobs: Option<&str>,
+        hover: Option<egui::Pos2>,
+    ) -> Vec<(String, egui::Rect)> {
+        let ctx = egui::Context::default();
+        super::super::theme::install_style(&ctx);
+        let pal = Palette::for_visuals(&ctx.style().visuals);
+        let mut prefs = ViewPrefs {
+            theme: Theme::System,
+            show_hidden: true,
+            show_sidebar: true,
+            show_drive_tabs: true,
+            show_tab_bar_always: true,
+            confirm_trash: true,
+            right_click_shell_menu: false,
+        };
+        let mut texts = Vec::new();
+        for frame in 0..8 {
+            let screen = egui::vec2(width, 500.0);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
+                time: Some(f64::from(frame)),
+                events: hover
+                    .filter(|_| frame == 1)
+                    .map(egui::Event::PointerMoved)
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+                    let msg = Some((msg.to_owned(), Tone::Weak));
+                    let jobs = jobs.map(|j| (j.to_owned(), false));
+                    status_bar(ui, "info", msg, jobs, &mut prefs, &pal);
+                });
+            });
+            let shown = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => {
+                    Some((t.galley.text().to_string(), t.visual_bounding_rect()))
+                }
+                _ => None,
+            });
+            texts = shown.collect();
+        }
+        texts
+    }
+
+    /// Main window's least width (`main.rs`).
+    const MIN_WINDOW: f32 = 800.0;
+
+    #[test]
+    fn the_message_takes_all_the_room_beside_the_right_end() {
+        let long = "x".repeat(400);
+        for jobs in [None, Some("jobs jobs jobs jobs")] {
+            for width in [MIN_WINDOW, 1000.0, 1300.0] {
+                let texts = drawn(width, &long, jobs, None);
+                let find = |t: &str| texts.iter().find(|(x, _)| x == t).unwrap().1;
+                let msg = find(&long);
+                // The leftmost thing of the right end.
+                let next = find(jobs.unwrap_or("숨김 표시"));
+                assert!(msg.right() <= next.left(), "{width}: {texts:?}");
+                assert!(next.left() - msg.right() < 30.0, "{width}: {texts:?}");
+                // Korean letters are as wide as the font is high; the test
+                // fonts have none, so count.
+                let hint = super::super::sidebar::NO_ROOM.chars().count() as f32 * 14.0;
+                assert!(msg.width() >= hint, "{width}: {} < {hint}", msg.width());
+            }
+        }
+    }
+
+    #[test]
+    fn a_cut_message_has_one_tooltip() {
+        let long = "x".repeat(400);
+        let at = drawn(MIN_WINDOW, &long, None, None)
+            .into_iter()
+            .find(|(t, _)| *t == long)
+            .unwrap()
+            .1
+            .center();
+        let texts = drawn(MIN_WINDOW, &long, None, Some(at));
+        let shown = texts.iter().filter(|(t, _)| *t == long).count();
+        assert_eq!(shown, 2, "the label and one tooltip");
     }
 }

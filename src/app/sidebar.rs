@@ -22,6 +22,10 @@ pub const TOGGLE_KEYS: &str = if cfg!(target_os = "macos") {
     "Ctrl+F1"
 };
 
+/// The answer to those keys in a window too narrow for the sidebar.
+/// Short: it shows in narrow windows only (E2E sidebarkey I1).
+pub const NO_ROOM: &str = "사이드바를 보려면 창을 넓혀 주세요";
+
 #[derive(Debug, Default)]
 pub struct SidebarOutput {
     pub navigate: Option<PathBuf>,
