@@ -120,7 +120,22 @@ pub fn command_field(
     if output.response.clicked() || output.response.gained_focus() {
         events.push(CommandEvent::Activated);
     }
-    if std::mem::take(&mut line.grab_focus) {
+    // The arrow that asked for the field is also egui's "focus the widget
+    // that way", read from this frame's input: focus taken now would move on
+    // to the other pane's field. Take it in the next frame.
+    let sideways = |e: &egui::Event| {
+        matches!(
+            e,
+            egui::Event::Key {
+                key: Key::ArrowLeft | Key::ArrowRight,
+                pressed: true,
+                ..
+            }
+        )
+    };
+    if line.grab_focus && ui.input(|i| i.raw.events.iter().any(sideways)) {
+        ui.ctx().request_repaint();
+    } else if std::mem::take(&mut line.grab_focus) {
         // The caret after what is there.
         let end = line.text.chars().count();
         path_bar::focus_select(ui.ctx(), &output, id, end, end);
@@ -221,6 +236,46 @@ mod tests {
                 "{k:?} {out:?}"
             );
             assert_eq!(line.text, "git");
+        }
+    }
+
+    /// The arrow that asks for a field is also egui's "focus the widget
+    /// that way", and the other pane's field lies there.
+    #[test]
+    fn the_arrow_that_enters_stays_in_its_own_field() {
+        let frame = |ctx: &egui::Context, lines: &mut [CommandLine; 2], events| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 100.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let min = ui.cursor().min;
+                    for (p, line) in lines.iter_mut().enumerate() {
+                        let at = min + egui::vec2(300.0 * p as f32, 0.0);
+                        let rect = Rect::from_min_size(at, egui::vec2(200.0, 24.0));
+                        command_field(ui, Id::new(p), rect, line);
+                    }
+                });
+            });
+        };
+        for p in [0, 1] {
+            for arrow in [Key::ArrowLeft, Key::ArrowRight] {
+                let ctx = egui::Context::default();
+                let mut lines: [CommandLine; 2] = Default::default();
+                frame(&ctx, &mut lines, Vec::new());
+                // The app asks for the field in the frame that has the key.
+                lines[p].grab_focus = true;
+                frame(&ctx, &mut lines, vec![key(arrow)]);
+                frame(&ctx, &mut lines, Vec::new());
+                frame(&ctx, &mut lines, Vec::new());
+                let has = |p: usize| ctx.memory(|m| m.has_focus(field_id(Id::new(p))));
+                assert!(has(p), "pane {p} {arrow:?}: other pane {}", has(1 - p));
+            }
         }
     }
 
