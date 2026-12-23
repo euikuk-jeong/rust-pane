@@ -81,7 +81,12 @@ fn start(dir: &Path, command: &str) -> io::Result<()> {
 
 /// The script the terminal runs: it removes itself, goes to `dir`, runs
 /// `command` in the user's shell (interactive, so aliases work) and stays
-/// in that shell.
+/// in a shell there.
+///
+/// One shell runs the command and then `exec`s the next: a second shell
+/// started after it found the terminal still held by the finished
+/// command's process group and took no input. The `trap` keeps `Ctrl+C`
+/// from ending the shell together with the command (zsh).
 #[cfg(unix)]
 fn script(dir: &Path, command: &str) -> Vec<u8> {
     use std::os::unix::ffi::OsStrExt;
@@ -100,9 +105,14 @@ fn script(dir: &Path, command: &str) -> Vec<u8> {
     };
     let mut out = b"#!/bin/sh\nrm -f -- \"$0\"\ncd -- ".to_vec();
     out.extend(quoted(dir.as_os_str().as_bytes()));
-    out.extend_from_slice(b" || exit 1\nshell=\"${SHELL:-/bin/sh}\"\n\"$shell\" -i -c ");
-    out.extend(quoted(command.as_bytes()));
-    out.extend_from_slice(b"\nexec \"$shell\" -i\n");
+    out.extend_from_slice(
+        b" || exit 1\nexport SHELL=\"${SHELL:-/bin/sh}\"\nexec \"$SHELL\" -i -c ",
+    );
+    let mut run = b"trap : INT\n".to_vec();
+    run.extend_from_slice(command.as_bytes());
+    run.extend_from_slice(b"\nexec \"$SHELL\" -i");
+    out.extend(quoted(&run));
+    out.push(b'\n');
     out
 }
 
@@ -185,6 +195,54 @@ mod tests {
         assert!(status.success());
         assert_eq!(fs::read_to_string(folder.join("marker")).unwrap(), "a b\n");
         assert!(!file.exists());
+    }
+
+    /// Under a real terminal (the `script` program), after an external
+    /// command the shell left behind still takes input.
+    #[cfg(unix)]
+    #[test]
+    fn shell_takes_input_after_the_command() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+        let dir = TempDir::new().unwrap();
+        let shell = if cfg!(target_os = "macos") {
+            "/bin/zsh"
+        } else {
+            "/bin/bash"
+        };
+        let file = write_script(dir.path(), "sleep 0.2").unwrap();
+        let mut terminal = Command::new("script");
+        if cfg!(target_os = "macos") {
+            terminal.args(["-q", "/dev/null", "sh"]).arg(&file);
+        } else {
+            let run = format!("sh '{}'", file.display());
+            terminal.args(["-qec", &run, "/dev/null"]);
+        }
+        let mut child = terminal
+            .env("SHELL", shell)
+            // No startup files of whoever runs the test.
+            .env("HOME", dir.path())
+            .env("ZDOTDIR", dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // Kept open until the end: `script` stops when its input does.
+        let mut input = child.stdin.take().unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        input.write_all(b"echo ok > after\nexit\n").unwrap();
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(15) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("after")).unwrap(),
+            "ok\n"
+        );
     }
 
     /// `& exit` closes the window the test opens.
