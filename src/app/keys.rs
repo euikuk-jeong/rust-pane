@@ -54,6 +54,8 @@ pub enum Action {
     PatternDeselect,
     /// `F1`: shortcut overlay.
     Help,
+    /// win `Ctrl+F1`, mac `Cmd+Option+S`: show or fold the sidebar.
+    ToggleSidebar,
     /// `F6`: copy to the other pane (confirm dialog).
     CopyFiles,
     /// `Shift+F6`: move to the other pane (confirm dialog).
@@ -145,6 +147,7 @@ impl Action {
                 | Action::ClipPaste
                 | Action::FolderSize
                 | Action::OpenExternal
+                | Action::ToggleSidebar
         )
     }
 }
@@ -313,6 +316,10 @@ pub fn action_for(key: Key, physical: Option<Key>, m: Modifiers, is_mac: bool) -
         Key::F6 if cmd => Some(Sort(SortKey::Size)),
         Key::R if cmd => Some(Refresh),
         Key::F1 if none => Some(Help),
+        // macOS itself takes Ctrl+F1 and Cmd+F1; Finder's key there, by
+        // position (Option+S types `ß`).
+        Key::F1 if !is_mac && cmd => Some(ToggleSidebar),
+        _ if is_mac && only(m, true, false, true) && is(Key::S) => Some(ToggleSidebar),
         Key::F3 if none => Some(Preview),
         Key::F4 if none => Some(OpenExternal),
         // Batch 2 item 6 (2026-12-21): F6 copies, Shift+F6 moves, F5
@@ -609,8 +616,25 @@ mod tests {
     fn help_key() {
         for mac in [false, true] {
             assert_eq!(act(Key::F1, NONE, mac), Some(Action::Help));
-            assert_eq!(act(Key::F1, cmd(mac), mac), None);
         }
+    }
+
+    #[test]
+    fn sidebar_key() {
+        assert_eq!(act(Key::F1, cmd(false), false), Some(Action::ToggleSidebar));
+        assert_eq!(act(Key::F1, cmd(false) | SHIFT, false), None);
+        assert_eq!(act(Key::F1, cmd(true), true), None);
+        let finder = cmd(true) | ALT;
+        assert_eq!(act(Key::S, finder, true), Some(Action::ToggleSidebar));
+        // Another layout: the key where S is.
+        assert_eq!(
+            action_for(Key::O, Some(Key::S), finder, true),
+            Some(Action::ToggleSidebar)
+        );
+        // Windows Ctrl+Alt is AltGr: typing.
+        assert_eq!(act(Key::S, cmd(false) | ALT, false), None);
+        // Held: folds once, no flicker.
+        assert!(Action::ToggleSidebar.once_per_press());
     }
 
     #[test]

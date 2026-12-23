@@ -21,6 +21,7 @@ use super::icons::Icons;
 use super::pane::{LoadState, Row, TabState};
 use super::path_bar::{self, PathBarEvent, PathEdit};
 use super::rename::RenameEdit;
+use super::sidebar;
 use super::tab_bar::{self, TabEvent, TabInfo};
 use super::theme::Palette;
 use super::thumbs::{self, Thumbs};
@@ -30,6 +31,7 @@ use crate::filesystem::listing::Entry;
 use crate::filesystem::sort::SortKey;
 use crate::filesystem::{format, name, preview};
 use crate::platform;
+use crate::platform::volumes::{Info, Space};
 
 /// How the pane looks this frame (settings and state from the app).
 #[derive(Debug, Clone, Copy)]
@@ -329,12 +331,14 @@ fn body(
 pub struct DriveTab {
     pub path: PathBuf,
     pub label: String,
-    pub hover: String,
+    /// What is known by now of its volume.
+    pub info: Info,
 }
 
-/// A picture of a drive, then one chip per volume; the one holding the pane's folder
-/// is raised (list fill, outline). Neutral colors: the accent belongs to
-/// the active pane's outline only.
+/// A picture of a drive, then one chip per volume; the one holding the
+/// pane's folder is raised (list fill, outline), and its space is at the
+/// right end of the row. Neutral colors: the accent belongs to the active
+/// pane's outline only.
 fn drive_tabs(
     ui: &mut Ui,
     drives: &[DriveTab],
@@ -350,14 +354,73 @@ fn drive_tabs(
         glyphs::mark(ui, Glyph::Disk, height, pal.weak_fg).on_hover_text("드라이브");
         ui.add_space(tab_bar::MARK_GAP);
         for (i, drive) in drives.iter().enumerate() {
-            let resp =
-                drive_chip(ui, &drive.label, selected == Some(i), pal).on_hover_text(&drive.hover);
+            let resp = drive_chip(ui, &drive.label, selected == Some(i), pal)
+                .on_hover_text(sidebar::volume_hover(&drive.path, drive.info));
             if resp.clicked() {
                 out.drive_clicked = Some(drive.path.clone());
                 out.interacted = true;
             }
         }
+        // A line of its own when the chips leave no room. By the widest
+        // short text, not this drive's, so the list below stays in place
+        // when the drive (or its free space) changes.
+        let font = TextStyle::Small.resolve(ui.style());
+        let galley = |text: String| {
+            ui.painter()
+                .layout_no_wrap(text, font.clone(), Color32::PLACEHOLDER)
+        };
+        let widest = galley("1023GB 남음".into()).size().x;
+        let forms = selected.and_then(|i| {
+            let drive = &drives[i];
+            let space = drive.info.space?;
+            Some((drive, space, sidebar::space_forms(space).map(&galley)))
+        });
+        if ui.available_size_before_wrap().x < SPACE_GAP + widest {
+            ui.end_row();
+            // Keeps the line without a space too.
+            ui.allocate_exact_size(Vec2::new(0.0, height), Sense::hover());
+        }
+        if let Some((drive, space, forms)) = forms {
+            let room = ui.available_size_before_wrap().x - SPACE_GAP;
+            let fits = forms.iter().find(|g| g.size().x <= room);
+            if let Some(text) = fits.or(forms.last()) {
+                drive_space(ui, text.clone(), space, height, pal)
+                    .on_hover_text(sidebar::volume_hover(&drive.path, drive.info));
+            }
+        }
     });
+}
+
+/// Least gap between the last drive chip and the space text.
+const SPACE_GAP: f32 = 10.0;
+
+/// The space of the pane's drive at the right end of the drive row: text,
+/// and the bar of the sidebar under it.
+fn drive_space(
+    ui: &mut Ui,
+    text: Arc<egui::Galley>,
+    space: Space,
+    height: f32,
+    pal: &Palette,
+) -> egui::Response {
+    const BAR_GAP: f32 = 1.0;
+    // The last point stays free: a full line could wrap by rounding.
+    let end = 1.0;
+    let size = Vec2::new(text.size().x, height);
+    ui.add_space((ui.available_size_before_wrap().x - size.x - end).max(0.0));
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    let label = text.text().to_owned();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
+    let used = text.size().y + BAR_GAP + sidebar::BAR;
+    let top = rect.top() + (height - used) / 2.0;
+    let bar = Rect::from_min_size(
+        Pos2::new(rect.left(), top + text.size().y + BAR_GAP),
+        Vec2::new(rect.width(), sidebar::BAR),
+    );
+    ui.painter()
+        .galley(Pos2::new(rect.left(), top), text, pal.weak_fg);
+    sidebar::space_bar(ui.painter(), bar, space, pal);
+    resp
 }
 
 const CHIP_PAD: Vec2 = Vec2::new(16.0, 6.0);
@@ -1830,5 +1893,107 @@ mod tests {
         let zoom = vec![egui::Event::PointerMoved(at), egui::Event::Zoom(1.2)];
         let out = run(&ctx, &mut tab, &mut thumbs, vec![vec![], zoom]);
         assert_eq!(out.thumbnail_zoom, Some(1.2));
+    }
+
+    const DISK: Space = Space {
+        total: 4_013_150_000_000,
+        free: 16_430_000_000,
+    };
+
+    /// `count` drives `/a`, `/b`…, all with `space`.
+    fn drives(count: u8, space: Option<Space>) -> Vec<DriveTab> {
+        let drive = |i| {
+            let letter = char::from(b'a' + i);
+            DriveTab {
+                path: format!("/{letter}").into(),
+                label: format!("{}:", letter.to_ascii_uppercase()),
+                info: Info {
+                    space,
+                    ..Info::default()
+                },
+            }
+        };
+        (0..count).map(drive).collect()
+    }
+
+    /// The drive row in `width`: its texts with their boxes, its height.
+    fn drive_row(width: f32, drives: &[DriveTab], at: &str) -> (Vec<(String, Rect)>, f32) {
+        let ctx = egui::Context::default();
+        super::super::theme::install_style(&ctx);
+        let pal = Palette::for_visuals(&ctx.style().visuals);
+        let mut height = 0.0;
+        let mut texts = Vec::new();
+        for _ in 0..3 {
+            let out = ctx.run(input(vec![]), |ctx| {
+                let area = egui::Area::new(Id::new("row")).fixed_pos(Pos2::ZERO);
+                area.show(ctx, |ui| {
+                    ui.set_width(width);
+                    let mut out = PaneOutput::default();
+                    let row = ui.scope(|ui| drive_tabs(ui, drives, Path::new(at), &pal, &mut out));
+                    height = row.response.rect.height();
+                });
+            });
+            let shown = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => {
+                    Some((t.galley.text().to_string(), t.visual_bounding_rect()))
+                }
+                _ => None,
+            });
+            texts = shown.collect();
+        }
+        (texts, height)
+    }
+
+    #[test]
+    fn the_space_of_the_panes_drive_is_at_the_right_end() {
+        let forms = sidebar::space_forms(DISK);
+        for count in [1, 3, 8, 20] {
+            // Shorter as the pane narrows, never back; always there.
+            let mut last = 0;
+            for width in [900.0, 500.0, 300.0, 200.0, 118.0] {
+                let row = drives(count, Some(DISK));
+                let (texts, _) = drive_row(width, &row, "/a/x");
+                let mut space = texts.iter().filter(|(t, _)| forms.contains(t));
+                let (text, rect) = space
+                    .next()
+                    .unwrap_or_else(|| panic!("{count} {width}: {texts:?}"));
+                assert!(space.next().is_none(), "one drive only: {texts:?}");
+                assert!(
+                    rect.right() <= width && rect.right() > width - 6.0,
+                    "{count} {width}: {rect:?}"
+                );
+                for (other, r) in texts.iter().filter(|(t, _)| t != text) {
+                    assert!(!r.intersects(*rect), "{count} {width}: {other} {text}");
+                }
+                if count == 1 {
+                    let form = forms.iter().position(|f| f == text).unwrap();
+                    assert!(form >= last, "{width}: {text}");
+                    last = form;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_drive_row_keeps_its_height_whatever_the_space() {
+        let full = Space {
+            total: 2_000_000_000_000,
+            free: 0,
+        };
+        for count in 1..14 {
+            for width in [118.0, 200.0, 300.0, 420.0] {
+                let height = |space, at| drive_row(width, &drives(count, space), at).1;
+                let known = height(Some(DISK), "/a");
+                assert_eq!(known, height(Some(full), "/a"), "{count} {width}");
+                assert_eq!(known, height(None, "/a"), "no disk: {count} {width}");
+                assert_eq!(known, height(Some(DISK), "/else"), "{count} {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_space_text_without_a_disk() {
+        let (texts, _) = drive_row(500.0, &drives(3, None), "/b");
+        assert_eq!(texts.len(), 3, "{texts:?}");
     }
 }

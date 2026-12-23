@@ -594,18 +594,21 @@ impl RustPaneApp {
 
     /// Drive tabs: volumes, plus home on macOS/Linux (`~`).
     fn drive_tabs(&self) -> Vec<view::DriveTab> {
+        let info = |p: &PathBuf| self.volume_info.get(p).copied().unwrap_or_default();
         let volume = |p: &PathBuf| view::DriveTab {
             path: p.clone(),
             label: sidebar::place_label(p),
-            hover: sidebar::volume_hover(p, self.volume_info.get(p).copied().unwrap_or_default()),
+            info: info(p),
         };
         let mut v: Vec<view::DriveTab> = self.volumes.iter().map(volume).collect();
         if !IS_WINDOWS {
             if let Some(home) = &self.home {
+                // The space of the volume home is on.
+                let on = layout::best_match(&self.volumes, home);
                 v.push(view::DriveTab {
                     path: home.clone(),
                     label: "~".into(),
-                    hover: name::display(home.as_os_str()),
+                    info: on.map(|i| info(&self.volumes[i])).unwrap_or_default(),
                 });
             }
         }
@@ -2156,6 +2159,17 @@ impl RustPaneApp {
                 });
             }
             Action::Help => self.help_open = true,
+            Action::ToggleSidebar => {
+                match layout::sidebar_toggled(self.show_sidebar, window_width(ctx)) {
+                    Some(show) => self.show_sidebar = show,
+                    None => {
+                        self.notice = Some(Notice {
+                            text: sidebar::NO_ROOM.into(),
+                            error: false,
+                        });
+                    }
+                }
+            }
             Action::CopyFiles => self.begin_transfer(Kind::Copy),
             Action::MoveFiles => self.begin_transfer(Kind::Move),
             Action::Rename => self.begin_rename(p),
@@ -3861,8 +3875,7 @@ impl RustPaneApp {
     /// Sidebar, then the two panes with the divider between them.
     fn main_area(&mut self, ctx: &egui::Context, pal: &Palette) {
         self.drop_hover = None;
-        let window_w = ctx.screen_rect().width() * ctx.zoom_factor();
-        if layout::sidebar_shown(self.show_sidebar, window_w) {
+        if layout::sidebar_shown(self.show_sidebar, window_width(ctx)) {
             let (lo, hi) = config::SIDEBAR_WIDTH_RANGE;
             let current = self.panes[self.active].tab().path.clone();
             let mut out = SidebarOutput::default();
@@ -4321,6 +4334,11 @@ impl eframe::App for RustPaneApp {
         // Cancels running jobs and waits briefly for `.part` cleanup.
         self.queue = None;
     }
+}
+
+/// Width of the main window, whatever the zoom.
+fn window_width(ctx: &egui::Context) -> f32 {
+    ctx.screen_rect().width() * ctx.zoom_factor()
 }
 
 /// The OS file dialog for an app, in the folder of `now` or where apps
