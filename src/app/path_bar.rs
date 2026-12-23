@@ -390,7 +390,7 @@ pub fn focus_select(
 
 /// Puts a text field's caret after `text`. egui keeps the old caret when the
 /// text is replaced from outside the field.
-fn caret_to_end(ctx: &egui::Context, id: Id, text: &str) {
+pub fn caret_to_end(ctx: &egui::Context, id: Id, text: &str) {
     let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
     let end = CCursor::new(text.chars().count());
     state.cursor.set_char_range(Some(CCursorRange::one(end)));

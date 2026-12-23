@@ -14,6 +14,7 @@ use eframe::egui::{self, Align2, Color32, Key, Modifiers, Rect, Sense, TextStyle
 
 use super::buttons;
 use super::glyphs::{self, Glyph};
+use super::path_bar;
 use super::theme::Palette;
 use crate::config::{SEARCH_HISTORY_MAX, SavedSearch, SearchKind};
 use crate::filesystem::listing::Entry;
@@ -256,6 +257,8 @@ pub struct SearchWindow {
     focus_name: bool,
     /// Put it in the contents field (`Alt+T`).
     focus_content: bool,
+    /// The fields were filled from the history: carets go after the text.
+    carets_to_end: bool,
     /// The history list is open, with this line chosen.
     history_list: Option<usize>,
     scroll_to_cursor: bool,
@@ -289,6 +292,7 @@ impl SearchWindow {
             scroll_to_cursor: false,
             focus_name: true,
             focus_content: false,
+            carets_to_end: false,
             history_list: None,
             viewport: egui::ViewportId::from_hash_of("file-search"),
             done: 0.0,
@@ -596,6 +600,7 @@ impl SearchWindow {
     fn recall(&mut self, i: usize) {
         if let Some(h) = self.history.get(i) {
             self.form.load(&h.clone());
+            self.carets_to_end = true;
         }
         self.history_list = None;
         self.focus_name = true;
@@ -639,6 +644,7 @@ impl SearchWindow {
         let mut enter = false;
         let focus_name = std::mem::take(&mut self.focus_name);
         let focus_content = std::mem::take(&mut self.focus_content);
+        let carets_to_end = std::mem::take(&mut self.carets_to_end);
         let progress = self.running().then_some(self.done);
         let mut root_enter = false;
         let has_history = !self.history.is_empty();
@@ -650,6 +656,9 @@ impl SearchWindow {
                     .desired_width(width)
                     .hint_text(hint),
             );
+            if carets_to_end {
+                path_bar::caret_to_end(ui.ctx(), r.id, text);
+            }
             enter |= r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             r
         };
@@ -1288,6 +1297,32 @@ mod tests {
         draw(&ctx, &mut w, key(Key::Escape));
         assert_eq!(w.history_list, None);
         assert_eq!(w.form.name, "second");
+    }
+
+    /// Typing goes on after what the history filled in, in every field.
+    #[test]
+    fn the_carets_follow_a_recalled_search() {
+        let t = TempDir::new().unwrap();
+        let s = SavedSearch {
+            name: "한글.txt".into(),
+            content: "needle".into(),
+            ..SavedSearch::default()
+        };
+        let (ctx, mut w) = shown(t.path(), vec![s]);
+        let text = |s: &str| vec![egui::Event::Text(s.into())];
+        let alt = |k| vec![press(k, Modifiers::ALT)];
+        draw(&ctx, &mut w, text("ab"));
+        draw(&ctx, &mut w, alt(Key::T));
+        draw(&ctx, &mut w, text("cd"));
+        assert_eq!((&*w.form.name, &*w.form.content), ("ab", "cd"));
+
+        draw(&ctx, &mut w, alt(Key::ArrowDown));
+        draw(&ctx, &mut w, vec![press(Key::Enter, Modifiers::NONE)]);
+        draw(&ctx, &mut w, text("Y"));
+        draw(&ctx, &mut w, alt(Key::T));
+        draw(&ctx, &mut w, text("Z"));
+        assert_eq!(w.form.name, "한글.txtY");
+        assert_eq!(w.form.content, "needleZ");
     }
 
     /// The list is our own (not an egui menu): the mouse must still work.
