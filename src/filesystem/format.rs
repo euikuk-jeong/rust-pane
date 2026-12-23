@@ -24,6 +24,34 @@ pub fn size(bytes: u64, base: u64) -> String {
     }
 }
 
+/// Size of a disk with three digits and no space ("3.65TB", "15.3GB",
+/// "952GB"), cut and not rounded, as Explorer shows drives: free space is
+/// never shown larger than it is.
+pub fn capacity(bytes: u64, base: u64) -> String {
+    const UNITS: [&str; 7] = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
+    let mut unit = 0;
+    let mut one = 1u64;
+    while unit + 1 < UNITS.len() && bytes / one >= base {
+        one *= base;
+        unit += 1;
+    }
+    let whole = bytes / one;
+    let decimals = match whole {
+        _ if unit == 0 => 0,
+        0..10 => 2,
+        10..100 => 1,
+        _ => 0,
+    };
+    let scale = 10u64.pow(decimals);
+    // `u128`: the rest times 100 may not fit in `u64`.
+    let rest = u128::from(bytes % one) * u128::from(scale) / u128::from(one);
+    let name = UNITS[unit];
+    match decimals {
+        0 => format!("{whole}{name}"),
+        d => format!("{whole}.{rest:0width$}{name}", width = d as usize),
+    }
+}
+
 /// `YYYY-MM-DD HH:MM` in local time.
 pub fn modified(time: SystemTime) -> String {
     let local: chrono::DateTime<chrono::Local> = time.into();
@@ -67,6 +95,23 @@ mod tests {
     fn max_value_stays_in_largest_unit() {
         assert_eq!(size(u64::MAX, 1024), "16 EB");
         assert_eq!(size(u64::MAX, 1000), "18 EB");
+    }
+
+    #[test]
+    fn capacity_has_three_digits_cut() {
+        const G: u64 = 1024 * 1024 * 1024;
+        assert_eq!(capacity(0, 1024), "0B");
+        assert_eq!(capacity(1023, 1024), "1023B");
+        assert_eq!(capacity(1024, 1024), "1.00KB");
+        assert_eq!(capacity(G * 15 + G * 39 / 100, 1024), "15.3GB");
+        assert_eq!(capacity(4_000_785_104_896, 1024), "3.63TB");
+        assert_eq!(capacity(952 * G + G / 2, 1024), "952GB");
+        assert_eq!(capacity(1023 * G, 1024), "1023GB");
+        assert_eq!(capacity(494_384_795_648, 1000), "494GB");
+        // 1.05: the zero after the point stays.
+        assert_eq!(capacity(1_050_000_000, 1000), "1.05GB");
+        assert_eq!(capacity(u64::MAX, 1024), "15.9EB");
+        assert_eq!(capacity(u64::MAX, 1000), "18.4EB");
     }
 
     #[test]

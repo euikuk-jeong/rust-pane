@@ -48,6 +48,11 @@ pub enum JobResult {
     },
     /// Volumes for the sidebar and drive tabs.
     Volumes { generation: u64, list: Vec<PathBuf> },
+    /// Kind and space of one volume.
+    VolumeInfo {
+        path: PathBuf,
+        info: crate::platform::volumes::Info,
+    },
     /// `F7` done in `pane`: the new folder's path.
     Created {
         pane: usize,

@@ -65,8 +65,9 @@ Press `F1` in the app for the full list.
 ### External apps (`F4`)
 
 `F4` opens the selected files in the OS default app. To pick apps by
-extension, edit `config.toml` (Windows `%APPDATA%\rust-pane`, macOS
-`~/Library/Application Support/rust-pane`) while the app is closed:
+extension, use ⚙ → "F4 연결 앱…" (F4 apps). Program arguments can be set only
+in `config.toml` (Windows `%APPDATA%\rust-pane`, macOS
+`~/Library/Application Support/rust-pane`), edited while the app is closed:
 
 ```toml
 [external_apps]

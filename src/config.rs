@@ -83,7 +83,7 @@ pub struct Settings {
     pub window: Option<WindowGeometry>,
     /// Left, then right. Missing entries start at the home folder.
     pub panes: Vec<PaneSettings>,
-    /// `F4` apps, edited by hand (no settings screen yet). Left out of
+    /// `F4` apps (⚙ "F4 연결 앱…", or by hand). Left out of
     /// the M4 export (device-specific program paths).
     pub external_apps: ExternalApps,
     /// `Ctrl+M`: the last rules used and saved presets (in the export).

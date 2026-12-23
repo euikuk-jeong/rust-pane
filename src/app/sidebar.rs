@@ -2,15 +2,18 @@
 //! Like [`super::view`], drawing reports what happened and the caller
 //! changes state.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use eframe::egui;
+use eframe::egui::{self, Color32, Rect, TextStyle};
 
 use super::glyphs::{self, Glyph};
-use super::layout;
 use super::theme::Palette;
 use super::view::DragFiles;
-use crate::filesystem::name;
+use super::{elide, layout};
+use crate::filesystem::{format, name};
+use crate::platform;
+use crate::platform::volumes::{Info, Space};
 
 #[derive(Debug, Default)]
 pub struct SidebarOutput {
@@ -28,6 +31,8 @@ pub struct Places<'a> {
     pub home: Option<&'a Path>,
     pub favorites: &'a [PathBuf],
     pub volumes: &'a [PathBuf],
+    /// What is known by now of `volumes`.
+    pub volume_info: &'a HashMap<PathBuf, Info>,
 }
 
 impl Places<'_> {
@@ -67,13 +72,18 @@ pub fn sidebar_ui(
     let flat = places.flat();
     let highlight = layout::best_match(&flat, current);
     let mut index = 0;
-    // One item; `index` follows `flat` order.
-    let mut item = |ui: &mut egui::Ui, path: &Path, label: String| -> egui::Response {
+    // One item; `index` follows `flat` order. `info`: a volume.
+    let mut item = |ui: &mut egui::Ui, path: &Path, label: String, info: Option<Info>| {
         let selected = highlight == Some(index);
         index += 1;
-        let resp = ui
-            .add(egui::Button::selectable(selected, label).truncate())
-            .on_hover_text(name::display(path.as_os_str()));
+        let resp = match info {
+            None => ui
+                .add(egui::Button::selectable(selected, label).truncate())
+                .on_hover_text(name::display(path.as_os_str())),
+            Some(info) => {
+                volume_row(ui, &label, info, selected, pal).on_hover_text(volume_hover(path, info))
+            }
+        };
         if resp.clicked() {
             out.navigate = Some(path.to_path_buf());
         }
@@ -108,13 +118,13 @@ pub fn sidebar_ui(
         // across the sidebar.
         ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
             if let Some(home) = places.home {
-                item(ui, home, "홈".into());
+                item(ui, home, "홈".into(), None);
             }
 
             ui.add_space(8.0);
             heading(ui, "즐겨찾기", pal);
             for (i, fav) in places.favorites.iter().enumerate() {
-                let resp = item(ui, fav, place_label(fav));
+                let resp = item(ui, fav, place_label(fav), None);
                 resp.context_menu(|ui| {
                     if ui.button("즐겨찾기에서 제거").clicked() {
                         out.remove_favorite = Some(i);
@@ -130,14 +140,129 @@ pub fn sidebar_ui(
                 out.add_favorite = true;
             }
 
-            ui.add_space(8.0);
+            ui.add_space(4.0);
+            ui.separator();
             heading(ui, "볼륨", pal);
             for vol in places.volumes {
-                item(ui, vol, place_label(vol));
+                let info = places.volume_info.get(vol).copied().unwrap_or_default();
+                item(ui, vol, place_label(vol), Some(info));
             }
         });
     });
     out
+}
+
+/// "3.65TB 중 15.3GB 사용 가능".
+fn space_text(s: Space) -> String {
+    let [total, free] = [s.total, s.free].map(|b| format::capacity(b, platform::SIZE_UNIT_BASE));
+    format!("{total} 중 {free} 사용 가능")
+}
+
+/// [`space_text`] and shorter ones for a narrow sidebar, longest first.
+fn space_forms(s: Space) -> [String; 3] {
+    let [total, free] = [s.total, s.free].map(|b| format::capacity(b, platform::SIZE_UNIT_BASE));
+    [
+        space_text(s),
+        format!("{total} 중 {free} 남음"),
+        format!("{free} 남음"),
+    ]
+}
+
+/// Tooltip of a volume: its path, and all of its space line.
+pub fn volume_hover(path: &Path, info: Info) -> String {
+    let path = name::display(path.as_os_str());
+    match info.space {
+        Some(s) => format!("{path}\n{}", space_text(s)),
+        None => path,
+    }
+}
+
+/// Picture, name and free space on one line, a thin bar of the used part
+/// under them.
+fn volume_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    info: Info,
+    selected: bool,
+    pal: &Palette,
+) -> egui::Response {
+    const PAD: f32 = 6.0;
+    const GAP: f32 = 6.0;
+    const BAR: f32 = 3.0;
+    // A long name is cut to this before the space text goes.
+    const MIN_NAME: f32 = 32.0;
+    let line = ui.spacing().interact_size.y;
+    let size = egui::vec2(ui.available_width(), line + BAR + 4.0);
+    // An empty button: fill, hover and focus ring as the other places.
+    let resp = ui.add(egui::Button::selectable(selected, "").min_size(size));
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label)
+    });
+    let rect = resp.rect.shrink2(egui::vec2(PAD, 0.0));
+    let text_y = rect.top() + line / 2.0 + 1.0;
+    let (fg, weak) = if selected {
+        let fg = ui.visuals().selection.stroke.color;
+        (fg, fg)
+    } else {
+        (pal.text_fg, pal.weak_fg)
+    };
+
+    let icon = Rect::from_center_size(
+        egui::pos2(rect.left() + glyphs::MARK / 2.0, text_y),
+        egui::Vec2::splat(glyphs::MARK - 2.0),
+    );
+    glyphs::paint(ui.painter(), icon, Glyph::of_volume(info.kind), fg);
+
+    let galley = |text: &str, style: TextStyle| {
+        let font = style.resolve(ui.style());
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
+    };
+    let left = icon.right() + GAP;
+    let room = rect.right() - left;
+    let full = galley(label, TextStyle::Body);
+    // The longest space text that leaves the name two fifths of the line,
+    // else the shortest beside a name cut further.
+    let leaves = |g: &std::sync::Arc<egui::Galley>, name: f32| {
+        g.size().x + GAP + full.size().x.min(name) <= room
+    };
+    let space = info.space.and_then(|s| {
+        let forms = space_forms(s).map(|t| galley(&t, TextStyle::Small));
+        let fits = forms.iter().find(|g| leaves(g, room * 0.4));
+        let last = forms.last().filter(|g| leaves(g, MIN_NAME));
+        fits.or(last).cloned()
+    });
+    let taken = space.as_ref().map_or(0.0, |g| g.size().x + GAP);
+    let shown = elide::middle(label, |t| {
+        galley(t, TextStyle::Body).size().x <= room - taken
+    });
+    let shown = shown.map_or(full, |t| galley(&t, TextStyle::Body));
+    let painter = ui
+        .painter()
+        .with_clip_rect(resp.rect.intersect(ui.clip_rect()));
+    painter.galley(egui::pos2(left, text_y - shown.size().y / 2.0), shown, fg);
+    if let Some(g) = space {
+        let at = egui::pos2(rect.right() - g.size().x, text_y - g.size().y / 2.0);
+        painter.galley(at, g, weak);
+    }
+
+    if let Some(s) = info.space {
+        let bottom = resp.rect.bottom() - 3.0;
+        let track = Rect::from_min_max(
+            egui::pos2(rect.left(), bottom - BAR),
+            egui::pos2(rect.right(), bottom),
+        );
+        let mut used = track;
+        used.set_width(track.width() * s.used());
+        let fill = if s.low() {
+            pal.error_fg
+        } else {
+            pal.folder_icon
+        };
+        painter.rect_filled(track, BAR / 2.0, pal.pane_border);
+        painter.rect_filled(used, BAR / 2.0, fill);
+    }
+    resp
 }
 
 fn heading(ui: &mut egui::Ui, text: &str, pal: &Palette) {
@@ -167,6 +292,104 @@ mod tests {
         assert_eq!(place_label(Path::new(r"C:\Users")), "Users");
     }
 
+    const SPACE: Space = Space {
+        total: 4_013_150_000_000,
+        free: 16_430_000_000,
+    };
+
+    #[test]
+    fn space_is_total_then_free() {
+        let text = space_text(SPACE);
+        let expected = if platform::SIZE_UNIT_BASE == 1024 {
+            "3.64TB 중 15.3GB 사용 가능"
+        } else {
+            "4.01TB 중 16.4GB 사용 가능"
+        };
+        assert_eq!(text, expected);
+        let info = Info {
+            space: Some(SPACE),
+            ..Info::default()
+        };
+        assert_eq!(volume_hover(Path::new("/x"), info), format!("/x\n{text}"));
+        assert_eq!(volume_hover(Path::new("/x"), Info::default()), "/x");
+    }
+
+    /// Texts of the sidebar at `width`, with their rects.
+    fn drawn(width: f32, volume: &str, info: Info) -> Vec<(String, Rect)> {
+        let ctx = egui::Context::default();
+        super::super::theme::install_style(&ctx);
+        let pal = Palette::for_visuals(&ctx.style().visuals);
+        let volumes = [PathBuf::from(volume)];
+        let known = HashMap::from([(volumes[0].clone(), info)]);
+        let mut texts = Vec::new();
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 500.0),
+                )),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                egui::SidePanel::left("s")
+                    .exact_width(width)
+                    .show(ctx, |ui| {
+                        let places = Places {
+                            home: None,
+                            favorites: &[],
+                            volumes: &volumes,
+                            volume_info: &known,
+                        };
+                        sidebar_ui(ui, &places, Path::new("/elsewhere"), &pal);
+                    });
+            });
+            let shown = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if !t.galley.text().is_empty() => {
+                    Some((t.galley.text().to_string(), t.visual_bounding_rect()))
+                }
+                _ => None,
+            });
+            texts = shown.collect();
+        }
+        texts
+    }
+
+    #[test]
+    fn a_volume_is_one_line_at_every_sidebar_width() {
+        let info = Info {
+            space: Some(SPACE),
+            ..Info::default()
+        };
+        let forms = space_forms(SPACE);
+        let (lo, hi) = crate::config::SIDEBAR_WIDTH_RANGE;
+        for volume in ["/C", "/Volumes/아주 긴 이름의 외장 디스크 2026"] {
+            // Shorter forms as the sidebar narrows, never back.
+            let mut last = 0;
+            for width in [hi, 240.0, 200.0, lo] {
+                let texts = drawn(width, volume, info);
+                let space = texts.iter().find(|(t, _)| forms.contains(t));
+                let (text, rect) = space.unwrap_or_else(|| panic!("{width} {volume}: {texts:?}"));
+                assert!(rect.right() <= width, "{width}: {rect:?}");
+                let form = forms.iter().position(|f| f == text).unwrap();
+                assert!(form >= last, "{width} {volume}: {text}");
+                assert!(width < hi || form == 0, "{volume}: {text}");
+                last = form;
+                let (_, name) = texts
+                    .iter()
+                    .find(|(t, r)| t != text && (r.center().y - rect.center().y).abs() < 4.0)
+                    .expect("the name on the same line");
+                assert!(name.right() < rect.left(), "{width} {volume}: {texts:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_volume_without_a_disk_shows_its_name_only() {
+        let texts = drawn(200.0, "/C", Info::default());
+        assert!(texts.iter().any(|(t, _)| t == "C"), "{texts:?}");
+        assert!(!texts.iter().any(|(t, _)| t.contains('중')), "{texts:?}");
+    }
+
     #[test]
     fn flat_order_matches_drawing() {
         let favs = [PathBuf::from("/f")];
@@ -175,6 +398,7 @@ mod tests {
             home: Some(Path::new("/h")),
             favorites: &favs,
             volumes: &vols,
+            volume_info: &HashMap::new(),
         };
         assert_eq!(
             places.flat(),

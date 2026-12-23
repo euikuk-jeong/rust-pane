@@ -80,12 +80,13 @@ pub struct ViewPrefs {
     pub right_click_shell_menu: bool,
 }
 
-/// ⚙ menu entries the app acts on (file dialogs, the "정보" window).
+/// ⚙ menu entries the app acts on (file dialogs, windows).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
     Export,
     Import,
     About,
+    ExternalApps,
 }
 
 /// What the user did in the bar this frame.
@@ -182,6 +183,10 @@ fn prefs_menu(ui: &mut egui::Ui, prefs: &mut ViewPrefs) -> Option<MenuAction> {
     }
     ui.separator();
     let mut chosen = None;
+    if ui.button("F4 연결 앱…").clicked() {
+        chosen = Some(MenuAction::ExternalApps);
+    }
+    ui.separator();
     if ui.button("설정 내보내기…").clicked() {
         chosen = Some(MenuAction::Export);
     }
