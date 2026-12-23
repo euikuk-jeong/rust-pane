@@ -258,7 +258,10 @@ fn edit_field(
         let take = |key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
         if take(Key::Enter) {
             match edit.selected.filter(|_| list_open) {
-                Some(i) => edit.accept(i),
+                Some(i) => {
+                    edit.accept(i);
+                    caret_to_end(ui.ctx(), field_id, &edit.text);
+                }
                 None => events.push(PathBarEvent::Commit(edit.text.clone())),
             }
         }
@@ -385,6 +388,15 @@ pub fn focus_select(
     state.store(ctx, id);
 }
 
+/// Puts a text field's caret after `text`. egui keeps the old caret when the
+/// text is replaced from outside the field.
+pub fn caret_to_end(ctx: &egui::Context, id: Id, text: &str) {
+    let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    let end = CCursor::new(text.chars().count());
+    state.cursor.set_char_range(Some(CCursorRange::one(end)));
+    state.store(ctx, id);
+}
+
 fn error_tint(pal: &Palette) -> Color32 {
     pal.error_fg.gamma_multiply(0.15)
 }
@@ -436,8 +448,10 @@ fn completion_list(ui: &Ui, id: Id, below: Rect, edit: &mut PathEdit, pal: &Pale
             });
         });
     if let Some(i) = clicked {
+        let field_id = id.with("edit");
         edit.accept(i);
-        ui.memory_mut(|m| m.request_focus(id.with("edit")));
+        caret_to_end(ui.ctx(), field_id, &edit.text);
+        ui.memory_mut(|m| m.request_focus(field_id));
     }
 }
 
@@ -499,45 +513,96 @@ mod tests {
         assert_eq!(PathBuf::from(&e.text), target);
     }
 
+    /// Where `draw` puts the field.
+    const FIELD: Rect = Rect {
+        min: egui::pos2(10.0, 10.0),
+        max: egui::pos2(310.0, 34.0),
+    };
+
+    /// One frame of the bar being edited.
+    fn draw(
+        ctx: &egui::Context,
+        edit: &mut PathEdit,
+        events: Vec<egui::Event>,
+    ) -> Vec<PathBarEvent> {
+        let pal = Palette::for_visuals(&ctx.style().visuals);
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let id = Id::new("pane");
+                out = path_bar(ui, id, FIELD, Path::new("/a"), Some(edit), true, &pal);
+            });
+        });
+        out
+    }
+
+    fn key(key: Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    /// Typing goes on after a chosen suggestion, and `↓` lists again.
+    #[test]
+    fn the_caret_follows_a_chosen_suggestion() {
+        let typed = || egui::Event::Text("Z".into());
+        let at = FIELD.left_bottom() + Vec2::new(30.0, 14.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let by_enter = vec![vec![key(Key::Enter)], vec![typed()]];
+        let in_one_frame = vec![vec![key(Key::Enter), typed()]];
+        let by_click = vec![
+            vec![egui::Event::PointerMoved(at)],
+            vec![button(true)],
+            vec![button(false)],
+            vec![typed()],
+        ];
+        for frames in [by_enter, in_one_frame, by_click] {
+            let ctx = egui::Context::default();
+            let mut edit = PathEdit::new(Path::new("/a"));
+            draw(&ctx, &mut edit, Vec::new());
+            draw(&ctx, &mut edit, vec![key(Key::End)]);
+            // Longer in chars than the opening text, and in bytes than chars.
+            edit.set_completions(vec!["/a/문서".into()]);
+            draw(&ctx, &mut edit, Vec::new());
+            draw(&ctx, &mut edit, Vec::new());
+            for events in frames {
+                assert_eq!(draw(&ctx, &mut edit, events), []);
+            }
+            assert_eq!(edit.text, format!("/a/문서{}Z", std::path::MAIN_SEPARATOR));
+            assert_eq!(
+                draw(&ctx, &mut edit, vec![key(Key::ArrowDown)]),
+                [PathBarEvent::RequestCompletions]
+            );
+        }
+    }
+
     /// `Tab` leaves for the other pane; folders are suggested on `↓` only.
     #[test]
     fn tab_switches_panes_and_down_asks_for_folders() {
         for listed in [false, true] {
             let ctx = egui::Context::default();
-            let pal = Palette::for_visuals(&ctx.style().visuals);
             let mut edit = PathEdit::new(Path::new("/a"));
             if listed {
                 edit.set_completions(vec!["/a/b".into(), "/a/c".into()]);
             }
-            let mut draw = |events: Vec<egui::Event>| {
-                let input = egui::RawInput {
-                    events,
-                    ..Default::default()
-                };
-                let mut out = Vec::new();
-                let _ = ctx.run(input, |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        let size = Vec2::new(300.0, 24.0);
-                        let rect = Rect::from_min_size(ui.cursor().min, size);
-                        let id = Id::new("pane");
-                        out = path_bar(ui, id, rect, Path::new("/a"), Some(&mut edit), true, &pal);
-                    });
-                });
-                out
-            };
-            let key = |key| {
-                vec![egui::Event::Key {
-                    key,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: Modifiers::NONE,
-                }]
-            };
+            let mut draw = |events| draw(&ctx, &mut edit, events);
             draw(Vec::new());
             draw(Vec::new());
-            assert_eq!(draw(key(Key::Tab)), [PathBarEvent::SwitchPane]);
-            let down = draw(key(Key::ArrowDown));
+            assert_eq!(draw(vec![key(Key::Tab)]), [PathBarEvent::SwitchPane]);
+            let down = draw(vec![key(Key::ArrowDown)]);
             if listed {
                 assert_eq!(down, [], "moves in the list");
             } else {
