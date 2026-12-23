@@ -10,9 +10,11 @@ use std::path::{Path, PathBuf};
 use eframe::egui::{self, Align2, Color32, Key, Modifiers, Rect, Sense, TextStyle, Vec2};
 
 use super::buttons;
+use super::elide;
 use super::pane::name_under;
 use super::tasks;
 use super::theme::Palette;
+use super::view::fits_in;
 use crate::config::RenamePreset;
 use crate::filesystem::multi_rename::{
     self, Case, Existing, Item, Planned, RuleError, Rules, Status,
@@ -447,10 +449,13 @@ impl RenameWindow {
                         (new.to_string(), new_color),
                         (status, color),
                     ];
-                    for (w, (text, color)) in cols.iter().zip(texts) {
+                    for (col, (w, (text, color))) in cols.iter().zip(texts).enumerate() {
                         let cell =
                             Rect::from_min_size(egui::pos2(x, rect.top()), Vec2::new(*w, row_h));
-                        cell_text(ui, cell, &text, &font, color);
+                        if cell_text(ui, cell, &text, &font, color) {
+                            ui.interact(cell, ui.id().with((i, col)), Sense::hover())
+                                .on_hover_text(text);
+                        }
                         x += w;
                     }
                 }
@@ -486,15 +491,19 @@ fn status_text(status: &Status, pal: &Palette) -> (String, Color32) {
     }
 }
 
-fn cell_text(ui: &egui::Ui, cell: Rect, text: &str, font: &egui::FontId, color: Color32) {
+/// Paints `text`, cut in the middle when the cell is too narrow (the end
+/// of a path is the file name). `true` when it was cut.
+fn cell_text(ui: &egui::Ui, cell: Rect, text: &str, font: &egui::FontId, color: Color32) -> bool {
     let inner = cell.shrink2(Vec2::new(6.0, 0.0));
+    let cut = elide::middle(text, fits_in(ui, font, inner.width()));
     ui.painter().with_clip_rect(inner).text(
         inner.left_center(),
         Align2::LEFT_CENTER,
-        text,
+        cut.as_deref().unwrap_or(text),
         font.clone(),
         color,
     );
+    cut.is_some()
 }
 
 #[cfg(test)]
@@ -517,6 +526,55 @@ mod tests {
             .collect();
         let existing = Existing::from([("/d/pics".into(), existing)]);
         RenameWindow::new("/d/pics".into(), items, existing, Rules::default())
+    }
+
+    /// An item outside the search root shows its whole path: cut so that
+    /// the file name stays, all of it on hover (Windows E2E, PR #79).
+    #[test]
+    fn a_long_path_keeps_its_file_name() {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|s| {
+            s.interaction.tooltip_delay = 0.0;
+            s.interaction.show_tooltips_only_when_still = false;
+        });
+        let pal = Palette::for_visuals(&ctx.style().visuals);
+        let mut w = window(&["short.txt", "a023.txt"]);
+        let folder: PathBuf = "/a long way/from/the search root/to/this/folder/out".into();
+        w.items[1].folder = folder.clone();
+        let full = name::display(folder.join("a023.txt").as_os_str());
+        let mut frame = |pointer: Option<egui::Pos2>| -> Vec<(String, egui::Pos2)> {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(860.0, 640.0),
+                )),
+                events: pointer.map(egui::Event::PointerMoved).into_iter().collect(),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    w.body(ui, &pal, &[], None);
+                });
+            });
+            let texts = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.pos)),
+                _ => None,
+            });
+            texts.collect()
+        };
+        frame(None);
+        let texts = frame(None);
+        assert!(texts.iter().any(|(t, _)| t == "short.txt"));
+        assert!(!texts.iter().any(|(t, _)| *t == full));
+        let (_, pos) = texts
+            .iter()
+            .find(|(t, _)| t.contains('…') && t.ends_with("a023.txt"))
+            .expect("the cut path");
+        let at = *pos + Vec2::new(20.0, 5.0);
+        for _ in 0..3 {
+            frame(Some(at));
+        }
+        assert!(frame(Some(at)).iter().any(|(t, _)| *t == full), "tooltip");
     }
 
     #[test]

@@ -1504,7 +1504,7 @@ fn rename_field(
 }
 
 /// Whether a text fits `width` in `font` (one line), for [`elide`].
-fn fits_in<'a>(ui: &'a Ui, font: &'a FontId, width: f32) -> impl Fn(&str) -> bool + 'a {
+pub(super) fn fits_in<'a>(ui: &'a Ui, font: &'a FontId, width: f32) -> impl Fn(&str) -> bool + 'a {
     move |s: &str| {
         let w = ui.fonts(|f| {
             f.layout_no_wrap(s.to_owned(), font.clone(), Color32::PLACEHOLDER)
