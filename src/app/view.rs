@@ -627,7 +627,7 @@ fn rename_over(
     out: &mut PaneOutput,
 ) -> bool {
     match (rename.as_deref_mut(), row) {
-        (Some(edit), Row::Entry(e)) if e.name == edit.original => {
+        (Some(edit), Row::Entry(e)) if e.name == edit.row => {
             if let Some(event) = rename_field(ui, items.id, rect, edit, items.pal) {
                 out.rename = Some(event);
             }
@@ -1504,7 +1504,7 @@ fn rename_field(
 }
 
 /// Whether a text fits `width` in `font` (one line), for [`elide`].
-fn fits_in<'a>(ui: &'a Ui, font: &'a FontId, width: f32) -> impl Fn(&str) -> bool + 'a {
+pub(super) fn fits_in<'a>(ui: &'a Ui, font: &'a FontId, width: f32) -> impl Fn(&str) -> bool + 'a {
     move |s: &str| {
         let w = ui.fonts(|f| {
             f.layout_no_wrap(s.to_owned(), font.clone(), Color32::PLACEHOLDER)

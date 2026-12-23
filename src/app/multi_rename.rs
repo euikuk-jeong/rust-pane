@@ -5,22 +5,27 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Align2, Color32, Key, Modifiers, Rect, Sense, TextStyle, Vec2};
 
 use super::buttons;
+use super::elide;
+use super::pane::name_under;
 use super::tasks;
 use super::theme::Palette;
+use super::view::fits_in;
 use crate::config::RenamePreset;
-use crate::filesystem::multi_rename::{self, Case, Item, Planned, RuleError, Rules, Status};
+use crate::filesystem::multi_rename::{
+    self, Case, Existing, Item, Planned, RuleError, Rules, Status,
+};
 use crate::filesystem::name;
 
 /// What the window asks the app to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// Rename (old, new) in the window's folder.
-    Run(Vec<(OsString, OsString)>),
+    /// Rename each (path, new name) in its folder.
+    Run(Vec<(PathBuf, OsString)>),
     /// Take back the last run (also a failed one).
     Undo,
     /// Save the current rules under this name (replacing one).
@@ -42,10 +47,10 @@ pub enum Phase {
 }
 
 pub struct RenameWindow {
-    pub pane: usize,
-    pub dir: PathBuf,
+    /// The tab's folder (a search result list: its search root).
+    dir: PathBuf,
     items: Vec<Item>,
-    existing: HashSet<String>,
+    existing: Existing,
     pub rules: Rules,
     /// Plan of `planned_for` (redone when the rules change).
     planned: Result<Vec<Planned>, RuleError>,
@@ -58,15 +63,8 @@ pub struct RenameWindow {
 }
 
 impl RenameWindow {
-    pub fn new(
-        pane: usize,
-        dir: PathBuf,
-        items: Vec<Item>,
-        existing: HashSet<String>,
-        rules: Rules,
-    ) -> Self {
+    pub fn new(dir: PathBuf, items: Vec<Item>, existing: Existing, rules: Rules) -> Self {
         Self {
-            pane,
             dir,
             items,
             existing,
@@ -84,8 +82,7 @@ impl RenameWindow {
     /// The plan for the current rules (made again only when they changed).
     pub fn plan(&mut self) -> &Result<Vec<Planned>, RuleError> {
         if self.planned_for.as_ref() != Some(&self.rules) {
-            let parent = self.dir.file_name().unwrap_or_default();
-            self.planned = multi_rename::plan(&self.items, parent, &self.rules, &self.existing);
+            self.planned = multi_rename::plan(&self.items, &self.rules, &self.existing);
             self.planned_for = Some(self.rules.clone());
         }
         &self.planned
@@ -110,6 +107,16 @@ impl RenameWindow {
         }
     }
 
+    /// Where the items are, for the title.
+    fn place(&self) -> String {
+        let folders: HashSet<&Path> = self.items.iter().map(|i| i.folder.as_path()).collect();
+        if folders.len() > 1 {
+            return format!("폴더 {}곳", folders.len());
+        }
+        let folder = folders.into_iter().next().unwrap_or(&self.dir);
+        folder.file_name().map(name::display).unwrap_or_default()
+    }
+
     /// Draws the window (its own OS window where the backend has them).
     /// `undo`: items the last run renamed, if it can be taken back.
     pub fn show(
@@ -122,8 +129,7 @@ impl RenameWindow {
         if std::mem::take(&mut self.focus) {
             ctx.send_viewport_cmd_to(self.viewport, egui::ViewportCommand::Focus);
         }
-        let folder = self.dir.file_name().map(name::display).unwrap_or_default();
-        let title = format!("이름 여러 개 바꾸기 — {folder}");
+        let title = format!("이름 여러 개 바꾸기 — {}", self.place());
         let builder = egui::ViewportBuilder::default()
             .with_title(&title)
             .with_inner_size([860.0, 640.0])
@@ -407,6 +413,7 @@ impl RenameWindow {
                 .items
                 .iter()
                 .map(|i| Planned {
+                    folder: i.folder.clone(),
                     old: i.name.clone(),
                     new: None,
                     status: Status::Unchanged,
@@ -434,14 +441,21 @@ impl RenameWindow {
                     };
                     let mut x = rect.left();
                     let texts = [
-                        (name::display(&p.old), pal.text_fg),
+                        // With its folder where that is not the tab's.
+                        (
+                            name::display(&name_under(&self.dir, &p.folder.join(&p.old))),
+                            pal.text_fg,
+                        ),
                         (new.to_string(), new_color),
                         (status, color),
                     ];
-                    for (w, (text, color)) in cols.iter().zip(texts) {
+                    for (col, (w, (text, color))) in cols.iter().zip(texts).enumerate() {
                         let cell =
                             Rect::from_min_size(egui::pos2(x, rect.top()), Vec2::new(*w, row_h));
-                        cell_text(ui, cell, &text, &font, color);
+                        if cell_text(ui, cell, &text, &font, color) {
+                            ui.interact(cell, ui.id().with((i, col)), Sense::hover())
+                                .on_hover_text(text);
+                        }
                         x += w;
                     }
                 }
@@ -477,15 +491,19 @@ fn status_text(status: &Status, pal: &Palette) -> (String, Color32) {
     }
 }
 
-fn cell_text(ui: &egui::Ui, cell: Rect, text: &str, font: &egui::FontId, color: Color32) {
+/// Paints `text`, cut in the middle when the cell is too narrow (the end
+/// of a path is the file name). `true` when it was cut.
+fn cell_text(ui: &egui::Ui, cell: Rect, text: &str, font: &egui::FontId, color: Color32) -> bool {
     let inner = cell.shrink2(Vec2::new(6.0, 0.0));
+    let cut = elide::middle(text, fits_in(ui, font, inner.width()));
     ui.painter().with_clip_rect(inner).text(
         inner.left_center(),
         Align2::LEFT_CENTER,
-        text,
+        cut.as_deref().unwrap_or(text),
         font.clone(),
         color,
     );
+    cut.is_some()
 }
 
 #[cfg(test)]
@@ -496,6 +514,7 @@ mod tests {
         let items = names
             .iter()
             .map(|n| Item {
+                folder: "/d/pics".into(),
                 name: n.into(),
                 is_dir: false,
                 modified: None,
@@ -505,7 +524,69 @@ mod tests {
             .iter()
             .map(|n| name::compare_key(std::ffi::OsStr::new(n)))
             .collect();
-        RenameWindow::new(0, "/d/pics".into(), items, existing, Rules::default())
+        let existing = Existing::from([("/d/pics".into(), existing)]);
+        RenameWindow::new("/d/pics".into(), items, existing, Rules::default())
+    }
+
+    /// An item outside the search root shows its whole path: cut so that
+    /// the file name stays, all of it on hover (Windows E2E, PR #79).
+    #[test]
+    fn a_long_path_keeps_its_file_name() {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|s| {
+            s.interaction.tooltip_delay = 0.0;
+            s.interaction.show_tooltips_only_when_still = false;
+        });
+        let pal = Palette::for_visuals(&ctx.style().visuals);
+        let mut w = window(&["short.txt", "a023.txt"]);
+        let folder: PathBuf = "/a long way/from/the search root/to/this/folder/out".into();
+        w.items[1].folder = folder.clone();
+        let full = name::display(folder.join("a023.txt").as_os_str());
+        let mut frame = |pointer: Option<egui::Pos2>| -> Vec<(String, egui::Pos2)> {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(860.0, 640.0),
+                )),
+                events: pointer.map(egui::Event::PointerMoved).into_iter().collect(),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    w.body(ui, &pal, &[], None);
+                });
+            });
+            let texts = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.pos)),
+                _ => None,
+            });
+            texts.collect()
+        };
+        frame(None);
+        let texts = frame(None);
+        assert!(texts.iter().any(|(t, _)| t == "short.txt"));
+        assert!(!texts.iter().any(|(t, _)| *t == full));
+        let (_, pos) = texts
+            .iter()
+            .find(|(t, _)| t.contains('…') && t.ends_with("a023.txt"))
+            .expect("the cut path");
+        let at = *pos + Vec2::new(20.0, 5.0);
+        for _ in 0..3 {
+            frame(Some(at));
+        }
+        assert!(frame(Some(at)).iter().any(|(t, _)| *t == full), "tooltip");
+    }
+
+    #[test]
+    fn title_names_the_folder_or_counts_them() {
+        let mut w = window(&["a.txt", "b.txt"]);
+        assert_eq!(w.place(), "pics");
+        w.items[1].folder = "/d/other".into();
+        assert_eq!(w.place(), "폴더 2곳");
+        w.items.remove(0);
+        assert_eq!(w.place(), "other");
+        w.items.clear();
+        assert_eq!(w.place(), "pics");
     }
 
     #[test]

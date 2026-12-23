@@ -2,7 +2,7 @@
 //! The text field itself is drawn by the view on the row.
 
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::tasks;
 use crate::filesystem::name;
@@ -20,8 +20,11 @@ pub enum Part {
 #[derive(Debug, Clone)]
 pub struct RenameEdit {
     pub pane: usize,
-    /// The entry being renamed (original bytes, for the file access).
-    pub original: OsString,
+    /// The entry as its tab names it: in a search result list the path
+    /// from the search root.
+    pub row: OsString,
+    /// Its file name (original bytes): what is edited.
+    original: OsString,
     pub is_dir: bool,
     pub text: String,
     pub part: Part,
@@ -35,9 +38,11 @@ pub struct RenameEdit {
 }
 
 impl RenameEdit {
-    pub fn new(pane: usize, original: &OsStr, is_dir: bool) -> Self {
+    pub fn new(pane: usize, row: &OsStr, is_dir: bool) -> Self {
+        let original = Path::new(row).file_name().unwrap_or(row);
         Self {
             pane,
+            row: row.to_os_string(),
             original: original.to_os_string(),
             is_dir,
             text: name::display(original),
@@ -46,6 +51,11 @@ impl RenameEdit {
             error: None,
             hidden_frames: 0,
         }
+    }
+
+    /// The entry on disk; `folder` is its tab's path.
+    pub fn path(&self, folder: &Path) -> PathBuf {
+        folder.join(&self.row)
     }
 
     /// `F2` while editing.
@@ -163,7 +173,13 @@ pub(super) fn ext_start(text: &str, is_dir: bool) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::fs;
+
     use super::*;
+    use crate::app::pane::TabState;
+    use crate::filesystem::listing::{Entry, EntryKind};
+    use crate::filesystem::ops;
 
     fn edit(name: &str, is_dir: bool) -> RenameEdit {
         RenameEdit::new(0, OsStr::new(name), is_dir)
@@ -174,6 +190,58 @@ mod tests {
         let e = edit("report.pdf", false);
         assert_eq!(e.part, Part::All);
         assert_eq!(e.selection(), (0, 10));
+    }
+
+    /// In a search result list the field holds the file name alone; the
+    /// file stays in its folder and its row follows the new name.
+    #[test]
+    fn renames_a_search_result_in_its_folder() {
+        let t = tempfile::TempDir::new().unwrap();
+        let outside = tempfile::TempDir::new().unwrap();
+        let sub = t.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let moved_out = outside.path().join("b.txt");
+        for file in [sub.join("a.txt"), sub.join("taken.txt"), moved_out.clone()] {
+            fs::write(file, b"x").unwrap();
+        }
+        let row_a = Path::new("sub").join("a.txt").into_os_string();
+        let rows = [row_a.clone(), moved_out.into_os_string()];
+        let entry = |name: &OsString| Entry {
+            name: name.clone(),
+            kind: EntryKind::File,
+            is_symlink: false,
+            hidden: false,
+            size: Some(1),
+            modified: None,
+        };
+        let mut tab = TabState::new(t.path().into());
+        let found = rows.iter().map(entry).collect();
+        tab.show_results(t.path().into(), found, "x".into(), 1, false);
+
+        let mut e = RenameEdit::new(0, &row_a, false);
+        assert_eq!((&*e.text, e.new_name()), ("a.txt", None));
+        e.text = "taken.txt".into();
+        let taken = ops::rename(&e.path(&tab.path), &e.new_name().unwrap());
+        assert!(matches!(taken, Err(ops::OpError::AlreadyExists)));
+
+        for (row, new) in rows.iter().zip(["새 이름.md", "c.txt"]) {
+            assert!(tab.put_cursor_on(row));
+            let mut e = RenameEdit::new(0, row, false);
+            e.text = new.into();
+            let from = e.path(&tab.path);
+            let to = ops::rename(&from, &e.new_name().unwrap()).unwrap();
+            tab.follow_moves(&HashMap::from([(&*from, &*to)]));
+            assert!(!from.exists() && to.is_file());
+            assert_eq!(to, from.with_file_name(new));
+            let now = tab.cursor_name().unwrap();
+            assert_eq!(tab.path.join(now), to, "the cursor follows");
+        }
+        let names: Vec<PathBuf> = tab.result_names().into_iter().map(Into::into).collect();
+        let expected = [
+            Path::new("sub").join("새 이름.md"),
+            outside.path().join("c.txt"),
+        ];
+        assert_eq!(names, expected);
     }
 
     #[test]

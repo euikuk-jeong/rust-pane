@@ -997,9 +997,7 @@ impl RustPaneApp {
                 .iter()
                 .map(|(from, to)| (from.as_path(), to.as_path()))
                 .collect();
-            for tab in self.panes.iter_mut().flat_map(|p| p.tabs.iter_mut()) {
-                tab.follow_moves(&moved);
-            }
+            self.follow_moves(&moved);
         }
         let offer = task.trash_failures();
         if !offer.is_empty() {
@@ -1029,8 +1027,16 @@ impl RustPaneApp {
         }
     }
 
-    /// After `F7`/`F2`: re-read the panes showing `dir`; the cursor in
-    /// `pane` goes to `name`.
+    /// Search result lists in any tab follow moved and renamed files.
+    fn follow_moves(&mut self, moved: &HashMap<&Path, &Path>) {
+        for tab in self.panes.iter_mut().flat_map(|p| p.tabs.iter_mut()) {
+            tab.follow_moves(moved);
+        }
+    }
+
+    /// After `F7`/`F2`: re-read the panes showing `dir` (or a result list,
+    /// which may hold its files); the cursor in `pane` goes to `name`. In
+    /// a result list it already followed ([`Self::follow_moves`]).
     fn refresh_after_change(
         &mut self,
         ctx: &egui::Context,
@@ -1039,11 +1045,11 @@ impl RustPaneApp {
         name: OsString,
     ) {
         for p in 0..2 {
-            if self.panes[p].tab().path == dir {
-                if p == pane {
-                    self.panes[p]
-                        .tab_mut()
-                        .set_focus_after_load(Some(name.clone()));
+            let tab = self.panes[p].tab_mut();
+            let results = tab.is_results();
+            if results || tab.path == dir {
+                if p == pane && !results {
+                    tab.set_focus_after_load(Some(name.clone()));
                 }
                 self.refresh(ctx, p);
             }
@@ -1135,7 +1141,10 @@ impl RustPaneApp {
             JobResult::Created { pane, result } => {
                 self.apply_change(ctx, pane, result, "폴더를 만들지 못했습니다");
             }
-            JobResult::Renamed { pane, result } => {
+            JobResult::Renamed { pane, from, result } => {
+                if let Ok(to) = &result {
+                    self.follow_moves(&HashMap::from([(&*from, &**to)]));
+                }
                 self.apply_change(ctx, pane, result, "이름을 바꾸지 못했습니다");
             }
             JobResult::FolderSizes {
@@ -1169,10 +1178,13 @@ impl RustPaneApp {
                     w.set_loaded(ctx, result);
                 }
             }
-            JobResult::MultiRenamed { pane, dir, run } => {
-                self.multi_renamed(ctx, pane, dir, run);
-            }
-            JobResult::RenameUndone { dir, undone } => self.rename_undone(ctx, dir, undone),
+            JobResult::RenameItems {
+                dir,
+                items,
+                existing,
+            } => self.show_multi_rename(dir, items, existing),
+            JobResult::MultiRenamed(run) => self.multi_renamed(ctx, run),
+            JobResult::RenameUndone(undone) => self.rename_undone(ctx, undone),
             JobResult::CutChecked { seq, gone } => {
                 let ours = self.clipboard.as_ref().and_then(|c| c.system_seq) == Some(seq);
                 if gone && ours {
@@ -1199,19 +1211,6 @@ impl RustPaneApp {
         if refuse {
             self.notice = Some(Notice {
                 text: "검색 결과 목록에는 넣을 수 없습니다 (폴더로 가서 하세요)".into(),
-                error: true,
-            });
-        }
-        refuse
-    }
-
-    /// Renaming in a search result list is not there yet: `true` (with a
-    /// notice) when `pane` shows one.
-    fn refuse_rename_in_results(&mut self, pane: usize) -> bool {
-        let refuse = self.panes[pane].tab().is_results();
-        if refuse {
-            self.notice = Some(Notice {
-                text: "검색 결과 목록에서는 이름을 바꿀 수 없습니다 (원래 폴더에서 하세요)".into(),
                 error: true,
             });
         }
@@ -1672,11 +1671,12 @@ impl RustPaneApp {
             return;
         };
         let pane = edit.pane;
-        let path = self.panes[pane].tab().path.join(&edit.original);
+        let from = edit.path(&self.panes[pane].tab().path);
         self.end_rename(ctx);
         self.jobs.spawn(ctx, move || JobResult::Renamed {
             pane,
-            result: ops::rename(&path, &new_name),
+            result: ops::rename(&from, &new_name),
+            from,
         });
     }
 
@@ -2076,11 +2076,7 @@ impl RustPaneApp {
             Action::Preview => self.open_preview(ctx, p),
             Action::OpenExternal => self.open_external(ctx, p),
             Action::Search => self.open_search(p),
-            Action::MultiRename => {
-                if !self.refuse_rename_in_results(p) {
-                    self.open_multi_rename(p);
-                }
-            }
+            Action::MultiRename => self.open_multi_rename(ctx, p),
             Action::RecentList => {
                 let items: Vec<_> = self.panes[p]
                     .history
@@ -2116,11 +2112,7 @@ impl RustPaneApp {
             Action::Help => self.help_open = true,
             Action::CopyFiles => self.begin_transfer(Kind::Copy),
             Action::MoveFiles => self.begin_transfer(Kind::Move),
-            Action::Rename => {
-                if !self.refuse_rename_in_results(p) {
-                    self.begin_rename(p);
-                }
-            }
+            Action::Rename => self.begin_rename(p),
             Action::NewFolder => {
                 if !self.refuse_into_results(p) {
                     let under_cursor = self.panes[p].tab().cursor_entry();
@@ -3141,7 +3133,7 @@ impl RustPaneApp {
     /// `Ctrl+M`: the window for the selection (or cursor entry) of pane
     /// `p`. With nothing to rename it still opens while the last run can
     /// be undone.
-    fn open_multi_rename(&mut self, p: usize) {
+    fn open_multi_rename(&mut self, ctx: &egui::Context, p: usize) {
         if let Some(w) = self.rename_window.as_mut() {
             w.focus = true;
             return;
@@ -3155,13 +3147,33 @@ impl RustPaneApp {
             });
             return;
         }
-        self.rename_window = Some(multi_rename::RenameWindow::new(
-            p,
-            tab.path.clone(),
-            items,
-            existing,
-            self.multi_rename.last.clone(),
-        ));
+        let dir = tab.path.clone();
+        match existing {
+            Some(existing) => self.show_multi_rename(dir, items, existing),
+            None => {
+                self.jobs.spawn(ctx, move || JobResult::RenameItems {
+                    existing: filesystem::multi_rename::read_existing(&items),
+                    dir,
+                    items,
+                });
+            }
+        }
+    }
+
+    fn show_multi_rename(
+        &mut self,
+        dir: PathBuf,
+        items: Vec<filesystem::multi_rename::Item>,
+        existing: filesystem::multi_rename::Existing,
+    ) {
+        // `Ctrl+M` again while the folders were read.
+        if let Some(w) = self.rename_window.as_mut() {
+            w.focus = true;
+            return;
+        }
+        let rules = self.multi_rename.last.clone();
+        let window = multi_rename::RenameWindow::new(dir, items, existing, rules);
+        self.rename_window = Some(window);
     }
 
     fn multi_rename_window(&mut self, ctx: &egui::Context, pal: &Palette) {
@@ -3177,10 +3189,8 @@ impl RustPaneApp {
         self.multi_rename.last = w.rules.clone();
         match event {
             Some(multi_rename::Event::Run(renames)) => {
-                let (pane, dir) = (w.pane, w.dir.clone());
                 let started = self.jobs.spawn(ctx, move || {
-                    let run = filesystem::multi_rename::execute(&dir, &renames);
-                    JobResult::MultiRenamed { pane, dir, run }
+                    JobResult::MultiRenamed(filesystem::multi_rename::execute(&renames))
                 });
                 if !started {
                     w.finished(Some("작업을 시작하지 못했습니다".into()), 0);
@@ -3188,14 +3198,8 @@ impl RustPaneApp {
             }
             Some(multi_rename::Event::Undo) => {
                 let steps = self.last_rename.take().unwrap_or_default();
-                let dir = steps
-                    .first()
-                    .and_then(|s| s.to.parent())
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| w.dir.clone());
-                let started = self.jobs.spawn(ctx, move || JobResult::RenameUndone {
-                    undone: filesystem::multi_rename::undo(&steps),
-                    dir,
+                let started = self.jobs.spawn(ctx, move || {
+                    JobResult::RenameUndone(filesystem::multi_rename::undo(&steps))
                 });
                 if !started {
                     w.close = true;
@@ -3219,16 +3223,9 @@ impl RustPaneApp {
         }
     }
 
-    /// A multi rename run ended: undo kept, panes on its folder reloaded
-    /// (the cursor follows its item's new name).
-    fn multi_renamed(
-        &mut self,
-        ctx: &egui::Context,
-        pane: usize,
-        dir: PathBuf,
-        run: filesystem::multi_rename::Run,
-    ) {
-        let new_names = filesystem::multi_rename::final_names(&run.steps);
+    /// A multi rename run ended: undo kept, lists reloaded.
+    fn multi_renamed(&mut self, ctx: &egui::Context, run: filesystem::multi_rename::Run) {
+        let moved = filesystem::multi_rename::final_paths(&run.steps);
         if !run.steps.is_empty() {
             self.last_rename = Some(run.steps.clone());
         }
@@ -3249,27 +3246,27 @@ impl RustPaneApp {
         if let Some(w) = self.rename_window.as_mut() {
             w.finished(error, run.renamed());
         }
+        self.refresh_renamed(ctx, &moved);
+    }
+
+    /// Both panes read again after `moved` (old path → new path): result
+    /// lists follow, in a folder the cursor goes to its item's new name.
+    fn refresh_renamed(&mut self, ctx: &egui::Context, moved: &HashMap<PathBuf, PathBuf>) {
+        let paths = moved.iter().map(|(a, b)| (a.as_path(), b.as_path()));
+        self.follow_moves(&paths.collect());
         for p in 0..2 {
-            if self.panes[p].tab().path != dir {
-                continue;
-            }
-            if p == pane {
-                let tab = self.panes[p].tab_mut();
-                let focus = tab
-                    .cursor_entry()
-                    .map(|e| new_names.get(&e.name).unwrap_or(&e.name).clone());
-                tab.set_focus_after_load(focus);
+            let tab = self.panes[p].tab_mut();
+            if !tab.is_results() {
+                let now = tab.cursor_name().and_then(|n| moved.get(&tab.path.join(n)));
+                if let Some(name) = now.and_then(|path| path.file_name()) {
+                    tab.set_focus_after_load(Some(name.to_os_string()));
+                }
             }
             self.refresh(ctx, p);
         }
     }
 
-    fn rename_undone(
-        &mut self,
-        ctx: &egui::Context,
-        dir: PathBuf,
-        undone: filesystem::multi_rename::Undone,
-    ) {
+    fn rename_undone(&mut self, ctx: &egui::Context, undone: filesystem::multi_rename::Undone) {
         let skipped = undone.failed.len();
         self.notice = Some(Notice {
             text: if skipped == 0 {
@@ -3286,11 +3283,7 @@ impl RustPaneApp {
             w.phase = multi_rename::Phase::Edit;
             w.close = true;
         }
-        for p in 0..2 {
-            if self.panes[p].tab().path == dir {
-                self.refresh(ctx, p);
-            }
-        }
+        self.refresh_renamed(ctx, &undone.moved);
     }
 
     /// ⚙ "설정 내보내기…": preferences only (see [`config::export_toml`]).

@@ -17,7 +17,7 @@ use super::keys::Move;
 use crate::config::ViewMode;
 use crate::filesystem::listing::{Entry, Listing};
 use crate::filesystem::matcher::{self, PatternSet};
-use crate::filesystem::multi_rename;
+use crate::filesystem::multi_rename::{self, Existing};
 use crate::filesystem::name;
 use crate::filesystem::ops::transfer::moved_to;
 use crate::filesystem::sort::{self, SortKey, SortOrder};
@@ -584,26 +584,30 @@ impl TabState {
         self.toggle_cursor();
     }
 
-    /// `Ctrl+M`: the operation entries in list order, and the compare
-    /// keys of every name in the folder (hidden ones too).
-    pub fn rename_items(&self) -> (Vec<multi_rename::Item>, HashSet<String>) {
+    /// `Ctrl+M`: the operation entries in list order, and the names in the
+    /// folder (hidden ones too). `None` for a search result list: it does
+    /// not know what else is in its folders.
+    pub fn rename_items(&self) -> (Vec<multi_rename::Item>, Option<Existing>) {
         let names: HashSet<OsString> = self.operation_names().into_iter().collect();
         let items = self
             .visible
             .iter()
             .map(|&i| &self.entries[i])
             .filter(|e| names.contains(&e.name))
-            .map(|e| multi_rename::Item {
-                name: e.name.clone(),
-                is_dir: e.is_dir(),
-                modified: e.modified,
+            .filter_map(|e| {
+                let path = self.path.join(&e.name);
+                Some(multi_rename::Item {
+                    folder: path.parent()?.to_path_buf(),
+                    name: path.file_name()?.to_os_string(),
+                    is_dir: e.is_dir(),
+                    modified: e.modified,
+                })
             })
             .collect();
-        let existing = self
-            .entries
-            .iter()
-            .map(|e| name::compare_key(&e.name))
-            .collect();
+        let existing = (!self.is_results()).then(|| {
+            let names = self.entries.iter().map(|e| name::compare_key(&e.name));
+            Existing::from([(self.path.clone(), names.collect())])
+        });
         (items, existing)
     }
 
@@ -1197,12 +1201,78 @@ mod tests {
         let names: Vec<_> = items.iter().map(|i| i.name.to_str().unwrap()).collect();
         assert_eq!(names, ["docs", "b.txt"]);
         assert!(items[0].is_dir && !items[1].is_dir);
+        assert!(items.iter().all(|i| i.folder == tab.path));
         // The hidden `.env` counts as taken.
+        let existing = existing.unwrap().remove(&tab.path).unwrap();
         assert!(existing.contains(".env") && existing.contains("a.txt"));
         // No selection: the cursor entry; `..` gives nothing.
         tab.clear_selection();
         tab.set_cursor(0);
         assert!(tab.rename_items().0.is_empty());
+    }
+
+    /// Items of a result list are named in their own folders, outside the
+    /// search root too; one inside a chosen folder is left out. After the
+    /// rename (a swap here) the rows follow.
+    #[test]
+    fn rename_items_of_a_result_list() {
+        let t = tempfile::TempDir::new().unwrap();
+        let root = t.path().join("w");
+        let out = t.path().join("out");
+        let sub = root.join("sub");
+        for dir in [&sub, &out] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let files = [sub.join("a"), sub.join("b"), out.join("a")];
+        for f in &files {
+            std::fs::write(f, f.to_str().unwrap()).unwrap();
+        }
+        let found = files
+            .iter()
+            .map(|f| {
+                entry(
+                    name_under(&root, f).to_str().unwrap(),
+                    EntryKind::File,
+                    false,
+                    1,
+                )
+            })
+            .collect();
+        let mut tab = TabState::new(root.clone());
+        tab.show_results(root.clone(), found, "x".into(), 1, false);
+        for row in 1..tab.row_count() {
+            tab.toggle_row(row);
+        }
+        let (items, existing) = tab.rename_items();
+        assert!(existing.is_none(), "must be read from the folders");
+        let mut paths: Vec<PathBuf> = items.iter().map(|i| i.folder.join(&i.name)).collect();
+        paths.sort();
+        let mut expected = files.to_vec();
+        expected.sort();
+        assert_eq!(paths, expected);
+
+        let run = multi_rename::execute(&[
+            (files[0].clone(), "b".into()),
+            (files[1].clone(), "a".into()),
+            (files[2].clone(), "c".into()),
+        ]);
+        assert!(run.failed.is_none());
+        let before = rows_as_paths(&tab);
+        let moved = multi_rename::final_paths(&run.steps);
+        tab.follow_moves(&moved.iter().map(|(a, b)| (&**a, &**b)).collect());
+        let after: Vec<PathBuf> = before
+            .iter()
+            .map(|r| match moved.get(&root.join(r)) {
+                Some(to) => name_under(&root, to).into(),
+                None => r.clone(),
+            })
+            .collect();
+        assert_eq!(rows_as_paths(&tab), after, "every row in its place");
+        assert_eq!(tab.selection_len(), 3);
+        let undone = multi_rename::undo(&run.steps);
+        assert_eq!(undone.restored, 3);
+        tab.follow_moves(&undone.moved.iter().map(|(a, b)| (&**a, &**b)).collect());
+        assert_eq!(rows_as_paths(&tab), before);
     }
 
     /// `Shift+←/→` with nowhere to go selects nothing; with a column to
