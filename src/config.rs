@@ -92,7 +92,13 @@ pub struct Settings {
     /// [`SEARCH_HISTORY_MAX`] (2026-12-21, batch 2 item 12). Left out of
     /// the export (device-specific, like the last folders).
     pub search_history: Vec<SavedSearch>,
+    /// Commands run from the command field, newest first, at most
+    /// [`COMMAND_HISTORY_MAX`]. Left out of the export, like the searches.
+    pub command_history: Vec<String>,
 }
+
+/// Commands kept in [`Settings::command_history`].
+pub const COMMAND_HISTORY_MAX: usize = 20;
 
 /// Searches kept in [`Settings::search_history`].
 pub const SEARCH_HISTORY_MAX: usize = 10;
@@ -230,6 +236,7 @@ impl Default for Settings {
             external_apps: ExternalApps::default(),
             multi_rename: MultiRenameSettings::default(),
             search_history: Vec::new(),
+            command_history: Vec::new(),
         }
     }
 }
@@ -430,6 +437,7 @@ const EXTERNAL_APPS: &str = "external_apps";
 const MULTI_RENAME: &str = "multi_rename";
 /// Typed search fields: a bad entry must not cost the rest of the file.
 const SEARCH_HISTORY: &str = "search_history";
+const COMMAND_HISTORY: &str = "command_history";
 
 #[derive(Debug)]
 pub enum ConfigError {
@@ -464,7 +472,7 @@ pub fn parse(text: &str) -> Result<Parsed, ConfigError> {
     let mut table: toml::Table = toml::from_str(text).map_err(ConfigError::Parse)?;
     let mut invalid_keys = Vec::new();
     type Parses = fn(&toml::Value) -> bool;
-    let sections: [(&str, Parses); 3] = [
+    let sections: [(&str, Parses); 4] = [
         (EXTERNAL_APPS, |v| {
             ExternalApps::deserialize(v.clone()).is_ok()
         }),
@@ -473,6 +481,9 @@ pub fn parse(text: &str) -> Result<Parsed, ConfigError> {
         }),
         (SEARCH_HISTORY, |v| {
             Vec::<SavedSearch>::deserialize(v.clone()).is_ok()
+        }),
+        (COMMAND_HISTORY, |v| {
+            Vec::<String>::deserialize(v.clone()).is_ok()
         }),
     ];
     for (key, parses) in sections {
@@ -532,12 +543,13 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
 /// Top-level keys left out of an export, and kept from the running app on
 /// import: they belong to one device (window place, last folders, tabs
 /// and history, active pane, `F4` program paths, the search history).
-const DEVICE_KEYS: [&str; 5] = [
+const DEVICE_KEYS: [&str; 6] = [
     "window",
     "panes",
     "active_pane",
     EXTERNAL_APPS,
     SEARCH_HISTORY,
+    COMMAND_HISTORY,
 ];
 
 /// `settings` without [`DEVICE_KEYS`], as an export file holds it.
@@ -600,6 +612,7 @@ pub fn read_import(path: &Path, current: &Settings) -> Result<Import, ImportErro
     settings.active_pane = current.active_pane;
     settings.external_apps = current.external_apps.clone();
     settings.search_history = current.search_history.clone();
+    settings.command_history = current.command_history.clone();
     Ok(Import {
         settings,
         unknown_keys: parsed.unknown_keys,
@@ -810,6 +823,7 @@ mod tests {
                     },
                 }],
             },
+            command_history: vec!["git status".into(), "echo \"한글\"".into()],
             search_history: vec![
                 SavedSearch {
                     name: "023".into(),
@@ -885,6 +899,15 @@ mod tests {
         assert_eq!(parsed.settings.theme, Theme::Dark);
         assert_eq!(parsed.settings.multi_rename, MultiRenameSettings::default());
         assert_eq!(parsed.invalid_keys, ["multi_rename"]);
+    }
+
+    #[test]
+    fn bad_command_history_drops_only_that_list() {
+        let text = "theme = \"dark\"\ncommand_history = [1, 2]\n";
+        let parsed = parse(text).unwrap();
+        assert_eq!(parsed.settings.theme, Theme::Dark);
+        assert!(parsed.settings.command_history.is_empty());
+        assert_eq!(parsed.invalid_keys, ["command_history"]);
     }
 
     #[test]
@@ -1199,6 +1222,7 @@ mod tests {
                 name: "other".into(),
                 ..SavedSearch::default()
             }],
+            command_history: vec!["ls".into()],
             ..Settings::default()
         };
         let got = read_import(&file, &other).unwrap();
@@ -1209,6 +1233,7 @@ mod tests {
             active_pane: other.active_pane,
             external_apps: other.external_apps.clone(),
             search_history: other.search_history.clone(),
+            command_history: other.command_history.clone(),
             ..source
         };
         assert_eq!(got.settings, expected);

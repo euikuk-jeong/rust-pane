@@ -1,13 +1,17 @@
 //! The command field at the right of the path bar: what is typed there
 //! runs in a terminal window in the pane's folder (`platform::terminal`).
 //! `←/→` with nowhere to go in the list enter it; `Esc`, `↑`, `↓` and
-//! `Tab` go back.
+//! `Tab` go back. Past commands come back through the button beside it
+//! only: the arrows leave the field.
 
 use eframe::egui::{self, EventFilter, Id, Key, Modifiers, Rect, Ui};
 
+use super::glyphs::{self, Glyph};
 use super::grid::{self, Steps};
 use super::keys::Move;
 use super::path_bar;
+use super::theme::Palette;
+use crate::config::COMMAND_HISTORY_MAX;
 
 /// One pane's command field.
 #[derive(Debug, Default)]
@@ -33,9 +37,20 @@ pub fn field_id(pane: Id) -> Id {
     pane.with("cmd")
 }
 
-/// Width of the field in a path row `row` wide.
+/// Room for the history button at the field's right.
+const HISTORY_BUTTON: f32 = 24.0;
+
+/// Width of the field and its button in a path row `row` wide.
 pub fn width(row: f32) -> f32 {
-    (row * 0.3).clamp(90.0, 260.0).min(row * 0.5)
+    ((row * 0.3).clamp(90.0, 260.0) + HISTORY_BUTTON).min(row * 0.5)
+}
+
+/// Puts `command` first in `history` (newest first), without a copy
+/// further down, and keeps [`COMMAND_HISTORY_MAX`].
+pub fn remember(history: &mut Vec<String>, command: &str) {
+    history.retain(|h| h != command);
+    history.insert(0, command.to_string());
+    history.truncate(COMMAND_HISTORY_MAX);
 }
 
 /// Whether this list move goes to the command field: `←/→` without
@@ -73,13 +88,16 @@ pub fn cd_argument(command: &str, windows: bool) -> Option<&str> {
     (!arg.is_empty()).then_some(arg)
 }
 
-/// Draws the field in `rect`.
+/// Draws the field and its history button in `rect`.
 pub fn command_field(
     ui: &mut Ui,
     pane: Id,
     rect: Rect,
     line: &mut CommandLine,
+    history: &[String],
 ) -> Vec<CommandEvent> {
+    let button = rect.with_min_x(rect.right() - HISTORY_BUTTON);
+    let rect = rect.with_max_x(button.left());
     let id = field_id(pane);
     let mut events = Vec::new();
     let mut enter = false;
@@ -123,6 +141,31 @@ pub fn command_field(
     // The arrow that asked for the field is also egui's "focus the widget
     // that way", read from this frame's input: focus taken now would move on
     // to the other pane's field. Take it in the next frame.
+    // Picking a command fills the field; `Enter` there runs it.
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(button));
+    child.add_enabled_ui(!history.is_empty(), |ui| {
+        let pal = Palette::for_visuals(ui.visuals());
+        let (response, _) = glyphs::menu_button(ui, Glyph::Down, &pal, |ui| {
+            // One line per command, however long.
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            for command in history {
+                if ui.button(command).clicked() {
+                    line.text.clone_from(command);
+                    line.grab_focus = true;
+                    ui.ctx().request_repaint();
+                    ui.close();
+                }
+            }
+        });
+        let clicked = response.clicked();
+        response
+            .on_hover_text("명령 이력")
+            .on_disabled_hover_text("실행한 명령 없음");
+        if clicked {
+            events.push(CommandEvent::Activated);
+        }
+    });
+
     let sideways = |e: &egui::Event| {
         matches!(
             e,
@@ -181,7 +224,7 @@ mod tests {
         let _ = ctx.run(raw, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let rect = Rect::from_min_size(ui.cursor().min, egui::vec2(200.0, 24.0));
-                out = command_field(ui, Id::new("pane"), rect, line);
+                out = command_field(ui, Id::new("pane"), rect, line, &[]);
             });
         });
         out
@@ -258,7 +301,7 @@ mod tests {
                     for (p, line) in lines.iter_mut().enumerate() {
                         let at = min + egui::vec2(300.0 * p as f32, 0.0);
                         let rect = Rect::from_min_size(at, egui::vec2(200.0, 24.0));
-                        command_field(ui, Id::new(p), rect, line);
+                        command_field(ui, Id::new(p), rect, line, &[]);
                     }
                 });
             });
@@ -277,6 +320,20 @@ mod tests {
                 assert!(has(p), "pane {p} {arrow:?}: other pane {}", has(1 - p));
             }
         }
+    }
+
+    #[test]
+    fn history_newest_first_no_copies_at_most_twenty() {
+        let mut h = Vec::new();
+        for i in 0..25 {
+            remember(&mut h, &i.to_string());
+        }
+        assert_eq!(h.len(), COMMAND_HISTORY_MAX);
+        assert_eq!((h[0].as_str(), h[19].as_str()), ("24", "5"));
+        remember(&mut h, "7");
+        assert_eq!(h[0], "7");
+        assert_eq!(h.iter().filter(|c| *c == "7").count(), 1);
+        assert_eq!(h.len(), COMMAND_HISTORY_MAX);
     }
 
     #[test]
@@ -335,5 +392,59 @@ mod tests {
         assert_eq!(unix("cd '/d a'"), Some("/d a"));
         assert_eq!(unix("cd /d x"), Some("/d x"), "a path, not a flag");
         assert_eq!(unix("CD x"), None);
+    }
+
+    /// The button lists past commands; a click puts one in the field
+    /// without running it.
+    #[test]
+    fn history_button_fills_the_field() {
+        let ctx = egui::Context::default();
+        let mut line = CommandLine::default();
+        let history = ["echo two".to_string(), "echo one".to_string()];
+        let draw = |line: &mut CommandLine, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            let full = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let rect = Rect::from_min_size(ui.cursor().min, egui::vec2(200.0, 24.0));
+                    out = command_field(ui, Id::new("pane"), rect, line, &history);
+                });
+            });
+            // Where the text of the second command was drawn.
+            let item = full.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "echo one" => Some(t.pos),
+                _ => None,
+            });
+            (out, item)
+        };
+        let click = |pos: egui::Pos2| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+        };
+        draw(&mut line, Vec::new());
+        // The button is the right end of the 200 x 24 rect (at 8, 8).
+        let (out, _) = draw(&mut line, click(egui::pos2(8.0 + 188.0, 8.0 + 12.0)));
+        assert!(out.contains(&CommandEvent::Activated), "{out:?}");
+        draw(&mut line, Vec::new());
+        let (_, item) = draw(&mut line, Vec::new());
+        let item = item.expect("the list is open");
+        let (out, _) = draw(&mut line, click(item + egui::vec2(3.0, 5.0)));
+        assert_eq!(line.text, "echo one");
+        assert!(!out.iter().any(|e| matches!(e, CommandEvent::Run(_))));
+        draw(&mut line, Vec::new());
+        draw(&mut line, Vec::new());
+        assert!(ctx.memory(|m| m.has_focus(field_id(Id::new("pane")))));
     }
 }

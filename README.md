@@ -47,19 +47,19 @@ Press `F1` in the app for the full list.
 | `Tab` | Switch pane |
 | `Enter` / `Alt+↑` (mac `Option+↑`, `Cmd+↑`) | Open / parent folder |
 | `Space`, `Insert`, `Shift+↑/↓` | Select |
-| `←/→` | Command field (list and thumbnail views: at the first or last column). `Enter` runs the command in a terminal in the folder, `Esc`/`↑`/`↓` go back |
+| `←/→` | Command field (list and thumbnail views: at the first or last column). `Enter` runs the command in a terminal in the folder, `Esc`/`↑`/`↓` go back. The button beside the field lists the last 20 commands |
 | Typing letters | Quick search (Korean initial consonants too) |
 | `F3` | Preview text or image in its own window |
 | `F4` | Open in an external app (see below) |
 | `F5` / `F6` | Copy / move to the other pane |
 | `F2` | Rename in place |
 | `Ctrl+M` | Multi rename (physical `Ctrl` on macOS too) |
-| `Alt+F7`, `Cmd/Ctrl+F` | File search |
+| `Alt+F7`, `Cmd/Ctrl+F` | File search. In its window (mac `Option`): `Alt+F` name, `Alt+T` contents, `Alt+↓` past searches, `Enter`/`Alt+S` search, `Alt+L` results to a new tab |
 | `F7` | New folder |
 | `F8`, `Delete` / `Shift+Delete` | To trash / delete permanently |
 | `Cmd/Ctrl+C`, `X`, `V` | Copy, cut, paste files (inside the app) |
 | `Alt+Shift+Enter` | Folder size |
-| `Alt+D` | Edit the path |
+| `Alt+D` | Edit the path (`↓` suggests folders, `Tab` goes to the other pane) |
 | `Cmd/Ctrl+1`, `2`, `3` | Details, list, thumbnail view (per tab) |
 
 ### External apps (`F4`)

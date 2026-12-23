@@ -22,7 +22,7 @@ pub struct PathEdit {
     anchor: Option<(String, PathBuf)>,
     /// The last `Enter` named no existing path.
     pub error: bool,
-    /// Folder suggestions (`Tab`/`↓`), empty when the list is closed.
+    /// Folder suggestions (`↓`), empty when the list is closed.
     pub completions: Vec<PathBuf>,
     pub selected: Option<usize>,
     /// Generation of the suggestion request in flight.
@@ -69,7 +69,7 @@ impl PathEdit {
     }
 
     /// Puts the chosen suggestion in the field, ending with a separator so
-    /// the next `Tab` lists inside it.
+    /// the next `↓` lists inside it.
     fn accept(&mut self, index: usize) {
         if let Some(p) = self.completions.get(index) {
             let mut text = name::display(p.as_os_str());
@@ -92,8 +92,10 @@ pub enum PathBarEvent {
     Cancel,
     /// Right-click: copy the current folder path.
     CopyPath,
-    /// `Tab`/`↓` with no list open: fill [`PathEdit::completions`].
+    /// `↓` with no list open: fill [`PathEdit::completions`].
     RequestCompletions,
+    /// `Tab` in the field: leave it for the other pane.
+    SwitchPane,
     /// Any click on the bar.
     Activated,
 }
@@ -251,7 +253,7 @@ fn edit_field(
     let list_open = !edit.completions.is_empty();
 
     // Keys the field would otherwise use itself (Enter/Esc end editing,
-    // Tab moves focus); taken before the field sees them.
+    // Tab is pane switching); taken before the field sees them.
     if focused {
         let take = |key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
         if take(Key::Enter) {
@@ -268,7 +270,10 @@ fn edit_field(
                 events.push(PathBarEvent::Cancel);
             }
         }
-        if take(Key::Tab) || take(Key::ArrowDown) {
+        if take(Key::Tab) {
+            events.push(PathBarEvent::SwitchPane);
+        }
+        if take(Key::ArrowDown) {
             if list_open {
                 edit.move_selection(true);
             } else {
@@ -492,5 +497,52 @@ mod tests {
         assert_eq!(e.selected, None);
         assert!(e.text.ends_with(std::path::MAIN_SEPARATOR));
         assert_eq!(PathBuf::from(&e.text), target);
+    }
+
+    /// `Tab` leaves for the other pane; folders are suggested on `↓` only.
+    #[test]
+    fn tab_switches_panes_and_down_asks_for_folders() {
+        for listed in [false, true] {
+            let ctx = egui::Context::default();
+            let pal = Palette::for_visuals(&ctx.style().visuals);
+            let mut edit = PathEdit::new(Path::new("/a"));
+            if listed {
+                edit.set_completions(vec!["/a/b".into(), "/a/c".into()]);
+            }
+            let mut draw = |events: Vec<egui::Event>| {
+                let input = egui::RawInput {
+                    events,
+                    ..Default::default()
+                };
+                let mut out = Vec::new();
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let size = Vec2::new(300.0, 24.0);
+                        let rect = Rect::from_min_size(ui.cursor().min, size);
+                        let id = Id::new("pane");
+                        out = path_bar(ui, id, rect, Path::new("/a"), Some(&mut edit), true, &pal);
+                    });
+                });
+                out
+            };
+            let key = |key| {
+                vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }]
+            };
+            draw(Vec::new());
+            draw(Vec::new());
+            assert_eq!(draw(key(Key::Tab)), [PathBarEvent::SwitchPane]);
+            let down = draw(key(Key::ArrowDown));
+            if listed {
+                assert_eq!(down, [], "moves in the list");
+            } else {
+                assert_eq!(down, [PathBarEvent::RequestCompletions]);
+            }
+        }
     }
 }

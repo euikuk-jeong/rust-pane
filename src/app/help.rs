@@ -40,8 +40,11 @@ pub fn sections(is_mac: bool) -> Vec<Section> {
                 (k("Tab / Shift+Tab"), "다른 pane으로"),
                 (k("{A}+← / {A}+→"), "뒤로 / 앞으로"),
                 (k("{A}+↓"), "최근 폴더"),
-                (k("{A}+D"), "경로 편집"),
-                (k("←/→"), "명령 입력칸 (Enter 터미널 실행 · Esc/↑/↓ 복귀)"),
+                (k("{A}+D"), "경로 편집 (↓ 폴더 제안, Tab 다른 pane)"),
+                (
+                    k("←/→"),
+                    "명령 입력칸 (Enter 실행 · Esc/↑/↓ 복귀 · 옆 버튼 이력)",
+                ),
                 (k("F5 / {C}+R"), "새로고침"),
             ],
         },
@@ -79,6 +82,8 @@ pub fn sections(is_mac: bool) -> Vec<Section> {
                 ),
                 (k("F7 / {C}+Shift+N"), "새 폴더"),
                 (k("{A}+F7 / {C}+F"), "파일 검색"),
+                (k("검색 창 {A}+F / T / ↓"), "이름 칸 / 내용 칸 / 검색 이력"),
+                (k("검색 창 {A}+S / L"), "검색 / 목록으로 (새 탭)"),
                 (
                     if is_mac {
                         k("F8 / Delete / {C}+Backspace")

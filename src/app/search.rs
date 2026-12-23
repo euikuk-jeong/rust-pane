@@ -193,6 +193,9 @@ pub fn remember(history: &mut Vec<SavedSearch>, s: SavedSearch) {
     history.truncate(SEARCH_HISTORY_MAX);
 }
 
+/// The modifier's name in hints.
+const ALT: &str = if super::IS_MAC { "Option" } else { "Alt" };
+
 /// One line of the history list: the name and contents searched, and
 /// "+ 조건" when other fields were set too.
 fn history_label(s: &SavedSearch) -> String {
@@ -251,6 +254,10 @@ pub struct SearchWindow {
     pub focus: bool,
     /// Put the keyboard in the name field (on open).
     focus_name: bool,
+    /// Put it in the contents field (`Alt+T`).
+    focus_content: bool,
+    /// The history list is open, with this line chosen.
+    history_list: Option<usize>,
     scroll_to_cursor: bool,
     viewport: egui::ViewportId,
     /// About how much of the tree a running search looked at, 0 to 1.
@@ -281,6 +288,8 @@ impl SearchWindow {
             focus: true,
             scroll_to_cursor: false,
             focus_name: true,
+            focus_content: false,
+            history_list: None,
             viewport: egui::ViewportId::from_hash_of("file-search"),
             done: 0.0,
         }
@@ -444,7 +453,11 @@ impl SearchWindow {
                 self.close = true;
             }
             let typing = ctx.memory(|m| m.focused().is_some());
-            if !typing && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            // `Esc` closes an open history list first, not the window.
+            if !typing
+                && self.history_list.is_none()
+                && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+            {
                 self.close = true;
             }
             egui::CentralPanel::default().show(ctx, |ui| event = self.body(ui, pal));
@@ -456,7 +469,8 @@ impl SearchWindow {
     }
 
     fn body(&mut self, ui: &mut egui::Ui, pal: &Palette) -> Option<Event> {
-        let mut start = self.fields(ui, pal);
+        let (search, feed) = self.shortcuts(ui.ctx());
+        let mut start = self.fields(ui, pal) || search;
         ui.separator();
         let mut event = None;
         ui.horizontal(|ui| {
@@ -464,19 +478,30 @@ impl SearchWindow {
                 if ui.button("중지").clicked() {
                     self.stop();
                 }
-            } else if buttons::button(ui, "검색 (Enter)", buttons::Kind::Primary, pal).clicked() {
+            } else if buttons::button(ui, "검색 (Enter)", buttons::Kind::Primary, pal)
+                .on_hover_text(format!("Enter 또는 {ALT}+S"))
+                .clicked()
+            {
                 start = true;
             }
             let can_feed = !self.running() && !self.hits.is_empty();
-            if ui
+            let clicked = ui
                 .add_enabled(can_feed, egui::Button::new("목록으로 (새 탭)"))
-                .on_hover_text("결과를 활성 pane의 새 탭에 목록으로 엽니다")
-                .clicked()
-            {
+                .on_hover_text(format!(
+                    "결과를 활성 pane의 새 탭에 목록으로 엽니다 ({ALT}+L)"
+                ))
+                .clicked();
+            if clicked || (feed && can_feed) {
                 event = Some(Event::Feed);
             }
             ui.label(self.status_text());
         });
+        // `Enter` with no field and no result chosen searches too (on a
+        // result it goes there). Not while one runs: it would start over.
+        start |= !self.running()
+            && self.cursor.is_none()
+            && ui.ctx().memory(|m| m.focused().is_none())
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         if start {
             self.start(ui.ctx());
         }
@@ -516,14 +541,108 @@ impl SearchWindow {
         }
     }
 
+    /// The `Alt` shortcuts and, while the history list is open, its keys,
+    /// taken before the fields see them. Returns (search, feed).
+    fn shortcuts(&mut self, ctx: &egui::Context) -> (bool, bool) {
+        if let Some(selected) = self.history_list {
+            self.history_keys(ctx, selected);
+            return (false, false);
+        }
+        let take = |key| ctx.input_mut(|i| i.consume_key(Modifiers::ALT, key));
+        let (name, content, list) = (take(Key::F), take(Key::T), take(Key::ArrowDown));
+        let (feed, search) = (take(Key::L), take(Key::S));
+        if name || content || list || feed || search {
+            // `Option+letter` types a character on macOS (and Windows may
+            // report one too): it must not go into the field.
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Text(_))));
+        }
+        self.focus_name |= name;
+        self.focus_content |= content;
+        if list && !self.history.is_empty() {
+            self.open_history(ctx);
+        }
+        (search, feed)
+    }
+
+    fn open_history(&mut self, ctx: &egui::Context) {
+        self.history_list = Some(0);
+        // The arrows and `Enter` are the list's now, not a field's.
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+    }
+
+    /// `↑/↓` choose, `Enter` fills the fields, `Esc`/`Tab` close.
+    fn history_keys(&mut self, ctx: &egui::Context, selected: usize) {
+        let take = |key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key));
+        let (down, up) = (take(Key::ArrowDown), take(Key::ArrowUp));
+        let (enter, close) = (take(Key::Enter), take(Key::Escape) | take(Key::Tab));
+        let n = self.history.len();
+        if enter {
+            self.recall(selected);
+        } else if close || n == 0 {
+            self.history_list = None;
+            self.focus_name = true;
+        } else if down {
+            self.history_list = Some((selected + 1) % n);
+        } else if up {
+            self.history_list = Some((selected + n - 1) % n);
+        }
+    }
+
+    /// Fills the fields with history line `i` and closes the list.
+    fn recall(&mut self, i: usize) {
+        if let Some(h) = self.history.get(i) {
+            self.form.load(&h.clone());
+        }
+        self.history_list = None;
+        self.focus_name = true;
+    }
+
+    /// The history list under its button.
+    fn history_popup(&mut self, ui: &egui::Ui, button: &egui::Response, pal: &Palette) {
+        let Some(selected) = self.history_list else {
+            return;
+        };
+        let mut picked = None;
+        let area = egui::Area::new(egui::Id::new("search-history"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(button.rect.left_bottom())
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    // One line per search, however long.
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    for (i, h) in self.history.iter().enumerate() {
+                        let mut text = egui::RichText::new(history_label(h));
+                        if i == selected {
+                            text = text.color(pal.cursor_fg).background_color(pal.cursor_bg);
+                        }
+                        let line = egui::Label::new(text).sense(egui::Sense::CLICK);
+                        if ui.add(line).clicked() {
+                            picked = Some(i);
+                        }
+                    }
+                });
+            });
+        if let Some(i) = picked {
+            self.recall(i);
+            ui.ctx().request_repaint();
+        } else if !button.clicked() && area.response.clicked_elsewhere() {
+            self.history_list = None;
+        }
+    }
+
     /// The fields; `true` when Enter was pressed in one.
     fn fields(&mut self, ui: &mut egui::Ui, pal: &Palette) -> bool {
         let mut enter = false;
         let focus_name = std::mem::take(&mut self.focus_name);
+        let focus_content = std::mem::take(&mut self.focus_content);
         let progress = self.running().then_some(self.done);
         let mut root_enter = false;
-        let history = &self.history;
-        let mut picked = None;
+        let has_history = !self.history.is_empty();
+        let mut history_button = None;
         let f = &mut self.form;
         let mut line = |ui: &mut egui::Ui, text: &mut String, width: f32, hint: &str| {
             let r = ui.add(
@@ -597,20 +716,22 @@ impl SearchWindow {
                     // The last searches: picking one fills the fields.
                     // Painted arrow: `▾` is not in every font (E2E
                     // searchhistory: a box on Windows).
-                    ui.add_enabled_ui(!history.is_empty(), |ui| {
-                        glyphs::menu_button(ui, Glyph::Down, pal, |ui| {
-                            // One line per search, however long.
-                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                            for (i, h) in history.iter().enumerate() {
-                                if ui.button(history_label(h)).clicked() {
-                                    picked = Some(i);
-                                    ui.close();
-                                }
-                            }
-                        })
-                        .0
-                        .on_hover_text("최근 검색")
-                        .on_disabled_hover_text("최근 검색 없음");
+                    ui.add_enabled_ui(has_history, |ui| {
+                        let side = ui.spacing().interact_size.y;
+                        let button = egui::Button::new("")
+                            .min_size(Vec2::splat(side))
+                            .frame_when_inactive(false);
+                        let response = ui
+                            .add(button)
+                            .on_hover_text(format!("최근 검색 ({ALT}+↓)"))
+                            .on_disabled_hover_text("최근 검색 없음");
+                        glyphs::paint(
+                            ui.painter(),
+                            response.rect.shrink(side * 0.22),
+                            Glyph::Down,
+                            pal.text_fg,
+                        );
+                        history_button = Some(response);
                     });
                     ui.checkbox(&mut f.name_regex, "정규식");
                     ui.checkbox(&mut f.name_case, "대소문자 구분");
@@ -619,7 +740,10 @@ impl SearchWindow {
 
                 ui.label("내용");
                 ui.horizontal(|ui| {
-                    line(ui, &mut f.content, 300.0, "파일 안의 글자 (비우면 안 찾음)");
+                    let r = line(ui, &mut f.content, 300.0, "파일 안의 글자 (비우면 안 찾음)");
+                    if focus_content {
+                        r.request_focus();
+                    }
                     ui.checkbox(&mut f.content_regex, "정규식");
                     ui.checkbox(&mut f.content_case, "대소문자 구분");
                 });
@@ -653,9 +777,14 @@ impl SearchWindow {
                 });
                 ui.end_row();
             });
-        if let Some(h) = picked.and_then(|i| self.history.get(i)).cloned() {
-            self.form.load(&h);
-            self.focus_name = true;
+        if let Some(button) = history_button {
+            if button.clicked() {
+                match self.history_list {
+                    Some(_) => self.history_list = None,
+                    None => self.open_history(ui.ctx()),
+                }
+            }
+            self.history_popup(ui, &button, pal);
         }
         enter || root_enter
     }
@@ -1049,5 +1178,175 @@ mod tests {
         assert_eq!(frame(&mut w, enter()), None);
         wait(&mut w);
         assert_eq!(w.entries().len(), 1);
+    }
+
+    fn draw(ctx: &egui::Context, w: &mut SearchWindow, events: Vec<egui::Event>) -> Option<Event> {
+        let pal = Palette::for_visuals(&ctx.style().visuals);
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let mut event = None;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| event = w.body(ui, &pal));
+        });
+        event
+    }
+
+    fn press(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn finish(w: &mut SearchWindow) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while w.running() && Instant::now() < until {
+            w.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A window that has drawn a few frames: the name field has focus.
+    fn shown(root: &Path, history: Vec<SavedSearch>) -> (egui::Context, SearchWindow) {
+        let ctx = egui::Context::default();
+        let mut w = SearchWindow::new(root, false, history);
+        draw(&ctx, &mut w, Vec::new());
+        draw(&ctx, &mut w, Vec::new());
+        (ctx, w)
+    }
+
+    fn leave_fields(ctx: &egui::Context) {
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+    }
+
+    /// `Option+letter` gives a character on macOS: it must not be typed.
+    #[test]
+    fn alt_f_and_alt_t_move_between_name_and_contents() {
+        let t = TempDir::new().unwrap();
+        let (ctx, mut w) = shown(t.path(), Vec::new());
+        let text = |s: &str| egui::Event::Text(s.into());
+        draw(&ctx, &mut w, vec![press(Key::T, Modifiers::ALT), text("†")]);
+        draw(&ctx, &mut w, vec![text("body")]);
+        assert_eq!(
+            (w.form.name.as_str(), w.form.content.as_str()),
+            ("", "body")
+        );
+        draw(&ctx, &mut w, vec![press(Key::F, Modifiers::ALT), text("ƒ")]);
+        draw(&ctx, &mut w, vec![text("name")]);
+        assert_eq!(w.form.name, "name");
+        assert_eq!(w.form.content, "body");
+    }
+
+    #[test]
+    fn alt_s_searches_and_alt_l_feeds() {
+        let t = TempDir::new().unwrap();
+        fs::write(t.path().join("a.rs"), "x").unwrap();
+        let (ctx, mut w) = shown(t.path(), Vec::new());
+        let feed = || vec![press(Key::L, Modifiers::ALT)];
+        assert_eq!(draw(&ctx, &mut w, feed()), None, "nothing found yet");
+        assert_eq!(w.state, State::Idle);
+        draw(&ctx, &mut w, vec![press(Key::S, Modifiers::ALT)]);
+        finish(&mut w);
+        draw(&ctx, &mut w, Vec::new());
+        assert_eq!(w.entries().len(), 1);
+        assert_eq!(draw(&ctx, &mut w, feed()), Some(Event::Feed));
+    }
+
+    #[test]
+    fn alt_down_lists_the_history_and_enter_fills_the_form() {
+        let t = TempDir::new().unwrap();
+        let s = |n: &str| SavedSearch {
+            name: n.into(),
+            ..SavedSearch::default()
+        };
+        let (ctx, mut w) = shown(t.path(), vec![s("first"), s("second")]);
+        let open = || vec![press(Key::ArrowDown, Modifiers::ALT)];
+        let key = |k| vec![press(k, Modifiers::NONE)];
+        draw(&ctx, &mut w, open());
+        assert_eq!(w.history_list, Some(0));
+        for (k, at) in [(Key::ArrowDown, 1), (Key::ArrowDown, 0), (Key::ArrowUp, 1)] {
+            draw(&ctx, &mut w, key(k));
+            assert_eq!(w.history_list, Some(at), "{k:?}");
+        }
+        draw(&ctx, &mut w, key(Key::Enter));
+        assert_eq!(w.history_list, None);
+        assert_eq!(w.form.name, "second");
+        assert_eq!(w.state, State::Idle, "picking does not search");
+        draw(&ctx, &mut w, Vec::new());
+        assert!(ctx.memory(|m| m.focused().is_some()), "back in the name");
+
+        draw(&ctx, &mut w, open());
+        draw(&ctx, &mut w, key(Key::Escape));
+        assert_eq!(w.history_list, None);
+        assert_eq!(w.form.name, "second");
+    }
+
+    /// The list is our own (not an egui menu): the mouse must still work.
+    #[test]
+    fn a_click_picks_from_the_history_list() {
+        let t = TempDir::new().unwrap();
+        let s = SavedSearch {
+            name: "picked".into(),
+            ..SavedSearch::default()
+        };
+        let (ctx, mut w) = shown(t.path(), vec![s]);
+        draw(&ctx, &mut w, vec![press(Key::ArrowDown, Modifiers::ALT)]);
+        draw(&ctx, &mut w, Vec::new());
+        let pal = Palette::for_visuals(&ctx.style().visuals);
+        let full = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                w.body(ui, &pal);
+            });
+        });
+        let at = full.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "picked" => Some(t.pos),
+            _ => None,
+        });
+        let pos = at.expect("the list is drawn") + egui::vec2(3.0, 5.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let click = vec![egui::Event::PointerMoved(pos), button(true), button(false)];
+        draw(&ctx, &mut w, click);
+        assert_eq!(w.form.name, "picked");
+        assert_eq!(w.history_list, None);
+    }
+
+    #[test]
+    fn alt_down_without_history_opens_nothing() {
+        let t = TempDir::new().unwrap();
+        let (ctx, mut w) = shown(t.path(), Vec::new());
+        draw(&ctx, &mut w, vec![press(Key::ArrowDown, Modifiers::ALT)]);
+        assert_eq!(w.history_list, None);
+    }
+
+    /// With no field focused `Enter` searches, unless a result is chosen.
+    #[test]
+    fn enter_outside_the_fields_searches_or_goes_to_the_result() {
+        let t = TempDir::new().unwrap();
+        fs::write(t.path().join("a.rs"), "x").unwrap();
+        let (ctx, mut w) = shown(t.path(), Vec::new());
+        let enter = || vec![press(Key::Enter, Modifiers::NONE)];
+        leave_fields(&ctx);
+        draw(&ctx, &mut w, enter());
+        finish(&mut w);
+        draw(&ctx, &mut w, Vec::new());
+        assert_eq!(w.entries().len(), 1);
+        w.cursor = Some(0);
+        leave_fields(&ctx);
+        let go = draw(&ctx, &mut w, enter());
+        assert_eq!(go, Some(Event::Go(w.hit_path(0).unwrap())));
     }
 }
