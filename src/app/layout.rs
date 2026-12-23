@@ -15,6 +15,12 @@ pub fn sidebar_shown(setting: bool, window_width: f32) -> bool {
     setting && window_width >= SIDEBAR_MIN_WINDOW_WIDTH
 }
 
+/// The sidebar setting after its key; `None` in a window too narrow for
+/// the sidebar, where a change would not be seen.
+pub fn sidebar_toggled(setting: bool, window_width: f32) -> Option<bool> {
+    (window_width >= SIDEBAR_MIN_WINDOW_WIDTH).then_some(!setting)
+}
+
 /// Left and right pane widths for a pane area `total` wide.
 pub fn pane_widths(total: f32, split: f32) -> (f32, f32) {
     let usable = (total - DIVIDER_WIDTH).max(0.0);
@@ -140,6 +146,15 @@ mod tests {
         }
         assert_eq!(w.extension, first);
         assert!(column_edges(left, right, w)[1] >= left + NAME_MIN_WIDTH);
+    }
+
+    #[test]
+    fn sidebar_key_needs_a_wide_window() {
+        let min = SIDEBAR_MIN_WINDOW_WIDTH;
+        assert_eq!(sidebar_toggled(true, min), Some(false));
+        assert_eq!(sidebar_toggled(false, min), Some(true));
+        assert_eq!(sidebar_toggled(true, min - 1.0), None);
+        assert_eq!(sidebar_toggled(false, min - 1.0), None);
     }
 
     #[test]

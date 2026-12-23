@@ -168,7 +168,8 @@ fn prefs_menu(ui: &mut egui::Ui, prefs: &mut ViewPrefs) -> Option<MenuAction> {
     ui.radio_value(&mut prefs.theme, Theme::Light, "라이트");
     ui.radio_value(&mut prefs.theme, Theme::Dark, "다크");
     ui.separator();
-    ui.checkbox(&mut prefs.show_sidebar, "사이드바");
+    ui.checkbox(&mut prefs.show_sidebar, "사이드바")
+        .on_hover_text(super::sidebar::TOGGLE_KEYS);
     ui.checkbox(&mut prefs.show_drive_tabs, "드라이브 탭");
     ui.checkbox(&mut prefs.show_tab_bar_always, "탭이 1개여도 탭 바 표시");
     ui.checkbox(&mut prefs.show_hidden, "숨김 파일 표시");

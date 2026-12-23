@@ -15,6 +15,13 @@ use crate::filesystem::{format, name};
 use crate::platform;
 use crate::platform::volumes::{Info, Space};
 
+/// The keys of [`super::keys::Action::ToggleSidebar`], for tooltips.
+pub const TOGGLE_KEYS: &str = if cfg!(target_os = "macos") {
+    "Cmd+Option+S"
+} else {
+    "Ctrl+F1"
+};
+
 #[derive(Debug, Default)]
 pub struct SidebarOutput {
     pub navigate: Option<PathBuf>,
@@ -106,7 +113,9 @@ pub fn sidebar_ui(
         heading(ui, "위치", pal);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if glyphs::button(ui, Glyph::FoldLeft, pal)
-                .on_hover_text("사이드바 접기 (설정 메뉴에서 다시 표시)")
+                .on_hover_text(format!(
+                    "사이드바 접기 ({TOGGLE_KEYS} 또는 설정 메뉴로 다시 표시)"
+                ))
                 .clicked()
             {
                 out.collapse = true;
@@ -158,8 +167,8 @@ fn space_text(s: Space) -> String {
     format!("{total} 중 {free} 사용 가능")
 }
 
-/// [`space_text`] and shorter ones for a narrow sidebar, longest first.
-fn space_forms(s: Space) -> [String; 3] {
+/// [`space_text`] and shorter ones for a narrow place, longest first.
+pub fn space_forms(s: Space) -> [String; 3] {
     let [total, free] = [s.total, s.free].map(|b| format::capacity(b, platform::SIZE_UNIT_BASE));
     [
         space_text(s),
@@ -177,6 +186,23 @@ pub fn volume_hover(path: &Path, info: Info) -> String {
     }
 }
 
+/// Height of [`space_bar`].
+pub const BAR: f32 = 3.0;
+
+/// The used part of a volume as a thin bar over `track`; red when little
+/// is free.
+pub fn space_bar(painter: &egui::Painter, track: Rect, s: Space, pal: &Palette) {
+    let mut used = track;
+    used.set_width(track.width() * s.used());
+    let fill = if s.low() {
+        pal.error_fg
+    } else {
+        pal.folder_icon
+    };
+    painter.rect_filled(track, BAR / 2.0, pal.pane_border);
+    painter.rect_filled(used, BAR / 2.0, fill);
+}
+
 /// Picture, name and free space on one line, a thin bar of the used part
 /// under them.
 fn volume_row(
@@ -188,7 +214,6 @@ fn volume_row(
 ) -> egui::Response {
     const PAD: f32 = 6.0;
     const GAP: f32 = 6.0;
-    const BAR: f32 = 3.0;
     // A long name is cut to this before the space text goes.
     const MIN_NAME: f32 = 32.0;
     let line = ui.spacing().interact_size.y;
@@ -252,15 +277,7 @@ fn volume_row(
             egui::pos2(rect.left(), bottom - BAR),
             egui::pos2(rect.right(), bottom),
         );
-        let mut used = track;
-        used.set_width(track.width() * s.used());
-        let fill = if s.low() {
-            pal.error_fg
-        } else {
-            pal.folder_icon
-        };
-        painter.rect_filled(track, BAR / 2.0, pal.pane_border);
-        painter.rect_filled(used, BAR / 2.0, fill);
+        space_bar(&painter, track, s, pal);
     }
     resp
 }

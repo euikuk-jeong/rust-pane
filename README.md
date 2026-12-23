@@ -53,6 +53,7 @@ Press `F1` in the app for the full list.
 | `F4` | Open in an external app (see below) |
 | `F5` / `F6` | Copy / move to the other pane |
 | `F2` | Rename in place |
+| `Ctrl+F1` (mac `Cmd+Option+S`) | Show / hide the sidebar |
 | `Ctrl+M` | Multi rename (physical `Ctrl` on macOS too) |
 | `Alt+F7`, `Cmd/Ctrl+F` | File search. In its window (mac `Option`): `Alt+F` name, `Alt+T` contents, `Alt+↓` past searches, `Enter`/`Alt+S` search, `Alt+L` results to a new tab |
 | `F7` | New folder |

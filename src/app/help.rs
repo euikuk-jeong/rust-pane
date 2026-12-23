@@ -170,6 +170,10 @@ pub fn sections(is_mac: bool) -> Vec<Section> {
                     if is_mac { k("{C}+Shift+.") } else { k("{C}+H") },
                     "숨김 파일 표시",
                 ),
+                (
+                    if is_mac { k("{C}+{A}+S") } else { k("{C}+F1") },
+                    "사이드바 표시 / 접기",
+                ),
                 (k("{C}+ + / - / 0"), "확대 / 축소 / 원래 크기"),
                 (k("F1"), "이 도움말"),
             ],
