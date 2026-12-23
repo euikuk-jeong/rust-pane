@@ -53,9 +53,10 @@ pub enum JobResult {
         pane: usize,
         result: Result<PathBuf, OpError>,
     },
-    /// `F2` done in `pane`: the renamed entry's new path.
+    /// `F2` on `from` done in `pane`: the renamed entry's new path.
     Renamed {
         pane: usize,
+        from: PathBuf,
         result: Result<PathBuf, OpError>,
     },
     /// `Alt+Shift+Enter` in `pane` (folder `dir`). Empty if cancelled.

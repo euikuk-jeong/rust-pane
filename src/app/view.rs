@@ -627,7 +627,7 @@ fn rename_over(
     out: &mut PaneOutput,
 ) -> bool {
     match (rename.as_deref_mut(), row) {
-        (Some(edit), Row::Entry(e)) if e.name == edit.original => {
+        (Some(edit), Row::Entry(e)) if e.name == edit.row => {
             if let Some(event) = rename_field(ui, items.id, rect, edit, items.pal) {
                 out.rename = Some(event);
             }

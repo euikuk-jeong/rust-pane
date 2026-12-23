@@ -997,9 +997,7 @@ impl RustPaneApp {
                 .iter()
                 .map(|(from, to)| (from.as_path(), to.as_path()))
                 .collect();
-            for tab in self.panes.iter_mut().flat_map(|p| p.tabs.iter_mut()) {
-                tab.follow_moves(&moved);
-            }
+            self.follow_moves(&moved);
         }
         let offer = task.trash_failures();
         if !offer.is_empty() {
@@ -1029,8 +1027,16 @@ impl RustPaneApp {
         }
     }
 
-    /// After `F7`/`F2`: re-read the panes showing `dir`; the cursor in
-    /// `pane` goes to `name`.
+    /// Search result lists in any tab follow moved and renamed files.
+    fn follow_moves(&mut self, moved: &HashMap<&Path, &Path>) {
+        for tab in self.panes.iter_mut().flat_map(|p| p.tabs.iter_mut()) {
+            tab.follow_moves(moved);
+        }
+    }
+
+    /// After `F7`/`F2`: re-read the panes showing `dir` (or a result list,
+    /// which may hold its files); the cursor in `pane` goes to `name`. In
+    /// a result list it already followed ([`Self::follow_moves`]).
     fn refresh_after_change(
         &mut self,
         ctx: &egui::Context,
@@ -1039,11 +1045,11 @@ impl RustPaneApp {
         name: OsString,
     ) {
         for p in 0..2 {
-            if self.panes[p].tab().path == dir {
-                if p == pane {
-                    self.panes[p]
-                        .tab_mut()
-                        .set_focus_after_load(Some(name.clone()));
+            let tab = self.panes[p].tab_mut();
+            let results = tab.is_results();
+            if results || tab.path == dir {
+                if p == pane && !results {
+                    tab.set_focus_after_load(Some(name.clone()));
                 }
                 self.refresh(ctx, p);
             }
@@ -1135,7 +1141,10 @@ impl RustPaneApp {
             JobResult::Created { pane, result } => {
                 self.apply_change(ctx, pane, result, "폴더를 만들지 못했습니다");
             }
-            JobResult::Renamed { pane, result } => {
+            JobResult::Renamed { pane, from, result } => {
+                if let Ok(to) = &result {
+                    self.follow_moves(&HashMap::from([(&*from, &**to)]));
+                }
                 self.apply_change(ctx, pane, result, "이름을 바꾸지 못했습니다");
             }
             JobResult::FolderSizes {
@@ -1205,13 +1214,14 @@ impl RustPaneApp {
         refuse
     }
 
-    /// Renaming in a search result list is not there yet: `true` (with a
-    /// notice) when `pane` shows one.
-    fn refuse_rename_in_results(&mut self, pane: usize) -> bool {
+    /// Renaming several at once works on one folder: `true` (with a notice)
+    /// when `pane` shows a search result list.
+    fn refuse_multi_rename_in_results(&mut self, pane: usize) -> bool {
         let refuse = self.panes[pane].tab().is_results();
         if refuse {
             self.notice = Some(Notice {
-                text: "검색 결과 목록에서는 이름을 바꿀 수 없습니다 (원래 폴더에서 하세요)".into(),
+                text: "검색 결과 목록에서는 여러 이름을 한꺼번에 바꿀 수 없습니다 (하나씩 F2)"
+                    .into(),
                 error: true,
             });
         }
@@ -1672,11 +1682,12 @@ impl RustPaneApp {
             return;
         };
         let pane = edit.pane;
-        let path = self.panes[pane].tab().path.join(&edit.original);
+        let from = edit.path(&self.panes[pane].tab().path);
         self.end_rename(ctx);
         self.jobs.spawn(ctx, move || JobResult::Renamed {
             pane,
-            result: ops::rename(&path, &new_name),
+            result: ops::rename(&from, &new_name),
+            from,
         });
     }
 
@@ -2077,7 +2088,7 @@ impl RustPaneApp {
             Action::OpenExternal => self.open_external(ctx, p),
             Action::Search => self.open_search(p),
             Action::MultiRename => {
-                if !self.refuse_rename_in_results(p) {
+                if !self.refuse_multi_rename_in_results(p) {
                     self.open_multi_rename(p);
                 }
             }
@@ -2116,11 +2127,7 @@ impl RustPaneApp {
             Action::Help => self.help_open = true,
             Action::CopyFiles => self.begin_transfer(Kind::Copy),
             Action::MoveFiles => self.begin_transfer(Kind::Move),
-            Action::Rename => {
-                if !self.refuse_rename_in_results(p) {
-                    self.begin_rename(p);
-                }
-            }
+            Action::Rename => self.begin_rename(p),
             Action::NewFolder => {
                 if !self.refuse_into_results(p) {
                     let under_cursor = self.panes[p].tab().cursor_entry();
