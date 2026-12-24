@@ -6,18 +6,19 @@ use std::sync::Arc;
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily};
 
 use super::markdown;
-use crate::platform::fonts::{self, LoadedFont};
+use crate::platform::fonts::{self, Files, LoadedFont};
 
 /// Installs the UI font and the CJK fallback chain. Returns a warning when
 /// no CJK font was found. The warning is in English: without a CJK font,
 /// Korean text would show as boxes.
 pub fn install(ctx: &egui::Context) -> Option<String> {
     let mut defs = FontDefinitions::default();
+    let mut files = Files::default();
     // Proportional only: Monospace keeps egui's Hack (aligned key names).
-    for font in fonts::load(&fonts::ui_candidates()) {
+    for font in fonts::load(&fonts::ui_candidates(), &mut files) {
         add(&mut defs, font, &[FontFamily::Proportional], true);
     }
-    let cjk = fonts::load(&fonts::cjk_candidates());
+    let cjk = fonts::load(&fonts::cjk_candidates(), &mut files);
     let warning = cjk
         .is_empty()
         .then(|| "No CJK font found: Korean text may show as boxes".to_string());
@@ -30,7 +31,8 @@ pub fn install(ctx: &egui::Context) -> Option<String> {
             false,
         );
     }
-    add_bold_family(&mut defs, fonts::load(&fonts::bold_candidates()));
+    let bold = fonts::load(&fonts::bold_candidates(), &mut files);
+    add_bold_family(&mut defs, bold);
     ctx.set_fonts(defs);
     warning
 }
@@ -44,7 +46,7 @@ fn add_bold_family(defs: &mut FontDefinitions, bold: Vec<LoadedFont>) {
     }
     let mut list = Vec::new();
     for font in bold {
-        let mut data = FontData::from_owned(font.bytes);
+        let mut data = FontData::from_static(font.bytes);
         data.index = font.index;
         defs.font_data.insert(font.name.into(), Arc::new(data));
         list.push(font.name.to_string());
@@ -60,7 +62,7 @@ fn add_bold_family(defs: &mut FontDefinitions, bold: Vec<LoadedFont>) {
 }
 
 fn add(defs: &mut FontDefinitions, font: LoadedFont, families: &[FontFamily], first: bool) {
-    let mut data = FontData::from_owned(font.bytes);
+    let mut data = FontData::from_static(font.bytes);
     data.index = font.index;
     defs.font_data.insert(font.name.into(), Arc::new(data));
     for family in families {
@@ -80,7 +82,7 @@ mod tests {
     fn font(name: &'static str) -> LoadedFont {
         LoadedFont {
             name,
-            bytes: vec![0; 4],
+            bytes: &[0; 4],
             index: 0,
         }
     }

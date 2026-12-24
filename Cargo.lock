@@ -2646,6 +2646,7 @@ dependencies = [
  "tempfile",
  "toml",
  "trash",
+ "ttf-parser",
  "unicode-normalization",
  "windows 0.62.2",
  "windows-core 0.62.2",
