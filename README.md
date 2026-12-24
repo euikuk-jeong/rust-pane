@@ -8,7 +8,7 @@ modern UI. The interface is in Korean.
 
 **Status:** 0.5.0 — basic file management (browse, select, copy, move,
 rename, delete, new folder), tabs per pane, right-click menus (with the
-Windows Explorer menu), preview (Markdown rendered), list/thumbnail views, multi-rename, file
+Windows Explorer menu), preview (Markdown and HTML rendered, JSON as a tree), list/thumbnail views, multi-rename, file
 search and settings import/export. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Download
@@ -49,7 +49,7 @@ Press `F1` in the app for the full list.
 | `Space`, `Insert`, `Shift+↑/↓` | Select |
 | `←/→` | Command field (list and thumbnail views: at the first or last column). `Enter` runs the command in a terminal in the folder, `Esc`/`↑`/`↓` go back. The button beside the field lists the last 20 commands |
 | Typing letters | Quick search (Korean initial consonants too) |
-| `F3` | Preview text or image in its own window |
+| `F3` | Preview text or image in its own window. Markdown and HTML open rendered (no scripts, styles or images), JSON as a folding tree (arrow keys, `+`/`-` all); `M` shows the source. In text `W` wraps, `L` shows line numbers, `Cmd/Ctrl+F` finds |
 | `F4` | Open in an external app (see below) |
 | `F5` / `F6` | Copy / move to the other pane |
 | `F2` | Rename in place |

@@ -10,6 +10,8 @@ use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{self, Color32, FontFamily, FontId, Sense, Stroke};
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
+use super::preview::spaced;
+
 /// Font family with the OS bold fonts (see `fonts::install`). Without it
 /// (tests, systems without a bold font) bold text is drawn in the
 /// regular font and the strong color.
@@ -31,7 +33,7 @@ pub struct Span {
 }
 
 impl Span {
-    fn same_style(&self, other: &Span) -> bool {
+    pub(super) fn same_style(&self, other: &Span) -> bool {
         (self.bold, self.italic, self.strike, self.code, &self.link)
             == (
                 other.bold,
@@ -56,6 +58,7 @@ pub enum Block {
         items: Vec<Item>,
     },
     Table {
+        /// Empty: no head row (HTML).
         head: Vec<Vec<Span>>,
         rows: Vec<Vec<Vec<Span>>>,
     },
@@ -446,7 +449,7 @@ impl Draw<'_> {
     fn blocks(&mut self, ui: &mut egui::Ui, blocks: &[Block]) {
         for (i, block) in blocks.iter().enumerate() {
             if i > 0 {
-                ui.add_space(self.look.body * 0.6);
+                ui.add_space(self.look.body * 0.7);
             }
             self.block(ui, block, i);
         }
@@ -473,11 +476,10 @@ impl Draw<'_> {
                     .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        let text = egui::RichText::new(code)
-                            .monospace()
-                            .size(look.body)
-                            .color(look.text);
-                        ui.add(egui::Label::new(text).wrap());
+                        let font = FontId::monospace(look.body);
+                        let format = ui.fonts(|f| spaced(f, &font, look.text));
+                        let job = LayoutJob::single_section(code.clone(), format);
+                        ui.add(egui::Label::new(job).wrap());
                     });
             }
             Block::Quote(blocks) => {
@@ -509,7 +511,10 @@ impl Draw<'_> {
                             egui::Layout::right_to_left(egui::Align::Min),
                             |ui| {
                                 ui.set_width(w);
-                                ui.label(egui::RichText::new(marker).color(look.text));
+                                // The same line height as the item's text.
+                                let font = FontId::proportional(look.body);
+                                let format = ui.fonts(|f| spaced(f, &font, look.text));
+                                ui.label(LayoutJob::single_section(marker, format));
                             },
                         );
                         ui.vertical(|ui| self.blocks(ui, &item.blocks));
@@ -521,7 +526,8 @@ impl Draw<'_> {
                 let id = egui::Id::new(("md-table", self.tables));
                 // Cells wrap at an equal share of the width (at least
                 // 120 points); a table still too wide scrolls sideways.
-                let columns = head.len().max(1) as f32;
+                let widest = rows.iter().map(Vec::len).max().unwrap_or(0);
+                let columns = head.len().max(widest).max(1) as f32;
                 let cell_w = ((ui.available_width() - 16.0 * columns) / columns).max(120.0);
                 egui::ScrollArea::horizontal()
                     .id_salt(id.with("scroll"))
@@ -531,13 +537,15 @@ impl Draw<'_> {
                             .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
                             .inner_margin(egui::Margin::symmetric(6, 4))
                             .show(ui, |ui| {
-                                egui::Grid::new(id).striped(true).spacing([16.0, 4.0]).show(
+                                egui::Grid::new(id).striped(true).spacing([16.0, 6.0]).show(
                                     ui,
                                     |ui| {
                                         for cell in head {
                                             self.inline(ui, cell, look.body, true, Some(cell_w));
                                         }
-                                        ui.end_row();
+                                        if !head.is_empty() {
+                                            ui.end_row();
+                                        }
                                         for row in rows {
                                             for cell in row {
                                                 self.inline(
@@ -594,9 +602,8 @@ impl Draw<'_> {
             } else {
                 look.text
             };
+            let font = FontId::new(if span.code { size * 0.92 } else { size }, family);
             let format = TextFormat {
-                font_id: FontId::new(if span.code { size * 0.92 } else { size }, family),
-                color,
                 italics: span.italic,
                 background: if span.code {
                     look.code_bg
@@ -613,7 +620,7 @@ impl Draw<'_> {
                 } else {
                     Stroke::NONE
                 },
-                ..Default::default()
+                ..ui.fonts(|f| spaced(f, &font, color))
             };
             let n = span.text.chars().count();
             if let Some(url) = span.link.as_deref() {

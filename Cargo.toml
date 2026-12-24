@@ -62,6 +62,18 @@ rfd = "0.17"
 # heading sizes follow the app's close Body/Heading sizes), `comrak`
 # (larger, an HTML-oriented AST).
 pulldown-cmark = { version = "0.13", default-features = false }
+# F3 preview of HTML files: the tokenizer (tags, attributes, character
+# references, script/style text; no dependencies, no unsafe code). The
+# tree and the blocks are our own (`app::html`), drawn like Markdown.
+# Alternatives: `html5ever`/`scraper` (a full browser-grade tree, some 30
+# more crates), `wry` (a web view: runs scripts, loads from the network).
+html5gum = "0.9.2"
+# Finds the bold Hangul face inside a font collection (macOS keeps all
+# weights of Apple SD Gothic Neo in one `.ttc`). Already in the tree via
+# egui (ab_glyph), same version. Alternatives: a fixed face number (the
+# order is Apple's to change, and egui panics on a wrong one), Core Text
+# (macOS only, more glue).
+ttf-parser = "0.25"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Right-click menu: "Finder에서 보기" and "다음으로 열기" (NSWorkspace,

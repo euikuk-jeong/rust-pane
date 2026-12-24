@@ -3,8 +3,8 @@
 //! closes it. The file is read on a background thread
 //! ([`crate::filesystem::preview`]); this module only shows it.
 //!
-//! Markdown files (`.md`, `.markdown`) open rendered (headings, lists,
-//! tables, code, links); `M` switches to the source text and back.
+//! Markdown and HTML files open rendered (headings, lists, tables, code,
+//! links), JSON files as a tree; `M` switches to the source text and back.
 //!
 //! Text is drawn row by row (only the rows on screen), so a 10 MB log
 //! scrolls as fast as a short file. Wrapping splits lines into rows by
@@ -13,16 +13,16 @@
 use std::collections::HashMap;
 use std::io;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use eframe::egui::emath::GuiRounding;
+use eframe::egui::epaint::Fonts;
 use eframe::egui::text::{LayoutJob, TextFormat};
-use eframe::egui::{
-    self, Color32, FontId, Key, Modifiers, RichText, ScrollArea, Sense, TextStyle, Vec2,
-};
+use eframe::egui::{self, Color32, FontId, Key, Modifiers, RichText, ScrollArea, Sense, Vec2};
 
 use super::glyphs::{self, Glyph};
-use super::markdown;
 use super::theme::Palette;
+use super::{html, json, markdown};
 use crate::filesystem::preview::{self as file_preview, Content, Image, Text};
 use crate::filesystem::{format, name};
 
@@ -31,23 +31,111 @@ use crate::filesystem::{format, name};
 pub const MAX_IMAGE_SIDE: usize = 8192;
 const ZOOM_RANGE: (f32, f32) = (0.05, 16.0);
 const ZOOM_STEP: f32 = 1.25;
+/// Space on both sides of the line numbers.
+const GUTTER_PAD: f32 = 8.0;
 /// A tab is drawn as this many spaces.
 const TAB: &str = "    ";
 /// Larger Markdown files open as source text: the renderer lays out the
 /// whole document every frame.
 const MAX_RENDERED_MARKDOWN: usize = 1024 * 1024;
 const MARKDOWN_EXTENSIONS: &[&str] = &["md", "markdown", "mdown", "mkd", "mkdn"];
+const HTML_EXTENSIONS: &[&str] = &["html", "htm"];
+const JSON_EXTENSIONS: &[&str] = &["json", "geojson"];
 
-/// Whether `path` is a Markdown file by its extension (case ignored).
-pub fn is_markdown_name(path: &std::path::Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-        MARKDOWN_EXTENSIONS
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case(e))
-    })
+/// Text size of the preview: a little larger than the app's lists (13),
+/// it is for reading.
+pub const TEXT_SIZE: f32 = 14.0;
+/// Row height as a multiple of the font's own.
+const LINE_SCALE: f32 = 1.15;
+/// Added after every character, in points.
+const LETTER_SPACING: f32 = 0.25;
+
+/// Row height of preview text in `font`, in whole pixels (rows are placed
+/// by multiplying it).
+pub fn row_height(fonts: &Fonts, font: &FontId) -> f32 {
+    let ppp = fonts.pixels_per_point();
+    // `round_ui`: egui rounds sizes to 1/32 point, off by a little from
+    // whole pixels at 125%; over many rows that would add up.
+    ((fonts.row_height(font) * LINE_SCALE * ppp).ceil() / ppp).round_ui()
 }
 
-/// Links a rendered Markdown file may open (in the browser). Others
+/// Preview text in `font` with the preview's line and letter spacing.
+pub fn spaced(fonts: &Fonts, font: &FontId, color: Color32) -> TextFormat {
+    TextFormat {
+        extra_letter_spacing: LETTER_SPACING,
+        line_height: Some(row_height(fonts, font)),
+        ..TextFormat::simple(font.clone(), color)
+    }
+}
+
+/// Text files with a view of their own, by extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Markdown,
+    Html,
+    Json,
+}
+
+impl Format {
+    fn of(path: &Path) -> Option<Self> {
+        let e = path.extension()?.to_str()?;
+        [
+            (Self::Markdown, MARKDOWN_EXTENSIONS),
+            (Self::Html, HTML_EXTENSIONS),
+            (Self::Json, JSON_EXTENSIONS),
+        ]
+        .into_iter()
+        .find(|(_, list)| list.iter().any(|x| x.eq_ignore_ascii_case(e)))
+        .map(|(format, _)| format)
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Markdown => "Markdown",
+            Self::Html => "HTML",
+            Self::Json => "JSON",
+        }
+    }
+
+    /// What its view is called.
+    fn view(self) -> &'static str {
+        match self {
+            Self::Markdown | Self::Html => "서식",
+            Self::Json => "트리",
+        }
+    }
+
+    /// Reads `text`, or says why only the source can be shown.
+    fn read(self, text: &str, truncated: bool) -> Result<Rich, String> {
+        match self {
+            Self::Markdown if text.len() > MAX_RENDERED_MARKDOWN => Err("1 MB 초과".into()),
+            Self::Markdown => Ok(Rich::Blocks(markdown::parse(text))),
+            Self::Html => match html::parse(text) {
+                Ok(blocks) => Ok(Rich::Blocks(blocks)),
+                Err(html::Unreadable::Empty) => Err("표시할 본문 없음".into()),
+                Err(html::Unreadable::TooLarge) => Err("본문 1 MB 초과".into()),
+            },
+            Self::Json if truncated => Err("10 MB 초과".into()),
+            Self::Json => match json::parse(text) {
+                Ok(tree) => Ok(Rich::Tree(tree)),
+                Err(json::ParseError::TooMany) => Err("항목이 너무 많음".into()),
+                Err(json::ParseError::Syntax(at)) => {
+                    let before = &text.as_bytes()[..at];
+                    let line = before.iter().filter(|&&b| b == b'\n').count() + 1;
+                    Err(format!("{line}줄에서 형식 오류"))
+                }
+            },
+        }
+    }
+}
+
+/// A file read for its own view (drawn every frame).
+enum Rich {
+    Blocks(Vec<markdown::Block>),
+    Tree(json::Tree),
+}
+
+/// Links a rendered file may open (in the browser). Others
 /// (relative paths, `file:`, other schemes) are dropped: a document must
 /// not run local files.
 fn is_web_link(url: &str) -> bool {
@@ -66,9 +154,9 @@ pub enum Loaded {
 
 impl Loaded {
     /// Runs on the job thread: text is prepared there too.
-    pub fn from_content(content: Content) -> Self {
+    pub fn from_content(content: Content, path: &Path) -> Self {
         match content {
-            Content::Text(t) => Loaded::Text(TextDoc::new(t)),
+            Content::Text(t) => Loaded::Text(TextDoc::new(t, path)),
             Content::Image(i) => Loaded::Image(i),
             Content::Binary => Loaded::Binary,
         }
@@ -83,19 +171,35 @@ pub struct TextDoc {
     encoding: &'static str,
     truncated: bool,
     size: u64,
+    /// A file with its own view: the view, or why there is only source.
+    format: Option<(Format, Result<Rich, String>)>,
 }
 
 impl TextDoc {
-    pub fn new(t: Text) -> Self {
+    pub fn new(t: Text, path: &Path) -> Self {
         let text = normalize(&t.text);
         let lines = line_ranges(&text);
+        let format = Format::of(path).map(|f| (f, f.read(&text, t.truncated)));
         Self {
             text,
             lines,
             encoding: t.encoding,
             truncated: t.truncated,
             size: t.size,
+            format,
         }
+    }
+
+    /// Whether `M` can switch views.
+    fn has_view(&self) -> bool {
+        matches!(self.format, Some((_, Ok(_))))
+    }
+
+    /// The number of the source line that starts at byte `at`: none for
+    /// the further rows of a wrapped line.
+    fn line_number(&self, at: usize) -> Option<usize> {
+        let line = self.lines.binary_search_by_key(&at, |l| l.start);
+        line.ok().map(|i| i + 1)
     }
 }
 
@@ -226,13 +330,10 @@ pub struct PreviewWindow {
     fit: bool,
     zoom: f32,
     zoom_cmd: Option<Zoom>,
-    /// A Markdown file no larger than [`MAX_RENDERED_MARKDOWN`]: whether
-    /// it is shown rendered (`M` toggles).
-    markdown: Option<bool>,
-    /// The parsed document (parsed once, drawn every frame).
-    md_blocks: Vec<markdown::Block>,
-    /// A Markdown file over the limit: source text only.
-    md_too_large: bool,
+    /// Show the file's own view, if it has one (`M` toggles).
+    rich: bool,
+    /// Line numbers beside source text (`L`). The app keeps the setting.
+    pub line_numbers: bool,
 }
 
 impl PreviewWindow {
@@ -252,31 +353,20 @@ impl PreviewWindow {
             fit: true,
             zoom: 1.0,
             zoom_cmd: None,
-            markdown: None,
-            md_blocks: Vec::new(),
-            md_too_large: false,
+            rich: true,
+            line_numbers: false,
         }
     }
 
-    /// Shown rendered as Markdown now.
+    /// Shown in the file's own view now, not as source.
     fn rendered(&self) -> bool {
-        self.markdown == Some(true) && matches!(self.state, State::Text(_))
+        self.rich && matches!(&self.state, State::Text(d) if d.has_view())
     }
 
     /// The job's result. Images become a texture here (UI thread).
     pub fn set_loaded(&mut self, ctx: &egui::Context, result: io::Result<Loaded>) {
         self.state = match result {
-            Ok(Loaded::Text(doc)) => {
-                if is_markdown_name(&self.path) {
-                    if doc.text.len() <= MAX_RENDERED_MARKDOWN {
-                        self.md_blocks = markdown::parse(&doc.text);
-                        self.markdown = Some(true);
-                    } else {
-                        self.md_too_large = true;
-                    }
-                }
-                State::Text(doc)
-            }
+            Ok(Loaded::Text(doc)) => State::Text(doc),
             Ok(Loaded::Binary) => State::Binary,
             Ok(Loaded::Image(img)) => {
                 let pixels = egui::ColorImage::from_rgba_unmultiplied(img.pixels_size, &img.rgba);
@@ -338,9 +428,7 @@ impl PreviewWindow {
         ctx.input_mut(|i| {
             if is_text && i.consume_key(Modifiers::COMMAND, Key::F) {
                 // Find works on the source text.
-                if let Some(m) = self.markdown.as_mut() {
-                    *m = false;
-                }
+                self.rich = false;
                 Self::open_find(&mut self.find);
             }
             if typing {
@@ -356,11 +444,35 @@ impl PreviewWindow {
             if is_text && i.consume_key(Modifiers::NONE, Key::W) {
                 self.wrap = !self.wrap;
             }
+            if is_text && i.consume_key(Modifiers::NONE, Key::L) {
+                self.line_numbers = !self.line_numbers;
+            }
             if is_text && i.consume_key(Modifiers::NONE, Key::M) {
-                if let Some(m) = self.markdown.as_mut() {
-                    *m = !*m;
-                    if *m {
-                        self.find = None;
+                self.rich = !self.rich;
+                if self.rendered() {
+                    self.find = None;
+                }
+            }
+            if let Some(tree) = self.tree() {
+                let acts = [
+                    (Key::ArrowUp, json::Act::Up),
+                    (Key::ArrowDown, json::Act::Down),
+                    (Key::ArrowRight, json::Act::In),
+                    (Key::ArrowLeft, json::Act::Out),
+                    (Key::PageUp, json::Act::PageUp),
+                    (Key::PageDown, json::Act::PageDown),
+                    (Key::Home, json::Act::First),
+                    (Key::End, json::Act::Last),
+                    (Key::Enter, json::Act::Toggle),
+                    (Key::Space, json::Act::Toggle),
+                    (Key::Plus, json::Act::UnfoldAll),
+                    (Key::Equals, json::Act::UnfoldAll),
+                    (Key::Minus, json::Act::FoldAll),
+                ];
+                for (key, act) in acts {
+                    // Several presses can arrive in one slow frame.
+                    for _ in 0..i.count_and_consume_key(Modifiers::NONE, key) {
+                        tree.act(act);
                     }
                 }
             }
@@ -385,6 +497,17 @@ impl PreviewWindow {
         });
     }
 
+    /// The JSON tree, while it is shown.
+    fn tree(&mut self) -> Option<&mut json::Tree> {
+        match &mut self.state {
+            State::Text(TextDoc {
+                format: Some((_, Ok(Rich::Tree(tree)))),
+                ..
+            }) if self.rich => Some(tree),
+            _ => None,
+        }
+    }
+
     fn open_find(find: &mut Option<FindBar>) {
         let bar = find.get_or_insert_with(|| FindBar {
             query: String::new(),
@@ -406,7 +529,7 @@ impl PreviewWindow {
                 egui::TopBottomPanel::top(egui::Id::new(("preview-tools", id)))
                     .show_inside(ui, |ui| self.text_tools(ui, pal));
                 if self.rendered() {
-                    self.markdown_view(ui, pal);
+                    self.rich_view(ui, pal);
                 } else {
                     self.text_view(ui, pal);
                 }
@@ -446,10 +569,12 @@ impl PreviewWindow {
                 if d.truncated {
                     s += " · 앞 10 MB만 표시";
                 }
-                match self.markdown {
-                    Some(true) => s += " · Markdown 서식",
-                    Some(false) => s += " · Markdown 원문",
-                    None if self.md_too_large => s += " · Markdown (1 MB 초과: 원문만)",
+                match &d.format {
+                    Some((f, Ok(_))) => {
+                        let shown = if self.rich { f.view() } else { "원문" };
+                        s += &format!(" · {} {shown}", f.name());
+                    }
+                    Some((f, Err(why))) => s += &format!(" · {} ({why}: 원문만)", f.name()),
                     None => {}
                 }
                 s
@@ -465,19 +590,30 @@ impl PreviewWindow {
 
     fn text_tools(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         let id = self.id;
-        let State::Text(doc) = &self.state else {
+        let State::Text(doc) = &mut self.state else {
             return;
         };
         ui.horizontal(|ui| {
-            if let Some(m) = self.markdown.as_mut() {
-                if ui.checkbox(m, "서식 보기 (M)").changed() && *m {
+            if let Some((format, Ok(rich))) = &mut doc.format {
+                let label = format!("{} 보기 (M)", format.view());
+                if ui.checkbox(&mut self.rich, label).changed() && self.rich {
                     self.find = None;
                 }
-                if *m {
+                if self.rich {
+                    if let Rich::Tree(tree) = rich {
+                        ui.separator();
+                        if ui.button("모두 펼치기 (+)").clicked() {
+                            tree.act(json::Act::UnfoldAll);
+                        }
+                        if ui.button("모두 접기 (-)").clicked() {
+                            tree.act(json::Act::FoldAll);
+                        }
+                    }
                     return;
                 }
             }
             ui.checkbox(&mut self.wrap, "줄바꿈 (W)");
+            ui.checkbox(&mut self.line_numbers, "줄 번호 (L)");
             let find_key = if cfg!(target_os = "macos") {
                 "찾기 (Cmd+F)"
             } else {
@@ -549,11 +685,22 @@ impl PreviewWindow {
         let State::Text(doc) = &self.state else {
             return;
         };
-        let font = TextStyle::Monospace.resolve(ui.style());
-        let row_height = ui.fonts(|f| f.row_height(&font));
+        let font = FontId::monospace(TEXT_SIZE);
+        let (row_height, plain, digit) = ui.fonts(|f| {
+            let plain = spaced(f, &font, pal.text_fg);
+            let digit = f.glyph_width(&font, '0') + LETTER_SPACING;
+            (row_height(f, &font), plain, digit)
+        });
+        // Column of the line numbers, at least three digits wide.
+        let gutter = if self.line_numbers {
+            let digits = doc.lines.len().to_string().len().max(3);
+            (digits as f32 * digit + 2.0 * GUTTER_PAD).ceil()
+        } else {
+            0.0
+        };
         let rows: &[Range<usize>] = if self.wrap {
             // Leave room for the scroll bar.
-            let width = (ui.available_width() - 16.0).max(40.0);
+            let width = (ui.available_width() - 16.0 - gutter).max(40.0);
             let stale = self
                 .wrapped
                 .as_ref()
@@ -586,17 +733,61 @@ impl PreviewWindow {
             area = area.vertical_scroll_offset(top.max(0.0));
         }
         ui.spacing_mut().item_spacing.y = 0.0;
-        let colors = (pal.text_fg, pal.selected_bg);
+        let view = ui.available_rect_before_wrap();
         area.show_rows(ui, row_height, rows.len(), |ui, range| {
+            let top = ui.max_rect().top();
+            let first = range.start;
+            let margin = egui::Margin {
+                left: gutter as i8,
+                ..Default::default()
+            };
+            egui::Frame::new().inner_margin(margin).show(ui, |ui| {
+                for r in range.clone() {
+                    let row = rows[r].clone();
+                    let job = row_job(&doc.text, row, hit.as_ref(), &plain, pal.selected_bg);
+                    ui.add(egui::Label::new(job).extend());
+                }
+            });
+            if gutter == 0.0 {
+                return;
+            }
+            // Over the text, at the window's edge: the numbers stay when
+            // long lines scroll sideways.
+            let right = view.left() + gutter;
+            let column = view.with_max_x(right - GUTTER_PAD * 0.5);
+            ui.painter().rect_filled(column, 0.0, pal.band_bg);
+            let gap = view.with_min_x(column.right()).with_max_x(right);
+            ui.painter().rect_filled(gap, 0.0, pal.list_bg);
             for r in range {
-                let job = row_job(&doc.text, rows[r].clone(), hit.as_ref(), &font, colors);
-                ui.add(egui::Label::new(job).extend());
+                let Some(number) = doc.line_number(rows[r].start) else {
+                    continue;
+                };
+                let format = TextFormat {
+                    color: pal.weak_fg,
+                    ..plain.clone()
+                };
+                let job = LayoutJob::single_section(number.to_string(), format);
+                let galley = ui.fonts(|f| f.layout_job(job));
+                let x = column.right() - GUTTER_PAD - galley.size().x;
+                let y = top + (r - first) as f32 * row_height;
+                ui.painter().galley(egui::pos2(x, y), galley, pal.weak_fg);
             }
         });
     }
 
-    /// Rendered Markdown; only web links open (see [`is_web_link`]).
-    fn markdown_view(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+    /// The file's own view. In rendered text only web links open (see
+    /// [`is_web_link`]).
+    fn rich_view(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let State::Text(doc) = &mut self.state else {
+            return;
+        };
+        let blocks = match &mut doc.format {
+            Some((_, Ok(Rich::Blocks(blocks)))) => blocks,
+            Some((_, Ok(Rich::Tree(tree)))) => {
+                return json::show(ui, self.id, &doc.text, tree, pal);
+            }
+            _ => return,
+        };
         let visuals = ui.visuals();
         let look = markdown::Look {
             text: pal.text_fg,
@@ -604,7 +795,7 @@ impl PreviewWindow {
             weak: pal.weak_fg,
             link: visuals.hyperlink_color,
             code_bg: visuals.code_bg_color,
-            body: TextStyle::Body.resolve(ui.style()).size,
+            body: TEXT_SIZE,
         };
         let mut clicked = None;
         ScrollArea::vertical()
@@ -612,9 +803,9 @@ impl PreviewWindow {
             .auto_shrink(false)
             .show(ui, |ui| {
                 egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .inner_margin(egui::Margin::symmetric(14, 10))
                     .show(ui, |ui| {
-                        clicked = markdown::show(ui, &self.md_blocks, &look);
+                        clicked = markdown::show(ui, blocks, &look);
                     });
             });
         if let Some(url) = clicked.filter(|u| is_web_link(u)) {
@@ -701,15 +892,14 @@ fn wrapped_rows(
     doc: &TextDoc,
     width: f32,
 ) -> Vec<Range<usize>> {
-    let ascii: Vec<f32> = (0..128u8)
-        .map(|b| fonts.glyph_width(font, b as char))
-        .collect();
+    let measure = |c| fonts.glyph_width(font, c) + LETTER_SPACING;
+    let ascii: Vec<f32> = (0..128u8).map(|b| measure(b as char)).collect();
     let mut other: HashMap<char, f32> = HashMap::new();
     wrap_rows(&doc.text, &doc.lines, width, |c| {
         if c.is_ascii() {
             ascii[c as usize]
         } else {
-            *other.entry(c).or_insert_with(|| fonts.glyph_width(font, c))
+            *other.entry(c).or_insert_with(|| measure(c))
         }
     })
 }
@@ -719,11 +909,10 @@ fn row_job(
     text: &str,
     row: Range<usize>,
     hit: Option<&Range<usize>>,
-    font: &FontId,
-    (fg, hit_bg): (Color32, Color32),
+    plain: &TextFormat,
+    hit_bg: Color32,
 ) -> LayoutJob {
     let mut job = LayoutJob::default();
-    let plain = TextFormat::simple(font.clone(), fg);
     let marked = TextFormat {
         background: hit_bg,
         ..plain.clone()
@@ -738,15 +927,15 @@ fn row_job(
         .filter(|h| !h.is_empty());
     match inside {
         Some(h) => {
-            put(row.start..h.start, &plain);
+            put(row.start..h.start, plain);
             put(h.clone(), &marked);
-            put(h.end..row.end, &plain);
+            put(h.end..row.end, plain);
         }
-        None => put(row, &plain),
+        None => put(row, plain),
     }
     if job.is_empty() {
         // An empty line still takes a row.
-        job.append(" ", 0.0, plain);
+        job.append(" ", 0.0, plain.clone());
     }
     job.wrap.max_width = f32::INFINITY;
     job
@@ -762,21 +951,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn markdown_names() {
-        use std::path::Path;
-        assert!(is_markdown_name(Path::new("README.md")));
-        assert!(is_markdown_name(Path::new("notes.MarkDown")));
-        assert!(!is_markdown_name(Path::new("md")));
-        assert!(!is_markdown_name(Path::new("a.txt")));
+    fn formats_by_name() {
+        for (name, format) in [
+            ("README.md", Some(Format::Markdown)),
+            ("notes.MarkDown", Some(Format::Markdown)),
+            ("a.HTML", Some(Format::Html)),
+            ("a.htm", Some(Format::Html)),
+            ("a.Json", Some(Format::Json)),
+            ("md", None),
+            ("json", None),
+            ("a.txt", None),
+        ] {
+            assert_eq!(Format::of(Path::new(name)), format, "{name}");
+        }
     }
 
-    fn text(s: &str) -> Loaded {
-        Loaded::Text(TextDoc::new(Text {
+    fn text(s: &str, name: &str) -> Loaded {
+        let text = Text {
             text: s.into(),
             encoding: "UTF-8",
             truncated: false,
             size: s.len() as u64,
-        }))
+        };
+        Loaded::from_content(Content::Text(text), Path::new(name))
+    }
+
+    /// A window showing `s` as the file `name`.
+    fn window(ctx: &egui::Context, s: &str, name: &str) -> PreviewWindow {
+        let mut w = PreviewWindow::new(1, PathBuf::from(name));
+        w.set_loaded(ctx, Ok(text(s, name)));
+        w
+    }
+
+    fn frame(ctx: &egui::Context, w: &mut PreviewWindow, keys: &[(Key, Modifiers)]) {
+        let pal = Palette::for_visuals(&ctx.style().visuals);
+        let events = keys.iter().map(|&(key, modifiers)| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        });
+        let input = egui::RawInput {
+            events: events.collect(),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            w.keys(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| w.body(ui, &pal));
+        });
     }
 
     /// A Markdown file opens rendered, `M` goes to the source and back,
@@ -784,55 +1007,123 @@ mod tests {
     #[test]
     fn markdown_opens_rendered_and_toggles() {
         let ctx = egui::Context::default();
-        let pal = Palette::for_visuals(&ctx.style().visuals);
         let md = "# 제목\n\n- a\n- b\n\n| x | y |\n|---|---|\n| 1 | 2 |\n\n```\ncode\n```\n[web](https://example.com) [local](other.md)\n";
         let mut w = PreviewWindow::new(1, PathBuf::from("/x/README.md"));
-        let key = |key, modifiers| egui::Event::Key {
-            key,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers,
-        };
-        let frame = |w: &mut PreviewWindow, events: Vec<egui::Event>| {
-            let input = egui::RawInput {
-                events,
-                ..Default::default()
-            };
-            let _ = ctx.run(input, |ctx| {
-                w.keys(ctx);
-                egui::CentralPanel::default().show(ctx, |ui| w.body(ui, &pal));
-            });
-        };
-        frame(&mut w, vec![]);
-        w.set_loaded(&ctx, Ok(text(md)));
+        frame(&ctx, &mut w, &[]);
+        w.set_loaded(&ctx, Ok(text(md, "/x/README.md")));
         assert!(w.rendered());
-        frame(&mut w, vec![]);
+        frame(&ctx, &mut w, &[]);
         assert!(w.status().contains("Markdown 서식"));
-        frame(&mut w, vec![key(Key::M, Modifiers::NONE)]);
+        frame(&ctx, &mut w, &[(Key::M, Modifiers::NONE)]);
         assert!(!w.rendered());
-        frame(&mut w, vec![key(Key::M, Modifiers::NONE)]);
+        assert!(w.status().contains("Markdown 원문"));
+        frame(&ctx, &mut w, &[(Key::M, Modifiers::NONE)]);
         assert!(w.rendered());
-        frame(&mut w, vec![key(Key::F, Modifiers::COMMAND)]);
+        frame(&ctx, &mut w, &[(Key::F, Modifiers::COMMAND)]);
         assert!(!w.rendered(), "find shows the source");
         assert!(w.find.is_some());
 
-        // Not Markdown: no toggle.
-        let mut t = PreviewWindow::new(2, PathBuf::from("/x/a.txt"));
-        t.set_loaded(&ctx, Ok(text(md)));
+        // Not Markdown: no other view.
+        let mut t = window(&ctx, md, "/x/a.txt");
         assert!(!t.rendered());
-        assert_eq!(t.markdown, None);
+        frame(&ctx, &mut t, &[(Key::M, Modifiers::NONE)]);
+        assert!(!t.rendered());
+        assert!(!t.status().contains("원문"));
     }
 
-    /// Past the limit a Markdown file opens as source text.
+    /// Files that cannot have their view open as source and say why.
     #[test]
-    fn large_markdown_opens_as_source() {
+    fn source_only_files_say_why() {
         let ctx = egui::Context::default();
-        let mut w = PreviewWindow::new(1, PathBuf::from("big.md"));
-        let big = "x".repeat(MAX_RENDERED_MARKDOWN + 1);
-        w.set_loaded(&ctx, Ok(text(&big)));
-        assert_eq!(w.markdown, None, "no way to turn rendering on");
-        assert!(w.status().contains("1 MB 초과"));
+        let big = "x\n".repeat(MAX_RENDERED_MARKDOWN / 2 + 1);
+        for (name, s, why) in [
+            ("a.md", big.as_str(), "Markdown (1 MB 초과: 원문만)"),
+            (
+                "a.html",
+                "<script>x</script>",
+                "HTML (표시할 본문 없음: 원문만)",
+            ),
+            (
+                "a.json",
+                "{\n \"a\": 1,\n}",
+                "JSON (3줄에서 형식 오류: 원문만)",
+            ),
+        ] {
+            let mut w = window(&ctx, s, name);
+            for _ in 0..2 {
+                assert!(!w.rendered(), "{name}");
+                assert!(w.status().ends_with(why), "{}", w.status());
+                frame(&ctx, &mut w, &[(Key::M, Modifiers::NONE)]);
+            }
+        }
+        // Cut at 10 MB: the rest of the JSON is missing.
+        assert_eq!(Format::Json.read("[1", true).err().unwrap(), "10 MB 초과");
+    }
+
+    #[test]
+    fn html_and_json_open_in_their_view() {
+        let ctx = egui::Context::default();
+        let html = "<h1>제목</h1><ul><li>a</ul><table><tr><td>1<td>2</table>";
+        let mut w = window(&ctx, html, "a.html");
+        frame(&ctx, &mut w, &[]);
+        assert!(w.status().ends_with("HTML 서식"));
+
+        let mut w = window(&ctx, "{\"a\": [1, 2], \"b\": {}}", "a.json");
+        frame(&ctx, &mut w, &[]);
+        assert!(w.status().ends_with("JSON 트리"));
+        // The keys reach the tree (its own tests cover what they do).
+        let before = format!("{:?}", w.tree().unwrap());
+        frame(
+            &ctx,
+            &mut w,
+            &[
+                (Key::ArrowDown, Modifiers::NONE),
+                (Key::ArrowLeft, Modifiers::NONE),
+            ],
+        );
+        assert_ne!(format!("{:?}", w.tree().unwrap()), before);
+        frame(&ctx, &mut w, &[(Key::M, Modifiers::NONE)]);
+        assert!(w.tree().is_none(), "the source has no tree keys");
+        assert!(w.status().ends_with("JSON 원문"));
+    }
+
+    /// `L` shows the numbers; a wrapped line has one on its first row.
+    #[test]
+    fn line_numbers() {
+        let ctx = egui::Context::default();
+        let mut w = window(&ctx, "ab\n\ncdef\n", "a.txt");
+        assert!(!w.line_numbers, "off at first");
+        frame(&ctx, &mut w, &[(Key::L, Modifiers::NONE)]);
+        assert!(w.line_numbers);
+        frame(&ctx, &mut w, &[(Key::W, Modifiers::NONE)]);
+
+        let d = doc("ab\n\ncdef\n");
+        let rows = wrap_rows(&d.text, &d.lines, 2.0, |_| 1.0);
+        let numbers: Vec<_> = rows.iter().map(|r| d.line_number(r.start)).collect();
+        assert_eq!(numbers, [Some(1), Some(2), Some(3), None]);
+    }
+
+    /// Rows are placed by multiplying the row height: a drawn row must be
+    /// exactly that high, also on screens with fractional scaling.
+    #[test]
+    fn rows_are_as_high_as_planned() {
+        for ppp in [1.0, 1.25, 1.5, 2.0] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(ppp);
+            for _ in 0..2 {
+                let _ = ctx.run(Default::default(), |ctx| {
+                    let font = FontId::monospace(TEXT_SIZE);
+                    ctx.fonts(|f| {
+                        let format = spaced(f, &font, Color32::WHITE);
+                        let job = row_job("한a", 0..4, None, &format, Color32::RED);
+                        let drawn = f.layout_job(job).size().y;
+                        let planned = row_height(f, &font);
+                        assert!((drawn - planned).abs() < 0.01, "{ppp}: {drawn} {planned}");
+                        assert!(planned > f.row_height(&font));
+                    });
+                });
+            }
+        }
     }
 
     #[test]
@@ -847,12 +1138,13 @@ mod tests {
     }
 
     fn doc(s: &str) -> TextDoc {
-        TextDoc::new(Text {
+        let text = Text {
             text: s.into(),
             encoding: "UTF-8",
             truncated: false,
             size: s.len() as u64,
-        })
+        };
+        TextDoc::new(text, Path::new("a.txt"))
     }
 
     fn texts<'a>(text: &'a str, rows: &[Range<usize>]) -> Vec<&'a str> {
@@ -935,17 +1227,17 @@ mod tests {
 
     #[test]
     fn row_highlight_is_cut_to_the_row() {
-        let font = FontId::monospace(12.0);
-        let colors = (Color32::WHITE, Color32::RED);
+        let plain = TextFormat::simple(FontId::monospace(12.0), Color32::WHITE);
+        let red = Color32::RED;
         let t = "abcdef";
-        let job = row_job(t, 0..4, Some(&(2..6)), &font, colors);
+        let job = row_job(t, 0..4, Some(&(2..6)), &plain, red);
         assert_eq!(job.text, "abcd");
         assert_eq!(job.sections.len(), 2);
         assert_eq!(job.sections[1].byte_range, 2..4);
         assert_eq!(job.sections[1].format.background, Color32::RED);
-        let job = row_job(t, 4..6, Some(&(0..2)), &font, colors);
+        let job = row_job(t, 4..6, Some(&(0..2)), &plain, red);
         assert_eq!(job.sections.len(), 1);
-        assert_eq!(row_job(t, 3..3, None, &font, colors).text, " ");
+        assert_eq!(row_job(t, 3..3, None, &plain, red).text, " ");
     }
 
     #[test]
@@ -962,36 +1254,11 @@ mod tests {
     #[test]
     fn esc_closes_and_text_draws() {
         let ctx = egui::Context::default();
-        let pal = Palette::for_visuals(&ctx.style().visuals);
-        let mut w = PreviewWindow::new(1, PathBuf::from("/d/a.txt"));
-        let loaded = Loaded::from_content(Content::Text(Text {
-            text: "hello\nworld".into(),
-            encoding: "UTF-8",
-            truncated: false,
-            size: 11,
-        }));
-        w.set_loaded(&ctx, Ok(loaded));
-        let frame = |w: &mut PreviewWindow, events: Vec<egui::Event>| {
-            let input = egui::RawInput {
-                events,
-                ..Default::default()
-            };
-            let _ = ctx.run(input, |ctx| {
-                w.keys(ctx);
-                egui::CentralPanel::default().show(ctx, |ui| w.body(ui, &pal));
-            });
-        };
-        frame(&mut w, Vec::new());
+        let mut w = window(&ctx, "hello\nworld", "/d/a.txt");
+        frame(&ctx, &mut w, &[]);
         assert!(!w.close);
         assert_eq!(w.status(), "UTF-8 · 2줄 · 11 B");
-        let esc = egui::Event::Key {
-            key: Key::Escape,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        };
-        frame(&mut w, vec![esc]);
+        frame(&ctx, &mut w, &[(Key::Escape, Modifiers::NONE)]);
         assert!(w.close);
     }
 }
