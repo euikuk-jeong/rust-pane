@@ -13,6 +13,8 @@ pub enum Glyph {
     FoldLeft,
     Up,
     Down,
+    /// A folded tree row.
+    Right,
     /// A built-in disk, and drives in general.
     Disk,
     Usb,
@@ -66,6 +68,7 @@ pub fn paint(painter: &Painter, rect: Rect, glyph: Glyph, color: Color32) {
         }
         Glyph::Up => chevron(painter, c, r * 0.6, Vec2::UP, stroke),
         Glyph::Down => chevron(painter, c, r * 0.6, Vec2::DOWN, stroke),
+        Glyph::Right => chevron(painter, c, r * 0.6, Vec2::RIGHT, stroke),
         Glyph::Disk => drive_box(painter, c, r, stroke),
         Glyph::Usb => {
             // A stick: the plug above the body.

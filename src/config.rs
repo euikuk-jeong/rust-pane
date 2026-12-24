@@ -76,6 +76,8 @@ pub struct Settings {
     /// Make thumbnails on network drives (reads whole image files over
     /// the network). Only Windows tells network drives apart so far.
     pub thumbnails_on_network: bool,
+    /// Line numbers in the `F3` text preview.
+    pub preview_line_numbers: bool,
     pub favorites: Vec<PathBuf>,
     // Tables last: TOML puts plain values of a table before its sub-tables.
     /// Shared by both panes; the name column takes the rest.
@@ -229,6 +231,7 @@ impl Default for Settings {
             active_pane: 0,
             thumbnail_size: 128.0,
             thumbnails_on_network: false,
+            preview_line_numbers: false,
             favorites: Vec::new(),
             columns: ColumnWidths::default(),
             window: None,
@@ -747,6 +750,7 @@ mod tests {
             active_pane: 1,
             thumbnail_size: 200.0,
             thumbnails_on_network: true,
+            preview_line_numbers: true,
             favorites: vec![PathBuf::from("/home/u/작업"), PathBuf::from("/tmp")],
             columns: ColumnWidths {
                 extension: 50.0,

@@ -19,9 +19,11 @@ mod glyphs;
 mod grid;
 mod help;
 mod history;
+mod html;
 mod icons;
 mod jobs;
 mod jobs_window;
+mod json;
 mod keys;
 mod layers;
 mod layout;
@@ -160,6 +162,8 @@ pub struct RustPaneApp {
     /// Thumbnail side in points (settings).
     thumbnail_size: f32,
     thumbnails_on_network: bool,
+    /// Line numbers in every text preview (settings).
+    preview_line_numbers: bool,
     path_edit: [Option<PathEdit>; 2],
     command_line: [CommandLine; 2],
     path_bar_rect: [egui::Rect; 2],
@@ -361,6 +365,7 @@ impl RustPaneApp {
             icons: icons::Icons::new(),
             thumbnail_size: s.thumbnail_size,
             thumbnails_on_network: s.thumbnails_on_network,
+            preview_line_numbers: s.preview_line_numbers,
             path_edit: [None, None],
             command_line: Default::default(),
             path_bar_rect: [egui::Rect::NOTHING; 2],
@@ -472,6 +477,7 @@ impl RustPaneApp {
             active_pane: self.active,
             thumbnail_size: self.thumbnail_size,
             thumbnails_on_network: self.thumbnails_on_network,
+            preview_line_numbers: self.preview_line_numbers,
             favorites: self.favorites.clone(),
             columns: self.columns,
             window: self.window,
@@ -3059,7 +3065,8 @@ impl RustPaneApp {
         let mut window = preview::PreviewWindow::new(id, path.clone());
         let started = self.jobs.spawn(ctx, move || JobResult::Preview {
             id,
-            result: filesystem::preview::load(&path, max_side).map(preview::Loaded::from_content),
+            result: filesystem::preview::load(&path, max_side)
+                .map(|content| preview::Loaded::from_content(content, &path)),
         });
         if !started {
             window.set_loaded(
@@ -3509,6 +3516,7 @@ impl RustPaneApp {
         self.thumbnail_size = s.thumbnail_size;
         self.thumbnails_on_network = s.thumbnails_on_network;
         self.thumbs.set_on_network(s.thumbnails_on_network);
+        self.preview_line_numbers = s.preview_line_numbers;
         self.favorites = s.favorites;
         self.multi_rename = s.multi_rename;
         if let Some(w) = self.rename_window.as_mut() {
@@ -4295,7 +4303,10 @@ impl eframe::App for RustPaneApp {
             self.help_open = false;
         }
         for w in &mut self.previews {
+            // One setting for every window.
+            w.line_numbers = self.preview_line_numbers;
             w.show(ctx, &pal);
+            self.preview_line_numbers = w.line_numbers;
         }
         self.previews.retain(|w| !w.close);
         self.multi_rename_window(ctx, &pal);
