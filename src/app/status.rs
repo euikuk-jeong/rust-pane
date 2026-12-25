@@ -40,30 +40,61 @@ pub fn pane_info(dirs: usize, files: usize, selected: Option<(usize, String)>) -
     }
 }
 
+/// From the typed text to the caret line, in points.
+const CARET_GAP: f32 = 2.0;
+
+/// The middle zone's text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    pub text: String,
+    pub tone: Tone,
+    /// Byte offset in `text` of the typing caret (quick search). Drawn as
+    /// a line: as a character (`▏`) it covered the accent of the letter
+    /// before it (`ć`) on Windows.
+    pub caret: Option<usize>,
+}
+
+impl Message {
+    pub fn new(text: impl Into<String>, tone: Tone) -> Self {
+        Self {
+            text: text.into(),
+            tone,
+            caret: None,
+        }
+    }
+}
+
 /// The middle message, by priority.
 pub fn message(
     search: Option<Search<'_>>,
     notice: Option<&Notice>,
     load: &LoadState,
     skipped: usize,
-) -> Option<(String, Tone)> {
+) -> Option<Message> {
     if let Some(s) = search {
-        return Some(if s.failed {
-            (format!("검색: {}▏ 일치 없음", s.text), Tone::Error)
+        let typed = format!("검색: {}", s.text);
+        let caret = Some(typed.len());
+        let (text, tone) = if s.failed {
+            // Two spaces: the caret stands in the gap.
+            (typed + "  일치 없음", Tone::Error)
         } else {
-            (format!("검색: {}▏", s.text), Tone::Normal)
-        });
+            (typed, Tone::Normal)
+        };
+        return Some(Message { text, tone, caret });
     }
     if let Some(n) = notice {
         let tone = if n.error { Tone::Error } else { Tone::Weak };
-        return Some((n.text.clone(), tone));
+        return Some(Message::new(n.text.clone(), tone));
     }
     match load {
-        LoadState::Loading => Some(("불러오는 중…".into(), Tone::Weak)),
-        LoadState::Failed { message, .. } => Some((format!("오류: {message}"), Tone::Error)),
-        LoadState::Ready if skipped > 0 => {
-            Some((format!("항목 {skipped}개를 읽지 못했습니다"), Tone::Warn))
+        LoadState::Loading => Some(Message::new("불러오는 중…", Tone::Weak)),
+        LoadState::Failed { message, .. } => {
+            Some(Message::new(format!("오류: {message}"), Tone::Error))
         }
+        LoadState::Ready if skipped > 0 => Some(Message::new(
+            format!("항목 {skipped}개를 읽지 못했습니다"),
+            Tone::Warn,
+        )),
         LoadState::Ready => None,
     }
 }
@@ -101,7 +132,7 @@ pub struct StatusOutput {
 pub fn status_bar(
     ui: &mut egui::Ui,
     info: &str,
-    msg: Option<(String, Tone)>,
+    msg: Option<Message>,
     jobs: Option<(String, bool)>,
     prefs: &mut ViewPrefs,
     pal: &Palette,
@@ -134,7 +165,7 @@ pub fn status_bar(
             }
             let rest = ui.available_width().max(0.0);
             zone(ui, rest, h, |ui| {
-                if let Some((text, tone)) = msg {
+                if let Some(Message { text, tone, caret }) = msg {
                     let color = match tone {
                         Tone::Normal => pal.text_fg,
                         Tone::Weak => pal.weak_fg,
@@ -142,7 +173,18 @@ pub fn status_bar(
                         Tone::Error => pal.error_fg,
                     };
                     // A cut label shows all of its text as a tooltip itself.
-                    ui.add(egui::Label::new(egui::RichText::new(text).color(color)).truncate());
+                    let typed = caret.map(|at| {
+                        let font = egui::TextStyle::Body.resolve(ui.style());
+                        let before = text[..at].to_string();
+                        ui.fonts(|f| f.layout_no_wrap(before, font, color)).size().x
+                    });
+                    let label = egui::Label::new(egui::RichText::new(text).color(color)).truncate();
+                    let rect = ui.add(label).rect;
+                    if let Some(w) = typed {
+                        let x = (rect.left() + w).min(rect.right()) + CARET_GAP;
+                        let stroke = egui::Stroke::new(1.0_f32, color);
+                        ui.painter().vline(x, rect.y_range(), stroke);
+                    }
                 }
             });
         });
@@ -233,7 +275,12 @@ mod tests {
             failed: false,
         };
         let got = message(Some(s), Some(&n), &LoadState::Loading, 0);
-        assert_eq!(got, Some(("검색: ab▏".into(), Tone::Normal)));
+        let want = Message {
+            text: "검색: ab".into(),
+            tone: Tone::Normal,
+            caret: Some("검색: ab".len()),
+        };
+        assert_eq!(got, Some(want));
     }
 
     #[test]
@@ -242,9 +289,11 @@ mod tests {
             text: "zz",
             failed: true,
         };
-        let (text, tone) = message(Some(s), None, &LoadState::Ready, 0).unwrap();
-        assert_eq!(tone, Tone::Error);
-        assert!(text.contains("일치 없음"));
+        let m = message(Some(s), None, &LoadState::Ready, 0).unwrap();
+        assert_eq!(m.tone, Tone::Error);
+        assert!(m.text.contains("일치 없음"));
+        // The caret is right after what was typed.
+        assert_eq!(&m.text[..m.caret.unwrap()], "검색: zz");
     }
 
     #[test]
@@ -254,11 +303,11 @@ mod tests {
             error: false,
         };
         let got = message(None, Some(&n), &LoadState::Loading, 3);
-        assert_eq!(got, Some(("경로를 복사했습니다".into(), Tone::Weak)));
+        assert_eq!(got, Some(Message::new("경로를 복사했습니다", Tone::Weak)));
         assert_eq!(
             message(None, Some(&err("x")), &LoadState::Ready, 0)
                 .unwrap()
-                .1,
+                .tone,
             Tone::Error
         );
     }
@@ -267,7 +316,7 @@ mod tests {
     fn load_state_messages() {
         assert_eq!(message(None, None, &LoadState::Ready, 0), None);
         assert_eq!(
-            message(None, None, &LoadState::Ready, 2).unwrap().1,
+            message(None, None, &LoadState::Ready, 2).unwrap().tone,
             Tone::Warn
         );
         let failed = LoadState::Failed {
@@ -276,7 +325,7 @@ mod tests {
         };
         assert_eq!(
             message(None, None, &failed, 0),
-            Some(("오류: denied".into(), Tone::Error))
+            Some(Message::new("오류: denied", Tone::Error))
         );
     }
 
@@ -315,7 +364,7 @@ mod tests {
             };
             let out = ctx.run(input, |ctx| {
                 egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-                    let msg = Some((msg.to_owned(), Tone::Weak));
+                    let msg = Some(Message::new(msg, Tone::Weak));
                     let jobs = jobs.map(|j| (j.to_owned(), false));
                     status_bar(ui, "info", msg, jobs, &mut prefs, &pal);
                 });
