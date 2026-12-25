@@ -1129,6 +1129,38 @@ mod win {
             IsWindowVisible, PM_REMOVE, WM_CLOSE,
         };
 
+        type Job = Box<dyn FnOnce() + Send>;
+
+        /// Runs `test` on the one thread all these tests share, as the app
+        /// has one menu thread. Shell menus made on several threads at once
+        /// crashed the test process (E2E retest 2, T1).
+        fn on_menu_thread(test: impl FnOnce() + Send + 'static) {
+            static JOBS: OnceLock<Sender<Job>> = OnceLock::new();
+            let jobs = JOBS.get_or_init(|| {
+                let (tx, rx) = channel::<Job>();
+                std::thread::spawn(move || {
+                    unsafe { OleInitialize(None) }.unwrap();
+                    loop {
+                        match rx.try_recv() {
+                            Ok(job) => job(),
+                            // Windows of earlier tests may still need it.
+                            Err(_) => pump(),
+                        }
+                    }
+                });
+                tx
+            });
+            let (tx, rx) = channel();
+            let job = move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(test));
+                let _ = tx.send(result);
+            };
+            jobs.send(Box::new(job)).unwrap();
+            if let Err(panic) = rx.recv().unwrap() {
+                std::panic::resume_unwind(panic);
+            }
+        }
+
         /// The shell may need this thread's messages, as in the app.
         fn pump() {
             let mut msg = MSG::default();
@@ -1141,7 +1173,6 @@ mod win {
         /// Picks the command `verb` of the Windows menu for `paths`,
         /// without showing the menu.
         fn pick(verb: &str, paths: Vec<PathBuf>) -> Picked {
-            unsafe { OleInitialize(None) }.unwrap();
             let target = ShellTarget::Items(paths);
             let helper = HWND::default();
             let (menu, pidls) = shell_object(helper, &target).unwrap();
@@ -1162,9 +1193,8 @@ mod win {
             picked
         }
 
-        /// Runs "열기" of the Windows menu for a
-        /// batch file in each of `folders`, without showing the menu. Each
-        /// one's relative path must land in its own folder.
+        /// Runs "열기" of the Windows menu for a batch file in each of
+        /// `folders`. Each one's relative path must land in its own folder.
         fn open_from_menu(folders: &[&str]) {
             let dir = tempfile::tempdir().unwrap();
             let folders: Vec<_> = folders.iter().map(|f| dir.path().join(f)).collect();
@@ -1188,12 +1218,12 @@ mod win {
 
         #[test]
         fn menu_command_starts_in_the_items_folder() {
-            open_from_menu(&["한글 폴더 (1) &x"]);
+            on_menu_thread(|| open_from_menu(&["한글 폴더 (1) &x"]));
         }
 
         #[test]
         fn menu_opens_items_of_several_folders() {
-            open_from_menu(&["one", "한글 둘"]);
+            on_menu_thread(|| open_from_menu(&["one", "한글 둘"]));
         }
 
         /// A file in each of two folders.
@@ -1210,10 +1240,12 @@ mod win {
 
         #[test]
         fn delete_of_several_folders_is_left_to_the_app() {
-            let dir = tempfile::tempdir().unwrap();
-            let files = two_folders(dir.path());
-            assert_eq!(pick("delete", files.clone()), Picked::Delete);
-            assert!(files.iter().all(|f| f.exists()));
+            on_menu_thread(|| {
+                let dir = tempfile::tempdir().unwrap();
+                let files = two_folders(dir.path());
+                assert_eq!(pick("delete", files.clone()), Picked::Delete);
+                assert!(files.iter().all(|f| f.exists()));
+            });
         }
 
         /// Closes this process's visible dialogs; `lparam` counts them.
@@ -1234,16 +1266,18 @@ mod win {
 
         #[test]
         fn properties_of_several_folders_open_a_window() {
-            let dir = tempfile::tempdir().unwrap();
-            assert_eq!(pick("properties", two_folders(dir.path())), Picked::Ran);
-            let mut seen = 0u32;
-            let start = Instant::now();
-            while seen == 0 && start.elapsed() < Duration::from_secs(10) {
-                pump();
-                let count = LPARAM(&mut seen as *mut u32 as isize);
-                let _ = unsafe { EnumWindows(Some(close_dialog), count) };
-            }
-            assert!(seen > 0);
+            on_menu_thread(|| {
+                let dir = tempfile::tempdir().unwrap();
+                assert_eq!(pick("properties", two_folders(dir.path())), Picked::Ran);
+                let mut seen = 0u32;
+                let start = Instant::now();
+                while seen == 0 && start.elapsed() < Duration::from_secs(10) {
+                    pump();
+                    let count = LPARAM(&mut seen as *mut u32 as isize);
+                    let _ = unsafe { EnumWindows(Some(close_dialog), count) };
+                }
+                assert!(seen > 0);
+            });
         }
     }
 }
