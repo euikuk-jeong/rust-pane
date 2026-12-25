@@ -6,10 +6,11 @@ A dual-pane desktop file manager for Windows and macOS, written in Rust with
 Inspired by the dual-pane, keyboard-first workflow of Total Commander, with a
 modern UI. The interface is in Korean.
 
-**Status:** 0.5.0 — basic file management (browse, select, copy, move,
-rename, delete, new folder), tabs per pane, right-click menus (with the
-Windows Explorer menu), preview (Markdown and HTML rendered, JSON as a tree), list/thumbnail views, multi-rename, file
-search and settings import/export. See [CHANGELOG.md](CHANGELOG.md).
+**Status:** 0.x, in active development — basic file management (browse,
+select, copy, move, rename, delete, new folder), tabs per pane, right-click
+menus (with the Windows Explorer menu), preview (Markdown and HTML rendered,
+JSON as a tree), list/thumbnail views, multi-rename, file search and settings
+import/export. See [CHANGELOG.md](CHANGELOG.md) for each version.
 
 ## Download
 
@@ -51,14 +52,15 @@ Press `F1` in the app for the full list.
 | Typing letters | Quick search (Korean initial consonants too) |
 | `F3` | Preview text or image in its own window. Markdown and HTML open rendered (no scripts, styles or images), JSON as a folding tree (arrow keys, `+`/`-` all); `M` shows the source. In text `W` wraps, `L` shows line numbers, `Cmd/Ctrl+F` finds |
 | `F4` | Open in an external app (see below) |
-| `F5` / `F6` | Copy / move to the other pane |
+| `F5`, `Cmd/Ctrl+R` | Refresh |
+| `F6` / `Shift+F6` | Copy / move to the other pane |
 | `F2` | Rename in place |
 | `Ctrl+F1` (mac `Cmd+Option+S`) | Show / hide the sidebar |
 | `Ctrl+M` | Multi rename (physical `Ctrl` on macOS too) |
 | `Alt+F7`, `Cmd/Ctrl+F` | File search. In its window (mac `Option`): `Alt+F` name, `Alt+T` contents, `Alt+↓` past searches, `Enter`/`Alt+S` search, `Alt+L` results to a new tab |
 | `F7` | New folder |
 | `F8`, `Delete` / `Shift+Delete` | To trash / delete permanently |
-| `Cmd/Ctrl+C`, `X`, `V` | Copy, cut, paste files (inside the app) |
+| `Cmd/Ctrl+C`, `X`, `V` | Copy, cut, paste files (on Windows also to and from Explorer; on macOS inside the app only) |
 | `Alt+Shift+Enter` | Folder size |
 | `Alt+D` | Edit the path (`↓` suggests folders, `Tab` goes to the other pane) |
 | `Cmd/Ctrl+1`, `2`, `3` | Details, list, thumbnail view (per tab) |
@@ -107,8 +109,8 @@ binary files skipped), depth, hidden files, files or folders only, size and
 modified date. Symbolic links are not followed. Results appear as they are
 found; `Enter` shows one in the active pane, `F3`/`F4` preview or open it.
 **Feed to list** opens the results in a new tab, named by their path from the
-start folder, where copy, move, delete, preview and drag work on the real
-files. Renaming there is not supported yet; nothing can be copied into it.
+start folder, where copy, move, rename (`F2`, `Ctrl+M`), delete, preview and
+drag work on the real files. Nothing can be copied into it.
 With folders selected, only those folders are searched (selected files are left
 out); untick the box in the window, or change the start folder, to search all.
 
