@@ -92,6 +92,21 @@ pub fn same_folder(paths: &[PathBuf]) -> bool {
     }
 }
 
+/// The folder a command of the menu for `target` starts in: the items'
+/// folder (the first item's when they are of several folders, as for F4),
+/// or the folder the menu is for. Without it the shell uses this app's own
+/// working folder, and a batch file's relative paths go there.
+#[cfg(any(windows, test))]
+fn work_dir(target: &ShellTarget) -> Option<&Path> {
+    match target {
+        ShellTarget::Items(paths) => paths
+            .first()?
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty()),
+        ShellTarget::Background(folder) => Some(folder),
+    }
+}
+
 /// Gets what the shell menu ended with (on the shell menu's thread).
 pub type Done = Box<dyn FnOnce(io::Result<Picked>) + Send>;
 
@@ -395,7 +410,7 @@ mod win {
     };
     use windows::core::{Interface, PCSTR, PCWSTR, PSTR, w};
 
-    use super::{Done, DragOut, Extra, Picked, ShellTarget, same_folder};
+    use super::{Done, DragOut, Extra, Picked, ShellTarget, same_folder, work_dir};
     use windows::Win32::Foundation::{
         DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, S_OK,
     };
@@ -921,6 +936,35 @@ mod win {
         }
     }
 
+    /// Runs the menu's command `offset` in the folder `dir`.
+    fn invoke(
+        menu: &IContextMenu,
+        helper: HWND,
+        offset: usize,
+        dir: Option<&Path>,
+        pt: POINT,
+    ) -> io::Result<()> {
+        let dir: Option<Vec<u16>> =
+            dir.map(|d| d.as_os_str().encode_wide().chain(Some(0)).collect());
+        let info = CMINVOKECOMMANDINFOEX {
+            cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+            fMask: CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE,
+            // Dialogs of the command (delete confirmation) belong to
+            // the menu thread, not the app's window.
+            hwnd: helper,
+            // MAKEINTRESOURCE: the command offset as a pointer.
+            lpVerb: PCSTR(offset as *const u8),
+            lpVerbW: PCWSTR(offset as *const u16),
+            lpDirectoryW: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+            nShow: SW_SHOWNORMAL.0,
+            ptInvoke: pt,
+            ..Default::default()
+        };
+        // SAFETY: `info` and the folder text it points to live through the
+        // call.
+        unsafe { menu.InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO) }.map_err(err)
+    }
+
     fn menu_for(helper: HWND, owner: HWND, req: &Request) -> io::Result<Picked> {
         let (menu, pidls) = shell_object(helper, &req.target)?;
         let hmenu = unsafe { CreatePopupMenu() }.map_err(err)?;
@@ -995,21 +1039,7 @@ mod win {
                 }
             }
 
-            let info = CMINVOKECOMMANDINFOEX {
-                cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
-                fMask: CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE,
-                // Dialogs of the command (delete confirmation) belong to
-                // the menu thread, not the app's window.
-                hwnd: helper,
-                // MAKEINTRESOURCE: the command offset as a pointer.
-                lpVerb: PCSTR(offset as *const u8),
-                lpVerbW: PCWSTR(offset as *const u16),
-                nShow: SW_SHOWNORMAL.0,
-                ptInvoke: pt,
-                ..Default::default()
-            };
-            unsafe { menu.InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO) }
-                .map_err(err)?;
+            invoke(&menu, helper, offset, work_dir(&req.target), pt)?;
             // A Copy/Cut put its data object on the clipboard: render it
             // now so it outlives the app (as Explorer does). Nothing to do
             // (and harmless) when the clipboard is not ours.
@@ -1022,11 +1052,83 @@ mod win {
         drop(pidls);
         picked
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::time::{Duration, Instant};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GMDI_USEDISABLED, GetMenuDefaultItem, PM_REMOVE,
+        };
+
+        /// The menu's default command ("열기") of a batch file, without
+        /// showing the menu: its relative path lands in its own folder.
+        #[test]
+        fn menu_command_starts_in_the_items_folder() {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path().join("한글 폴더 (1) &x");
+            std::fs::create_dir(&folder).unwrap();
+            let bat = folder.join("probe.bat");
+            std::fs::write(&bat, "@echo off\r\necho ok> marker.txt\r\n").unwrap();
+
+            unsafe { OleInitialize(None) }.unwrap();
+            let target = ShellTarget::Items(vec![bat]);
+            let helper = HWND::default();
+            let (menu, _pidls) = shell_object(helper, &target).unwrap();
+            let hmenu = unsafe { CreatePopupMenu() }.unwrap();
+            unsafe { menu.QueryContextMenu(hmenu, 0, FIRST, LAST, CMF_NORMAL) }
+                .ok()
+                .unwrap();
+            let cmd = unsafe { GetMenuDefaultItem(hmenu, 0, GMDI_USEDISABLED) };
+            assert!((FIRST..=LAST).contains(&cmd), "default item {cmd}");
+            invoke(
+                &menu,
+                helper,
+                (cmd - FIRST) as usize,
+                work_dir(&target),
+                POINT::default(),
+            )
+            .unwrap();
+
+            let marker = folder.join("marker.txt");
+            let start = Instant::now();
+            while !marker.exists() && start.elapsed() < Duration::from_secs(10) {
+                // The shell may need this thread's messages, as in the app.
+                let mut msg = MSG::default();
+                while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    unsafe { DispatchMessageW(&msg) };
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = unsafe { DestroyMenu(hmenu) };
+            assert!(marker.exists());
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_commands_start_in_the_folder() {
+        let items = |paths: &[&str]| ShellTarget::Items(paths.iter().map(PathBuf::from).collect());
+        let folder = Path::new("/x/한글 a");
+        assert_eq!(work_dir(&items(&["/x/한글 a/b.bat"])), Some(folder));
+        // Several folders: the first item's.
+        assert_eq!(
+            work_dir(&items(&["/x/한글 a/b.bat", "/y/c.bat"])),
+            Some(folder)
+        );
+        assert_eq!(
+            work_dir(&ShellTarget::Background(folder.into())),
+            Some(folder)
+        );
+        // A volume root has no folder around it.
+        assert_eq!(work_dir(&items(&["/"])), None);
+        assert_eq!(work_dir(&items(&["b.bat"])), None);
+        assert_eq!(work_dir(&items(&[])), None);
+    }
 
     #[test]
     fn shortcut_names() {
