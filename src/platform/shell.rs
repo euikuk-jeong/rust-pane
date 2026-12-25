@@ -965,6 +965,59 @@ mod win {
         unsafe { menu.InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO) }.map_err(err)
     }
 
+    /// Runs the picked command `offset` of the menu for `target`, except
+    /// "rename": that needs Explorer's view, the app renames instead.
+    fn run_choice(
+        menu: &IContextMenu,
+        helper: HWND,
+        offset: usize,
+        target: &ShellTarget,
+        pt: POINT,
+    ) -> io::Result<Picked> {
+        // MAX_PATH: some handlers ignore the size they are given.
+        let mut verb = [0u16; 260];
+        let got = unsafe {
+            menu.GetCommandString(
+                offset,
+                GCS_VERBW,
+                None,
+                PSTR(verb.as_mut_ptr().cast()),
+                verb.len() as u32,
+            )
+        };
+        let verb = if got.is_ok() {
+            let end = verb.iter().position(|&c| c == 0).unwrap_or(verb.len());
+            String::from_utf16_lossy(&verb[..end])
+        } else {
+            String::new()
+        };
+        if verb.eq_ignore_ascii_case("rename") {
+            return Ok(Picked::Rename);
+        }
+        match target {
+            // For items of several folders the shell's own "open" reports
+            // success and starts nothing (E2E M6), however the menu is
+            // made. Open each as `Enter` does, in its own folder.
+            ShellTarget::Items(paths)
+                if verb.eq_ignore_ascii_case("open") && !same_folder(paths) =>
+            {
+                open_each(paths)?
+            }
+            _ => invoke(menu, helper, offset, work_dir(target), pt)?,
+        }
+        Ok(Picked::Ran)
+    }
+
+    /// Opens every path; one that fails does not stop the others. The
+    /// first error comes back.
+    fn open_each(paths: &[PathBuf]) -> io::Result<()> {
+        let mut result = Ok(());
+        for path in paths {
+            result = result.and(crate::platform::open_with_default_app(path));
+        }
+        result
+    }
+
     fn menu_for(helper: HWND, owner: HWND, req: &Request) -> io::Result<Picked> {
         let (menu, pidls) = shell_object(helper, &req.target)?;
         let hmenu = unsafe { CreatePopupMenu() }.map_err(err)?;
@@ -1020,26 +1073,9 @@ mod win {
             }
             let offset = (cmd - FIRST) as usize;
 
-            // "rename" needs Explorer's view: the app renames instead.
-            // MAX_PATH: some handlers ignore the size they are given.
-            let mut verb = [0u16; 260];
-            let got = unsafe {
-                menu.GetCommandString(
-                    offset,
-                    GCS_VERBW,
-                    None,
-                    PSTR(verb.as_mut_ptr().cast()),
-                    verb.len() as u32,
-                )
-            };
-            if got.is_ok() {
-                let end = verb.iter().position(|&c| c == 0).unwrap_or(verb.len());
-                if String::from_utf16_lossy(&verb[..end]).eq_ignore_ascii_case("rename") {
-                    return Ok(Picked::Rename);
-                }
+            if run_choice(&menu, helper, offset, &req.target, pt)? == Picked::Rename {
+                return Ok(Picked::Rename);
             }
-
-            invoke(&menu, helper, offset, work_dir(&req.target), pt)?;
             // A Copy/Cut put its data object on the clipboard: render it
             // now so it outlives the app (as Explorer does). Nothing to do
             // (and harmless) when the clipboard is not ours.
@@ -1061,18 +1097,22 @@ mod win {
             GMDI_USEDISABLED, GetMenuDefaultItem, PM_REMOVE,
         };
 
-        /// The menu's default command ("열기") of a batch file, without
-        /// showing the menu: its relative path lands in its own folder.
-        #[test]
-        fn menu_command_starts_in_the_items_folder() {
+        /// Runs the default command ("열기") of the Windows menu for a
+        /// batch file in each of `folders`, without showing the menu. Each
+        /// one's relative path must land in its own folder.
+        fn open_from_menu(folders: &[&str]) {
             let dir = tempfile::tempdir().unwrap();
-            let folder = dir.path().join("한글 폴더 (1) &x");
-            std::fs::create_dir(&folder).unwrap();
-            let bat = folder.join("probe.bat");
-            std::fs::write(&bat, "@echo off\r\necho ok> marker.txt\r\n").unwrap();
+            let folders: Vec<_> = folders.iter().map(|f| dir.path().join(f)).collect();
+            let mut bats = Vec::new();
+            for folder in &folders {
+                std::fs::create_dir(folder).unwrap();
+                let bat = folder.join("probe.bat");
+                std::fs::write(&bat, "@echo off\r\necho ok> marker.txt\r\n").unwrap();
+                bats.push(bat);
+            }
 
             unsafe { OleInitialize(None) }.unwrap();
-            let target = ShellTarget::Items(vec![bat]);
+            let target = ShellTarget::Items(bats);
             let helper = HWND::default();
             let (menu, _pidls) = shell_object(helper, &target).unwrap();
             let hmenu = unsafe { CreatePopupMenu() }.unwrap();
@@ -1081,18 +1121,13 @@ mod win {
                 .unwrap();
             let cmd = unsafe { GetMenuDefaultItem(hmenu, 0, GMDI_USEDISABLED) };
             assert!((FIRST..=LAST).contains(&cmd), "default item {cmd}");
-            invoke(
-                &menu,
-                helper,
-                (cmd - FIRST) as usize,
-                work_dir(&target),
-                POINT::default(),
-            )
-            .unwrap();
+            let offset = (cmd - FIRST) as usize;
+            let picked = run_choice(&menu, helper, offset, &target, POINT::default()).unwrap();
+            assert_eq!(picked, Picked::Ran);
 
-            let marker = folder.join("marker.txt");
+            let done = || folders.iter().all(|f| f.join("marker.txt").exists());
             let start = Instant::now();
-            while !marker.exists() && start.elapsed() < Duration::from_secs(10) {
+            while !done() && start.elapsed() < Duration::from_secs(10) {
                 // The shell may need this thread's messages, as in the app.
                 let mut msg = MSG::default();
                 while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
@@ -1101,7 +1136,17 @@ mod win {
                 std::thread::sleep(Duration::from_millis(50));
             }
             let _ = unsafe { DestroyMenu(hmenu) };
-            assert!(marker.exists());
+            assert!(done());
+        }
+
+        #[test]
+        fn menu_command_starts_in_the_items_folder() {
+            open_from_menu(&["한글 폴더 (1) &x"]);
+        }
+
+        #[test]
+        fn menu_opens_items_of_several_folders() {
+            open_from_menu(&["one", "한글 둘"]);
         }
     }
 }
