@@ -89,6 +89,11 @@ impl JobsWindow {
             }
             let info = ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect));
             if let (Some(outer), Some(inner)) = info {
+                // A list scrolled to its end is moved back into a larger
+                // window only on the next frame: until then it is blank.
+                if self.seen.is_some_and(|(_, size)| size != inner.size()) {
+                    ctx.request_repaint();
+                }
                 self.seen = Some((outer.min, inner.size()));
             }
             if ctx.input(|i| i.viewport().close_requested())

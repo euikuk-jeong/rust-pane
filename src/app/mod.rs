@@ -3872,7 +3872,7 @@ impl RustPaneApp {
             self.clipboard
                 .as_ref()
                 .filter(|c| c.kind == Kind::Move)
-                .map(|c| (c.hint(IS_MAC), status::Tone::Weak))
+                .map(|c| status::Message::new(c.hint(IS_MAC), status::Tone::Weak))
         });
         let mut prefs = self.prefs();
         let jobs = self.tasks.summary();
@@ -4262,10 +4262,12 @@ impl eframe::App for RustPaneApp {
                 self.jobs_window.raise();
             }
         }
-        // Not over the conflict question: on Windows the jobs window stays
-        // above the main one and hid its buttons (E2E jobswindow J6 note);
-        // it comes back, where it was, once answered.
-        if self.panel_open && !self.tasks.is_empty() && !self.conflict_open {
+        // Not over the conflict and "cannot go to the trash" questions: on
+        // Windows the jobs window stays above the main one and hid them
+        // (E2E jobswindow J6 note, windows_remaining D1); it comes back,
+        // where it was, once answered.
+        let asking = self.conflict_open || self.trash_failed.is_some();
+        if self.panel_open && !self.tasks.is_empty() && !asking {
             let actions = self.jobs_window.show(ctx, &self.tasks, &pal);
             self.apply_panel_actions(ctx, actions);
         } else {

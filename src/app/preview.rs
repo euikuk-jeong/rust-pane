@@ -68,6 +68,15 @@ pub fn spaced(fonts: &Fonts, font: &FontId, color: Color32) -> TextFormat {
     }
 }
 
+/// How far `c` moves the next character in a [`spaced`] row. egui rounds
+/// the position to whole pixels after every character, so the sum of the
+/// plain widths would drift from the drawn row, by up to half a pixel per
+/// character.
+fn char_step(fonts: &Fonts, font: &FontId, c: char) -> f32 {
+    let ppp = fonts.pixels_per_point();
+    ((fonts.glyph_width(font, c) + LETTER_SPACING) * ppp).round() / ppp
+}
+
 /// Text files with a view of their own, by extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Format {
@@ -324,8 +333,9 @@ pub struct PreviewWindow {
     /// Closed: the app drops it.
     pub close: bool,
     wrap: bool,
-    /// Rows for wrapping and the width they were made for.
-    wrapped: Option<(f32, Vec<Range<usize>>)>,
+    /// Rows for wrapping, and the width and pixels per point they were
+    /// made for (characters step in whole pixels, see [`char_step`]).
+    wrapped: Option<(f32, f32, Vec<Range<usize>>)>,
     find: Option<FindBar>,
     fit: bool,
     zoom: f32,
@@ -688,7 +698,7 @@ impl PreviewWindow {
         let font = FontId::monospace(TEXT_SIZE);
         let (row_height, plain, digit) = ui.fonts(|f| {
             let plain = spaced(f, &font, pal.text_fg);
-            let digit = f.glyph_width(&font, '0') + LETTER_SPACING;
+            let digit = char_step(f, &font, '0');
             (row_height(f, &font), plain, digit)
         });
         // Column of the line numbers, at least three digits wide.
@@ -701,15 +711,16 @@ impl PreviewWindow {
         let rows: &[Range<usize>] = if self.wrap {
             // Leave room for the scroll bar.
             let width = (ui.available_width() - 16.0 - gutter).max(40.0);
+            let ppp = ui.pixels_per_point();
             let stale = self
                 .wrapped
                 .as_ref()
-                .is_none_or(|(w, _)| (w - width).abs() > 0.5);
+                .is_none_or(|(w, p, _)| (w - width).abs() > 0.5 || *p != ppp);
             if stale {
                 let rows = ui.fonts(|f| wrapped_rows(f, &font, doc, width));
-                self.wrapped = Some((width, rows));
+                self.wrapped = Some((width, ppp, rows));
             }
-            &self.wrapped.as_ref().expect("just set").1
+            &self.wrapped.as_ref().expect("just set").2
         } else {
             &doc.lines
         };
@@ -752,11 +763,13 @@ impl PreviewWindow {
                 return;
             }
             // Over the text, at the window's edge: the numbers stay when
-            // long lines scroll sideways.
+            // long lines scroll sideways. The scroll area draws a little
+            // outside `view`: cover that too, or bits of the text show.
+            let clip = ui.clip_rect();
             let right = view.left() + gutter;
-            let column = view.with_max_x(right - GUTTER_PAD * 0.5);
+            let column = clip.with_max_x(right - GUTTER_PAD * 0.5);
             ui.painter().rect_filled(column, 0.0, pal.band_bg);
-            let gap = view.with_min_x(column.right()).with_max_x(right);
+            let gap = clip.with_min_x(column.right()).with_max_x(right);
             ui.painter().rect_filled(gap, 0.0, pal.list_bg);
             for r in range {
                 let Some(number) = doc.line_number(rows[r].start) else {
@@ -892,7 +905,7 @@ fn wrapped_rows(
     doc: &TextDoc,
     width: f32,
 ) -> Vec<Range<usize>> {
-    let measure = |c| fonts.glyph_width(font, c) + LETTER_SPACING;
+    let measure = |c| char_step(fonts, font, c);
     let ascii: Vec<f32> = (0..128u8).map(|b| measure(b as char)).collect();
     let mut other: HashMap<char, f32> = HashMap::new();
     wrap_rows(&doc.text, &doc.lines, width, |c| {
@@ -1124,6 +1137,55 @@ mod tests {
                 });
             }
         }
+    }
+
+    /// A wrapped row as drawn is no wider than the width it was wrapped
+    /// at, with this system's fonts (E2E T5: the last characters of long
+    /// Hangul rows were cut off at 100%).
+    #[test]
+    fn wrapped_rows_fit_as_drawn() {
+        let line = "한글 2 번째 줄입니다. 창 너비보다 긴 줄 value = 0123, WAVE To. ".repeat(12);
+        let d = doc(&line);
+        for ppp in [1.0, 1.25, 1.5, 2.0] {
+            let ctx = egui::Context::default();
+            crate::app::fonts::install(&ctx);
+            ctx.set_pixels_per_point(ppp);
+            for _ in 0..2 {
+                let _ = ctx.run(Default::default(), |ctx| {
+                    let font = FontId::monospace(TEXT_SIZE);
+                    ctx.fonts(|f| {
+                        let format = spaced(f, &font, Color32::WHITE);
+                        for width in [300.0, 820.0, 930.0] {
+                            for row in wrapped_rows(f, &font, &d, width) {
+                                let job = row_job(&d.text, row, None, &format, Color32::RED);
+                                let drawn = f.layout_job(job).size().x;
+                                assert!(drawn <= width, "{ppp}: {drawn} > {width}");
+                            }
+                        }
+                    });
+                });
+            }
+        }
+    }
+
+    /// The number column covers all the scroll area draws on at its left
+    /// (E2E T3: bits of the text showed beside it).
+    #[test]
+    fn number_column_reaches_the_clip_edge() {
+        let ctx = egui::Context::default();
+        let mut w = window(&ctx, "ab\ncd\n", "a.txt");
+        w.line_numbers = true;
+        let pal = Palette::for_visuals(&ctx.style().visuals);
+        let out = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| w.body(ui, &pal));
+        });
+        let column = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.fill == pal.band_bg => Some((r.rect, s.clip_rect)),
+            _ => None,
+        });
+        let (rect, clip) = column.expect("the column is drawn");
+        assert!(rect.left() <= clip.left(), "{rect:?} {clip:?}");
+        assert!(rect.top() <= clip.top() && rect.bottom() >= clip.bottom());
     }
 
     #[test]
