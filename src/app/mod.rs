@@ -2654,6 +2654,7 @@ impl RustPaneApp {
             return;
         };
         let tab = self.panes[p].tab();
+        let folder = tab.path.clone();
         let (shell_target, extra, picks, names) = match target {
             MenuTarget::Items(names) => (
                 ShellTarget::Items(tab.paths_of(&names)),
@@ -2693,6 +2694,7 @@ impl RustPaneApp {
         );
         self.shell_pending = Some(ShellPending {
             pane: p,
+            folder,
             names,
             picks,
             rx,
@@ -2743,6 +2745,7 @@ impl RustPaneApp {
         };
         let Some(ShellPending {
             pane: p,
+            folder,
             names,
             picks,
             ..
@@ -2775,6 +2778,21 @@ impl RustPaneApp {
                 for tab in self.panes[p].tabs.iter_mut() {
                     tab.menu_names = None;
                 }
+            }
+            // The app's delete, with its question. Only for the very paths
+            // the menu was for: the pane may show another folder by now.
+            Ok(Picked::Delete) => {
+                if self.panes[p].tab().path != folder {
+                    self.notice = Some(Notice {
+                        text: "메뉴를 연 항목이 목록에 없습니다".into(),
+                        error: true,
+                    });
+                    return;
+                }
+                self.set_active(p);
+                self.panes[p].tab_mut().menu_names = Some(names);
+                self.apply_action(ctx, Action::Trash);
+                self.panes[p].tab_mut().menu_names = None;
             }
             Ok(Picked::Extra(id)) => {
                 if let Some(&pick) = picks.get(usize::from(id)) {
@@ -4141,6 +4159,8 @@ fn start_dir() -> PathBuf {
 /// outcome arrives.
 struct ShellPending {
     pane: usize,
+    /// The tab's folder when the menu opened: `names` are relative to it.
+    folder: PathBuf,
     /// The items (none for the folder's own menu).
     names: Vec<OsString>,
     /// What the app's lines of the folder menu do, by id.
