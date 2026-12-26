@@ -195,7 +195,7 @@ pub fn sections(is_mac: bool) -> Vec<Section> {
 pub fn show(ctx: &egui::Context, is_mac: bool, pal: &Palette) -> bool {
     let mut close = false;
     let modal = egui::Modal::new(egui::Id::new("help")).show(ctx, |ui| {
-        buttons::dialog_width(ui, 520.0);
+        ui.set_width(520.0);
         ui.heading("단축키");
         ui.label(egui::RichText::new("F1 또는 Esc로 닫기").color(pal.weak_fg));
         egui::ScrollArea::vertical()
