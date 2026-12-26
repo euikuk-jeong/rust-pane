@@ -1171,7 +1171,7 @@ mod tests {
     use super::*;
 
     /// Runs `ui` for one frame; the texts it drew that are at least partly
-    /// visible, with their places and whether all of each is visible.
+    /// visible, with the visible part's place and whether that is all.
     fn texts(
         ctx: &egui::Context,
         screen: egui::Vec2,
@@ -1192,7 +1192,8 @@ mod tests {
                 let text = t.galley.text().to_string();
                 (rect.is_positive() && clip.intersects(rect)).then(|| {
                     // Half a point: glyph edges are rounded to pixels.
-                    (text, rect, clip.expand(0.5).contains_rect(rect))
+                    let whole = clip.expand(0.5).contains_rect(rect);
+                    (text, rect.intersect(clip), whole)
                 })
             }
             _ => None,
@@ -1339,10 +1340,8 @@ mod tests {
             assert!(!close.is_empty(), "no button: {shown:?}");
             for (_, button, _) in &close {
                 for (text, rect, _) in shown.iter().filter(|(t, ..)| t.contains(" — ")) {
-                    // The part of a row under the title row is clipped.
-                    let covered =
-                        rect.center().y > button.top() && rect.center().y < button.bottom();
-                    assert!(!covered, "{text} under a title row");
+                    let apart = rect.top() >= button.bottom() || rect.bottom() <= button.top();
+                    assert!(apart, "{text} under a title row: {rect:?} {button:?}");
                 }
             }
             // Between two jobs the first title is being pushed out.
