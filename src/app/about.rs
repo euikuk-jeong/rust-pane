@@ -47,7 +47,7 @@ pub fn show(ctx: &egui::Context, about: &mut About, pal: &Palette) -> bool {
     }
     let mut close = false;
     let modal = egui::Modal::new(Id::new("about-dialog")).show(ctx, |ui| {
-        ui.set_width(320.0);
+        buttons::dialog_width(ui, 320.0);
         ui.vertical_centered(|ui| {
             if let Some(tex) = &about.icon {
                 ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(ICON_SIDE, ICON_SIDE)));

@@ -88,6 +88,17 @@ pub fn focus_ring(ui: &Ui, rect: egui::Rect, radius: CornerRadius, pal: &Palette
     );
 }
 
+/// Least room beside a dialog's content: its frame and a small gap to
+/// the window's edge, both sides together.
+const DIALOG_MARGIN: f32 = 40.0;
+
+/// Makes the dialog's content `width` wide, or as wide as the window has
+/// room for.
+pub fn dialog_width(ui: &mut Ui, width: f32) {
+    let room = ui.ctx().screen_rect().width() - DIALOG_MARGIN;
+    ui.set_width(width.min(room.max(0.0)));
+}
+
 /// The button row at the bottom of a dialog, right-aligned (Windows
 /// order: the action left of cancel). Right to left: add cancel first,
 /// then the action.
@@ -96,7 +107,10 @@ pub fn footer<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     // In a row first: a right-to-left layout straight in the dialog would
     // take all of its height.
     ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+        // Wrapped: in a window too narrow for all of them, the last buttons
+        // go to a second row instead of making the dialog wider.
+        let layout = Layout::right_to_left(egui::Align::Center).with_main_wrap(true);
+        ui.with_layout(layout, |ui| {
             ui.spacing_mut().item_spacing.x = theme::SPACE_S;
             add(ui)
         })

@@ -3673,7 +3673,7 @@ impl RustPaneApp {
         let mut apply = false;
         let mut close = false;
         let modal = egui::Modal::new(egui::Id::new("pattern-dialog")).show(ctx, |ui| {
-            ui.set_width(320.0);
+            buttons::dialog_width(ui, 320.0);
             ui.heading(if dialog.select {
                 "패턴으로 선택"
             } else {

@@ -746,6 +746,9 @@ impl PreviewWindow {
         ui.spacing_mut().item_spacing.y = 0.0;
         let view = ui.available_rect_before_wrap();
         area.show_rows(ui, row_height, rows.len(), |ui, range| {
+            // The scroll area lets its content draw a little outside
+            // `view`, over the lines above and below it.
+            ui.set_clip_rect(ui.clip_rect().intersect(view));
             let top = ui.max_rect().top();
             let first = range.start;
             let margin = egui::Margin {
@@ -763,8 +766,7 @@ impl PreviewWindow {
                 return;
             }
             // Over the text, at the window's edge: the numbers stay when
-            // long lines scroll sideways. The scroll area draws a little
-            // outside `view`: cover that too, or bits of the text show.
+            // long lines scroll sideways.
             let clip = ui.clip_rect();
             let right = view.left() + gutter;
             let column = clip.with_max_x(right - GUTTER_PAD * 0.5);
@@ -1169,9 +1171,10 @@ mod tests {
     }
 
     /// The number column covers all the scroll area draws on at its left
-    /// (E2E T3: bits of the text showed beside it).
+    /// (E2E T3: bits of the text showed beside it) and stays off the lines
+    /// above and below the text (PR #86 retest).
     #[test]
-    fn number_column_reaches_the_clip_edge() {
+    fn number_column_fills_the_view_only() {
         let ctx = egui::Context::default();
         let mut w = window(&ctx, "ab\ncd\n", "a.txt");
         w.line_numbers = true;
@@ -1186,6 +1189,22 @@ mod tests {
         let (rect, clip) = column.expect("the column is drawn");
         assert!(rect.left() <= clip.left(), "{rect:?} {clip:?}");
         assert!(rect.top() <= clip.top() && rect.bottom() >= clip.bottom());
+        let drawn = rect.intersect(clip);
+        let lines: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::LineSegment { points, .. } if points[0].y == points[1].y => {
+                    Some(points[0])
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines.len(), 2, "above and below the text");
+        for line in lines {
+            assert!(drawn.left() >= line.x, "{drawn:?} {line:?}");
+            assert!(!drawn.y_range().contains(line.y), "{drawn:?} {line:?}");
+        }
     }
 
     #[test]
