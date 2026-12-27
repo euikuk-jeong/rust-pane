@@ -4,9 +4,14 @@
 //! one Explorer uses: `CF_HDROP` (a `DROPFILES` header and the paths as
 //! UTF-16) and "Preferred DropEffect" (move for a cut).
 //!
+//! Files without a path (a camera on USB) come as `Shell IDList Array`
+//! instead ([`take_pathless`], 2026-12-27).
+//!
 //! macOS and Linux: not done (the app's own clipboard only), [`CAN`] false.
 
 use std::path::PathBuf;
+
+use super::shell_items::ShellItems;
 
 /// The OS clipboard holds files for the app here.
 pub const CAN: bool = cfg!(windows);
@@ -100,8 +105,23 @@ pub struct Files {
     pub cut: bool,
 }
 
+/// What the clipboard holds when there are no paths to paste ([`take`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pathless {
+    /// Files on a camera or phone, or inside a zip.
+    Items { items: ShellItems, cut: bool },
+    /// Files that only their program can hand out (a mail attachment).
+    Unsupported,
+    /// Paths after all, of drives themselves.
+    Drives,
+    /// Another program has the clipboard open.
+    Busy,
+    /// No files.
+    Nothing,
+}
+
 #[cfg(windows)]
-pub use win::{clear, has_files, put, sequence, take};
+pub use win::{can_paste, clear, put, sequence, take, take_pathless};
 
 #[cfg(not(windows))]
 pub fn put(_window: isize, _paths: &[PathBuf], _cut: bool) -> std::io::Result<u32> {
@@ -114,7 +134,12 @@ pub fn take() -> Option<Files> {
 }
 
 #[cfg(not(windows))]
-pub fn has_files() -> bool {
+pub fn take_pathless() -> Pathless {
+    Pathless::Nothing
+}
+
+#[cfg(not(windows))]
+pub fn can_paste() -> bool {
     false
 }
 
@@ -146,10 +171,25 @@ mod win {
     use windows::Win32::System::Ole::CF_HDROP;
     use windows::core::w;
 
-    use super::{EFFECT_COPY, EFFECT_MOVE, Files, decode, encode, is_cut, plain};
+    use super::{
+        EFFECT_COPY, EFFECT_MOVE, Files, Pathless, ShellItems, decode, encode, is_cut, plain,
+    };
 
     fn effect_format() -> u32 {
         unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) }
+    }
+
+    fn items_format() -> u32 {
+        unsafe { RegisterClipboardFormatW(w!("Shell IDList Array")) }
+    }
+
+    /// Files as contents, from any program.
+    fn contents_format() -> u32 {
+        unsafe { RegisterClipboardFormatW(w!("FileGroupDescriptorW")) }
+    }
+
+    fn available(format: u32) -> bool {
+        unsafe { IsClipboardFormatAvailable(format) }.is_ok()
     }
 
     /// The clipboard, open until dropped. Another program may hold it a
@@ -244,17 +284,50 @@ mod win {
         if paths.is_empty() {
             return None;
         }
-        let cut = get(effect_format())
+        Some(Files {
+            paths,
+            cut: cut_files(),
+        })
+    }
+
+    /// The files on the open clipboard were cut.
+    fn cut_files() -> bool {
+        get(effect_format())
             .and_then(|b| {
                 b.get(..4)
                     .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             })
-            .is_some_and(is_cut);
-        Some(Files { paths, cut })
+            .is_some_and(is_cut)
     }
 
-    pub fn has_files() -> bool {
-        unsafe { IsClipboardFormatAvailable(u32::from(CF_HDROP.0)) }.is_ok()
+    /// Asked when [`take`] gave nothing to paste.
+    pub fn take_pathless() -> Pathless {
+        if !can_paste() && !available(contents_format()) {
+            return Pathless::Nothing;
+        }
+        let Ok(_open) = Open::new(None) else {
+            return Pathless::Busy;
+        };
+        // Drives have ID lists too: never copy a whole one by accident.
+        if get(u32::from(CF_HDROP.0)).is_some_and(|b| !decode(&b).is_empty()) {
+            return Pathless::Drives;
+        }
+        match get(items_format()).and_then(|b| ShellItems::decode(&b)) {
+            Some(items) => Pathless::Items {
+                items,
+                cut: cut_files(),
+            },
+            None => Pathless::Unsupported,
+        }
+    }
+
+    fn has_files() -> bool {
+        available(u32::from(CF_HDROP.0))
+    }
+
+    /// The clipboard holds files, with or without a path.
+    pub fn can_paste() -> bool {
+        has_files() || available(items_format())
     }
 
     pub fn sequence() -> u32 {

@@ -9,6 +9,7 @@ pub mod fonts;
 pub mod icons;
 pub mod names;
 pub mod shell;
+pub mod shell_items;
 pub mod terminal;
 pub mod volumes;
 

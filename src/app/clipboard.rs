@@ -8,6 +8,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::filesystem::ops::transfer::Kind;
+use crate::platform::file_clipboard::Pathless;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileClip {
@@ -119,6 +120,29 @@ impl FileClip {
     }
 }
 
+/// Said when `Ctrl+V` has no paths to paste, and whether it is an error.
+/// `None`: files to copy, nothing to say.
+pub fn pathless_text(found: &Pathless) -> Option<(&'static str, bool)> {
+    match found {
+        Pathless::Items { cut: false, .. } => None,
+        // The device's files are only read: a cut there stays a copy.
+        Pathless::Items { cut: true, .. } => Some((
+            "잘라낸 파일을 복사합니다. 이 위치의 원본은 지우지 않습니다",
+            false,
+        )),
+        Pathless::Unsupported => Some((
+            "이 프로그램의 파일은 바로 붙여넣을 수 없습니다. 탐색기 폴더에 먼저 저장하세요",
+            true,
+        )),
+        Pathless::Drives => Some(("드라이브 자체는 붙여넣을 수 없습니다", true)),
+        Pathless::Busy => Some((
+            "다른 프로그램이 클립보드를 쓰고 있습니다. 다시 시도하세요",
+            true,
+        )),
+        Pathless::Nothing => Some(("클립보드에 붙여넣을 파일이 없습니다", false)),
+    }
+}
+
 /// One name per line, list order. The names as stored (not NFC like the
 /// list shows them), so a pasted name or path finds the file.
 pub fn names_text(names: &[OsString]) -> String {
@@ -155,6 +179,18 @@ mod tests {
 
     fn names(list: &[&str]) -> Vec<OsString> {
         list.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn a_paste_without_paths_says_why() {
+        for (found, error) in [
+            (Pathless::Unsupported, true),
+            (Pathless::Drives, true),
+            (Pathless::Busy, true),
+            (Pathless::Nothing, false),
+        ] {
+            assert_eq!(pathless_text(&found).unwrap().1, error, "{found:?}");
+        }
     }
 
     #[test]

@@ -10,6 +10,7 @@
 pub mod delete;
 pub mod dest;
 pub mod queue;
+pub mod receive;
 pub mod size;
 pub mod transfer;
 

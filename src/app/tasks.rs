@@ -269,6 +269,9 @@ pub fn describe(error: &OpError) -> String {
             std::io::ErrorKind::StorageFull => "디스크 공간이 부족합니다".into(),
             std::io::ErrorKind::ReadOnlyFilesystem => "읽기 전용 디스크입니다".into(),
             std::io::ErrorKind::ResourceBusy => "다른 프로그램이 사용 중입니다".into(),
+            std::io::ErrorKind::UnexpectedEof => {
+                "장치가 파일을 끝까지 보내지 않았습니다. 연결을 확인하고 다시 복사하세요".into()
+            }
             _ => message.clone(),
         },
         OpError::InvalidName(p) => name_problem(*p),
@@ -522,6 +525,8 @@ mod tests {
             message: "boom".into(),
         };
         assert_eq!(describe(&io), "boom");
+        let cut = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+        assert!(describe(&cut.into()).starts_with("장치가 파일을 끝까지"));
         #[cfg(windows)]
         for code in [32, 33] {
             let e = std::io::Error::from_raw_os_error(code);

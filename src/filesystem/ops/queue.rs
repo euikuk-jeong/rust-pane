@@ -19,10 +19,12 @@ use std::time::{Duration, Instant};
 
 use super::OpError;
 use super::delete::{Mode, delete};
+use super::receive::receive;
 use super::transfer::{
     Answer, Choice, Conflict, Failure, Kind, Observer, Policy, Progress, Report, duplicate,
     transfer, transfer_as,
 };
+use crate::platform::shell_items::{ShellItems, with_items};
 
 pub type JobId = u64;
 
@@ -49,6 +51,12 @@ pub enum JobSpec {
     Duplicate {
         sources: Vec<PathBuf>,
         dir: PathBuf,
+    },
+    /// Copies of files without a path (a camera on USB) into `dest`.
+    Receive {
+        items: ShellItems,
+        dest: PathBuf,
+        policy: Policy,
     },
 }
 
@@ -98,6 +106,11 @@ impl JobSpec {
             }
             JobSpec::Delete { mode, sources } => delete(*mode, sources, obs),
             JobSpec::Duplicate { sources, dir } => duplicate(sources, dir, obs),
+            JobSpec::Receive {
+                items,
+                dest,
+                policy,
+            } => with_items(items, |items| receive(items, dest, *policy, obs)),
         }
     }
 }
