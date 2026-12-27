@@ -7,6 +7,8 @@
 
 ## [Unreleased]
 
+## [0.7.5] - 2026-12-28
+
 ### 추가
 
 - Windows: 탐색기에서 복사한 카메라·휴대폰(USB 연결)과 압축 파일 안의 파일을
@@ -504,7 +506,8 @@ Windows 실기기 E2E 검증에서 찾은 문제를 고치고 화면을 다듬�
 - 앱에서 탐색기·Finder로 끌어 내보내기, 우클릭 메뉴, 탭, 미리보기는 다음
   버전에서.
 
-[Unreleased]: https://github.com/euikuk-jeong/rust-pane/compare/v0.7.4...HEAD
+[Unreleased]: https://github.com/euikuk-jeong/rust-pane/compare/v0.7.5...HEAD
+[0.7.5]: https://github.com/euikuk-jeong/rust-pane/compare/v0.7.4...v0.7.5
 [0.7.4]: https://github.com/euikuk-jeong/rust-pane/compare/v0.7.3...v0.7.4
 [0.7.3]: https://github.com/euikuk-jeong/rust-pane/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/euikuk-jeong/rust-pane/compare/v0.7.1...v0.7.2
