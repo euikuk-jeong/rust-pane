@@ -208,7 +208,8 @@ fn one_tab(
             Pos2::new(left + size / 2.0, rect.center().y),
             size,
             info.lock == LockKind::Free,
-            fg,
+            // Quieter than the title, also on the active tab.
+            pal.weak_fg,
         );
         left += size + 5.0;
     }
@@ -380,29 +381,32 @@ fn tab_menu(ui: &mut Ui, i: usize, info: &TabInfo, events: &mut Vec<TabEvent>) {
     }
 }
 
-/// A padlock: body and shackle; an open one (free lock) has the shackle
-/// lifted on one side.
+/// A padlock in thin lines, like the other pictures of the bar: body and
+/// shackle; an open one (free lock) has the shackle lifted on one side.
 fn paint_lock(ui: &Ui, center: Pos2, size: f32, open: bool, color: Color32) {
     let painter = ui.painter();
+    let stroke = Stroke::new(1.2_f32, color);
     let body = Rect::from_center_size(
-        center + Vec2::new(0.0, size * 0.2),
-        Vec2::new(size * 0.9, size * 0.6),
+        center + Vec2::new(0.0, size * 0.22),
+        Vec2::new(size * 0.82, size * 0.56),
     );
-    painter.rect_filled(body, CornerRadius::same(2), color);
-    let r = size * 0.28;
+    painter.rect_stroke(body, size * 0.12, stroke, StrokeKind::Middle);
+    let r = size * 0.24;
     let base = body.top();
-    let lift = if open { size * 0.22 } else { 0.0 };
+    let lift = if open { size * 0.14 } else { 0.0 };
     let cx = body.center().x;
-    // Left leg in the body, arc over the top, right leg: back into the
-    // body when closed, short and out of it when open.
-    let top = base - size * 0.28 - lift;
+    // Left leg on the body, arc over the top, right leg: down to the body
+    // when closed, short of it when open.
+    let top = base - size * 0.2 - lift;
     let mut points = vec![Pos2::new(cx - r, base)];
     for k in 0..=8 {
         let a = std::f32::consts::PI * (1.0 - k as f32 / 8.0);
         points.push(Pos2::new(cx + r * a.cos(), top - r * a.sin()));
     }
-    points.push(Pos2::new(cx + r, if open { top + r * 0.4 } else { base }));
-    painter.add(Shape::line(points, Stroke::new(1.4_f32, color)));
+    if !open {
+        points.push(Pos2::new(cx + r, base));
+    }
+    painter.add(Shape::line(points, stroke));
 }
 
 fn paint_cross(ui: &Ui, center: Pos2, half: f32, color: Color32) {

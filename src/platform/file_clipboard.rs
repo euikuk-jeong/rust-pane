@@ -72,6 +72,22 @@ pub fn decode(bytes: &[u8]) -> Vec<Vec<u16>> {
     paths
 }
 
+/// A path (UTF-16 units) as Explorer takes it: without the `\\?\` prefix,
+/// which a folder typed that way in the path bar has.
+pub fn plain(path: &[u16]) -> Vec<u16> {
+    let starts = |prefix: &str| {
+        let prefix: Vec<u16> = prefix.encode_utf16().collect();
+        path.starts_with(&prefix).then_some(prefix.len())
+    };
+    if let Some(n) = starts(r"\\?\UNC\") {
+        let mut out: Vec<u16> = r"\\".encode_utf16().collect();
+        out.extend_from_slice(&path[n..]);
+        out
+    } else {
+        path[starts(r"\\?\").unwrap_or(0)..].to_vec()
+    }
+}
+
 /// A "Preferred DropEffect" value: the files were cut (to be moved).
 pub fn is_cut(effect: u32) -> bool {
     effect & EFFECT_MOVE != 0 && effect & EFFECT_COPY == 0
@@ -130,20 +146,21 @@ mod win {
     use windows::Win32::System::Ole::CF_HDROP;
     use windows::core::w;
 
-    use super::{EFFECT_COPY, EFFECT_MOVE, Files, decode, encode, is_cut};
+    use super::{EFFECT_COPY, EFFECT_MOVE, Files, decode, encode, is_cut, plain};
 
     fn effect_format() -> u32 {
         unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) }
     }
 
     /// The clipboard, open until dropped. Another program may hold it a
-    /// moment: a few tries.
+    /// moment (a clipboard history tool reading what was just copied): up
+    /// to 0.2 s of tries.
     struct Open;
 
     impl Open {
         fn new(window: Option<HWND>) -> io::Result<Self> {
             let mut last = None;
-            for _ in 0..5 {
+            for _ in 0..20 {
                 match unsafe { OpenClipboard(window) } {
                     Ok(()) => return Ok(Open),
                     Err(e) => last = Some(e),
@@ -201,7 +218,7 @@ mod win {
     pub fn put(window: isize, paths: &[PathBuf], cut: bool) -> io::Result<u32> {
         let wide: Vec<Vec<u16>> = paths
             .iter()
-            .map(|p| p.as_os_str().encode_wide().collect())
+            .map(|p| plain(&p.as_os_str().encode_wide().collect::<Vec<_>>()))
             .collect();
         let effect = if cut { EFFECT_MOVE } else { EFFECT_COPY };
         {
@@ -289,6 +306,16 @@ mod tests {
         let mut open = encode(&[wide("ab"), wide("cd")]);
         open.truncate(open.len() - 4);
         assert_eq!(decode(&open), [wide("ab")]);
+    }
+
+    #[test]
+    fn explorer_gets_plain_paths() {
+        let p = |s: &str| String::from_utf16(&plain(&wide(s))).unwrap();
+        assert_eq!(p(r"\\?\C:\한글\a.txt"), r"C:\한글\a.txt");
+        assert_eq!(p(r"\\?\UNC\srv\share\x"), r"\\srv\share\x");
+        assert_eq!(p(r"\\srv\share\x"), r"\\srv\share\x");
+        assert_eq!(p(r"C:\a"), r"C:\a");
+        assert_eq!(p(""), "");
     }
 
     #[test]
