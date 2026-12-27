@@ -268,6 +268,7 @@ pub fn describe(error: &OpError) -> String {
             std::io::ErrorKind::PermissionDenied => "권한이 없습니다".into(),
             std::io::ErrorKind::StorageFull => "디스크 공간이 부족합니다".into(),
             std::io::ErrorKind::ReadOnlyFilesystem => "읽기 전용 디스크입니다".into(),
+            std::io::ErrorKind::ResourceBusy => "다른 프로그램이 사용 중입니다".into(),
             _ => message.clone(),
         },
         OpError::InvalidName(p) => name_problem(*p),
@@ -521,5 +522,10 @@ mod tests {
             message: "boom".into(),
         };
         assert_eq!(describe(&io), "boom");
+        #[cfg(windows)]
+        for code in [32, 33] {
+            let e = std::io::Error::from_raw_os_error(code);
+            assert_eq!(describe(&e.into()), "다른 프로그램이 사용 중입니다");
+        }
     }
 }

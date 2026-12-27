@@ -239,10 +239,8 @@ mod tests {
         assert_eq!(fit.step(70.0, 110.0), Some(110.0));
     }
 
-    /// One running job fills the window it opens with: nothing to scroll,
-    /// no empty room under it.
-    #[test]
-    fn opens_as_high_as_one_job() {
+    /// The window height that shows `report` (or a running job) whole.
+    fn needed(report: Option<crate::filesystem::ops::transfer::Report>) -> f32 {
         let ctx = egui::Context::default();
         super::super::fonts::install(&ctx);
         super::super::theme::install_style(&ctx);
@@ -257,7 +255,7 @@ mod tests {
             progress: Default::default(),
             ask: None,
             cancelling: false,
-            report: None,
+            report,
         });
         let mut need = 0.0;
         for _ in 0..3 {
@@ -274,8 +272,35 @@ mod tests {
                 });
             });
         }
+        need
+    }
+
+    /// One running job fills the window it opens with: nothing to scroll,
+    /// no empty room under it.
+    #[test]
+    fn opens_as_high_as_one_job() {
+        let need = needed(None);
         // The OS fonts differ a little in height.
         assert!((need - SIZE.y).abs() <= 8.0, "{need}");
+    }
+
+    /// Windows E2E J6: the OS's long text for files in use took two lines
+    /// each, and the sixth was cut off.
+    #[test]
+    fn six_files_in_use_show_whole() {
+        use crate::filesystem::ops::{OpError, transfer};
+        let failed = (1..=6).map(|i| transfer::Failure {
+            path: format!("/s/f{i}.txt").into(),
+            error: OpError::Io {
+                kind: std::io::ErrorKind::ResourceBusy,
+                message: "긴 문구 ".repeat(20),
+            },
+        });
+        let need = needed(Some(transfer::Report {
+            failed: failed.collect(),
+            ..Default::default()
+        }));
+        assert!(need <= MAX_HEIGHT, "{need}");
     }
 
     #[test]

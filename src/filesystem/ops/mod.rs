@@ -52,10 +52,20 @@ impl From<io::Error> for OpError {
             return OpError::AlreadyExists;
         }
         OpError::Io {
-            kind: e.kind(),
+            kind: if in_use(&e) {
+                io::ErrorKind::ResourceBusy
+            } else {
+                e.kind()
+            },
             message: e.to_string(),
         }
     }
+}
+
+/// Another program has the file open or locked: `ERROR_SHARING_VIOLATION`,
+/// `ERROR_LOCK_VIOLATION`. std has no kind for these two.
+fn in_use(e: &io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33))
 }
 
 /// A free name in `dir` for `name`: `report (2).pdf`, `report (3).pdf`,
