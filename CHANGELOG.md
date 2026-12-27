@@ -7,6 +7,8 @@
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-27
+
 ### 수정
 
 - Windows: 우클릭 `더 보기 (Windows 메뉴)…`에서 연 파일이 그 파일의 폴더에서
@@ -457,7 +459,8 @@ Windows 실기기 E2E 검증에서 찾은 문제를 고치고 화면을 다듬�
 - 앱에서 탐색기·Finder로 끌어 내보내기, 우클릭 메뉴, 탭, 미리보기는 다음
   버전에서.
 
-[Unreleased]: https://github.com/euikuk-jeong/rust-pane/compare/v0.7.2...HEAD
+[Unreleased]: https://github.com/euikuk-jeong/rust-pane/compare/v0.7.3...HEAD
+[0.7.3]: https://github.com/euikuk-jeong/rust-pane/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/euikuk-jeong/rust-pane/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/euikuk-jeong/rust-pane/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/euikuk-jeong/rust-pane/compare/v0.6.4...v0.7.0
