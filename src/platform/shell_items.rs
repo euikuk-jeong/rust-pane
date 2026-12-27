@@ -126,10 +126,13 @@ mod win {
     use std::io::{self, Read};
     use std::os::windows::ffi::OsStringExt;
     use std::path::PathBuf;
+    use std::time::SystemTime;
 
     use windows::Win32::Devices::PortableDevices::WPD_OBJECT_ORIGINAL_FILE_NAME;
     use windows::Win32::Foundation::{HWND, PROPERTYKEY};
-    use windows::Win32::Storage::EnhancedStorage::{PKEY_DateModified, PKEY_FileName, PKEY_Size};
+    use windows::Win32::Storage::EnhancedStorage::{
+        PKEY_DateCreated, PKEY_DateModified, PKEY_FileName, PKEY_Size,
+    };
     use windows::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize, IStream,
     };
@@ -214,6 +217,11 @@ mod win {
             text(unsafe { self.item.GetString(key) })
         }
 
+        fn time(&self, key: &PROPERTYKEY) -> Option<SystemTime> {
+            let t = unsafe { self.item.GetFileTime(key) }.ok()?;
+            from_filetime(u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime))
+        }
+
         fn display(&self, form: SIGDN) -> Option<OsString> {
             text(unsafe { self.item.GetDisplayName(form) })
         }
@@ -241,13 +249,14 @@ mod win {
             // A zip is both; it is copied as the file it is.
             let is_dir = flags.contains(SFGAO_FOLDER) && !flags.contains(SFGAO_STREAM);
             let size = unsafe { self.item.GetUInt64(&PKEY_Size) }.ok();
-            let time = unsafe { self.item.GetFileTime(&PKEY_DateModified) }.ok();
             ItemInfo {
                 is_dir,
                 size: size.filter(|_| !is_dir),
-                modified: time.and_then(|t| {
-                    from_filetime(u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime))
-                }),
+                // A camera gives only the time the photo was taken, as
+                // "created" (X-T5, E2E D3 and D7).
+                modified: self
+                    .time(&PKEY_DateModified)
+                    .or_else(|| self.time(&PKEY_DateCreated)),
             }
         }
 
@@ -459,10 +468,13 @@ pub(crate) mod tests {
         assert_eq!(report.failed, []);
         let got = dest.join("DCIM");
         assert!(fs::read(got.join("105_FUJI").join("DSCF0001.JPG")).unwrap() == photo);
-        assert_eq!(
-            fs::read_to_string(got.join("한글 이름.txt")).unwrap(),
-            "안녕"
-        );
+        let text = got.join("한글 이름.txt");
+        assert_eq!(fs::read_to_string(&text).unwrap(), "안녕");
+        // The time too (a zip keeps every other second).
+        let time = |p: &std::path::Path| fs::metadata(p).unwrap().modified().unwrap();
+        let (a, b) = (time(&src.join("한글 이름.txt")), time(&text));
+        let off = a.duration_since(b).unwrap_or_else(|e| e.duration());
+        assert!(off < Duration::from_secs(3), "{off:?}");
     }
 
     /// An item that is gone is an error, not a crash.
