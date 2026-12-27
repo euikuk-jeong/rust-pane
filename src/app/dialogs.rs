@@ -293,7 +293,7 @@ pub fn confirm_ui(ctx: &egui::Context, c: &mut Confirm, pal: &Palette) -> Outcom
     let field_id = Id::new(CONFIRM_FIELD);
     let mut outcome = Outcome::Open;
     let modal = egui::Modal::new(Id::new("confirm-dialog")).show(ctx, |ui| {
-        ui.set_width(420.0);
+        buttons::dialog_width(ui, 420.0);
         ui.heading(tasks::verb(c.kind));
         ui.label(c.what());
         ui.add_space(4.0);
@@ -419,7 +419,7 @@ pub fn new_folder_ui(ctx: &egui::Context, d: &mut NewFolder, pal: &Palette) -> O
     let mut outcome = Outcome::Open;
     let problem = d.problem();
     let modal = egui::Modal::new(Id::new("new-folder-dialog")).show(ctx, |ui| {
-        ui.set_width(320.0);
+        buttons::dialog_width(ui, 320.0);
         ui.heading("새 폴더");
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) && problem.is_none() {
             outcome = Outcome::Run;
@@ -510,7 +510,7 @@ pub fn delete_ui(ctx: &egui::Context, d: &mut DeleteConfirm, pal: &Palette) -> O
     let mut outcome = Outcome::Open;
     let first = std::mem::take(&mut d.just_opened);
     let modal = egui::Modal::new(Id::new("delete-dialog")).show(ctx, |ui| {
-        ui.set_width(440.0);
+        buttons::dialog_width(ui, 440.0);
         let forever = d.mode == Mode::Permanent;
         if forever {
             ui.heading(RichText::new("영구 삭제").color(pal.error_fg).strong());
@@ -662,7 +662,7 @@ pub fn close_tab_ui(ctx: &egui::Context, a: &mut CloseTabAsk, pal: &Palette) -> 
     let mut outcome = Outcome::Open;
     let first = std::mem::take(&mut a.just_opened);
     let modal = egui::Modal::new(Id::new("close-tab-dialog")).show(ctx, |ui| {
-        ui.set_width(320.0);
+        buttons::dialog_width(ui, 320.0);
         ui.heading("잠긴 탭을 닫을까요?");
         ui.label(&a.title);
         buttons::footer(ui, |ui| {
@@ -703,7 +703,7 @@ pub fn rename_lock_ui(ctx: &egui::Context, a: &mut RenameLockAsk, pal: &Palette)
     let field_id = Id::new(TAB_NAME_FIELD);
     let mut outcome = Outcome::Open;
     let modal = egui::Modal::new(Id::new("rename-lock-dialog")).show(ctx, |ui| {
-        ui.set_width(340.0);
+        buttons::dialog_width(ui, 340.0);
         ui.heading("탭 이름 바꾸기/잠금");
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
             outcome = Outcome::Run;
@@ -753,7 +753,7 @@ pub fn external_ui(ctx: &egui::Context, a: &mut ExternalAsk, pal: &Palette) -> O
         .filter(|l| matches!(l, Launch::Default(_)))
         .count();
     let modal = egui::Modal::new(Id::new("external-dialog")).show(ctx, |ui| {
-        ui.set_width(360.0);
+        buttons::dialog_width(ui, 360.0);
         ui.heading("여러 파일을 열까요?");
         ui.label(format!("파일 {}개를 외부 앱으로 엽니다.", a.files));
         if defaults > 0 {
@@ -799,7 +799,7 @@ pub fn import_ui(ctx: &egui::Context, a: &mut ImportAsk, pal: &Palette) -> Outco
     let mut outcome = Outcome::Open;
     let first = std::mem::take(&mut a.just_opened);
     let modal = egui::Modal::new(Id::new("import-dialog")).show(ctx, |ui| {
-        ui.set_width(420.0);
+        buttons::dialog_width(ui, 420.0);
         ui.heading("설정을 가져올까요?");
         let shown = a.file.file_name().map(name::display).unwrap_or_default();
         ui.label(RichText::new(shown).strong());
@@ -885,7 +885,7 @@ pub fn trash_failed_ui(ctx: &egui::Context, t: &mut TrashFailed, pal: &Palette) 
     let mut outcome = Outcome::Open;
     let first = std::mem::take(&mut t.just_opened);
     let modal = egui::Modal::new(Id::new("trash-failed-dialog")).show(ctx, |ui| {
-        ui.set_width(420.0);
+        buttons::dialog_width(ui, 420.0);
         ui.heading("휴지통으로 보낼 수 없는 항목");
         ui.label(format!(
             "{}개 항목은 휴지통에 넣을 수 없습니다(네트워크 드라이브, 일부 USB 디스크, 너무 긴 경로 등).",
@@ -937,7 +937,7 @@ pub fn conflict_ui(
 ) -> Option<ConflictOutcome> {
     let mut outcome = None;
     let modal = egui::Modal::new(Id::new("conflict-dialog")).show(ctx, |ui| {
-        ui.set_width(480.0);
+        buttons::dialog_width(ui, 480.0);
         ui.heading("같은 이름이 이미 있습니다");
         let shown = c.target.file_name().map(name::display).unwrap_or_default();
         ui.label(RichText::new(shown).strong());
@@ -1069,9 +1069,15 @@ pub enum PanelAction {
 const MAX_FAILURES_SHOWN: usize = 50;
 
 /// The jobs window's content ([`super::jobs_window`]): one block per job,
-/// scrolling in the window.
+/// scrolling in the window. A job's title row, with its buttons, stays at
+/// the top while the job's failures scroll under it.
 pub fn job_list(ui: &mut egui::Ui, tasks: &Tasks, pal: &Palette) -> Vec<PanelAction> {
     let mut actions = Vec::new();
+    let top = ui.available_rect_before_wrap().top();
+    let spacing = ui.spacing();
+    let head_height = (ui.text_style_height(&egui::TextStyle::Button)
+        + 2.0 * spacing.button_padding.y)
+        .max(spacing.interact_size.y);
     egui::ScrollArea::vertical()
         .auto_shrink([false, true])
         .show(ui, |ui| {
@@ -1079,71 +1085,284 @@ pub fn job_list(ui: &mut egui::Ui, tasks: &Tasks, pal: &Palette) -> Vec<PanelAct
                 if i > 0 {
                     ui.separator();
                 }
-                ui.horizontal(|ui| {
-                    ui.label(task.title());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if task.report.is_some() {
-                            if ui.small_button("닫기").clicked() {
-                                actions.push(PanelAction::Dismiss(task.id));
-                            }
-                        } else if !task.cancelling && ui.small_button("취소").clicked() {
-                            actions.push(PanelAction::Cancel(task.id));
-                        }
-                        if task.ask.is_some()
-                            && ui
-                                .button(RichText::new("확인 필요").color(pal.warn_fg).strong())
-                                .clicked()
-                        {
-                            actions.push(PanelAction::OpenConflict);
-                        }
-                    });
+                let size = egui::vec2(ui.available_width(), head_height);
+                let (_, place) = ui.allocate_space(size);
+                let body = ui.scope(|ui| {
+                    // Not under the title row (nor its tooltips there).
+                    let mut clip = ui.clip_rect();
+                    clip.min.y = clip.min.y.max(top + head_height);
+                    ui.set_clip_rect(clip);
+                    job_body(ui, task, pal);
                 });
-                match &task.report {
-                    None => {
-                        let p = &task.progress;
-                        let text = if task.cancelling {
-                            "취소하는 중…".to_string()
-                        } else if !task.started {
-                            "대기 중".to_string()
-                        } else if p.scanning {
-                            format!("항목 세는 중… {}개", p.total_items)
-                        } else {
-                            p.current.file_name().map(name::display).unwrap_or_default()
-                        };
-                        let pct = task.fraction() * 100.0;
-                        ui.add(
-                            egui::ProgressBar::new(task.fraction())
-                                .text(format!("{pct:.0}%  {text}")),
-                        );
-                    }
-                    Some(report) => {
-                        ui.label(
-                            RichText::new(format!("실패 {}개", report.failed.len()))
-                                .color(pal.error_fg),
-                        );
-                        for f in report.failed.iter().take(MAX_FAILURES_SHOWN) {
-                            let what = f
-                                .path
-                                .file_name()
-                                .map(name::display)
-                                .unwrap_or_else(|| name::display(f.path.as_os_str()));
-                            ui.label(format!("{what} — {}", tasks::describe(&f.error)))
-                                .on_hover_text(name::display(f.path.as_os_str()));
-                        }
-                        let rest = report.failed.len().saturating_sub(MAX_FAILURES_SHOWN);
-                        if rest > 0 {
-                            ui.label(RichText::new(format!("외 {rest}개")).color(pal.weak_fg));
-                        }
-                    }
-                }
+                // Scrolled past the top: held there, until the job's end
+                // pushes it out.
+                let y = top
+                    .min(body.response.rect.bottom() - head_height)
+                    .max(place.top());
+                let head = egui::UiBuilder::new()
+                    .id_salt(("job-title", task.id))
+                    .max_rect(place.translate(egui::vec2(0.0, y - place.top())))
+                    .layout(egui::Layout::right_to_left(egui::Align::Center));
+                job_title(&mut ui.new_child(head), task, pal, &mut actions);
             }
         });
     actions
 }
 
+/// Buttons at the right, the title in the room they leave.
+fn job_title(ui: &mut egui::Ui, task: &tasks::Task, pal: &Palette, actions: &mut Vec<PanelAction>) {
+    if task.report.is_some() {
+        if ui.small_button("닫기").clicked() {
+            actions.push(PanelAction::Dismiss(task.id));
+        }
+    } else if !task.cancelling && ui.small_button("취소").clicked() {
+        actions.push(PanelAction::Cancel(task.id));
+    }
+    if task.ask.is_some()
+        && ui
+            .button(RichText::new("확인 필요").color(pal.warn_fg).strong())
+            .clicked()
+    {
+        actions.push(PanelAction::OpenConflict);
+    }
+    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.add(egui::Label::new(task.title()).truncate());
+    });
+}
+
+/// Progress, or what failed.
+fn job_body(ui: &mut egui::Ui, task: &tasks::Task, pal: &Palette) {
+    match &task.report {
+        None => {
+            let p = &task.progress;
+            let text = if task.cancelling {
+                "취소하는 중…".to_string()
+            } else if !task.started {
+                "대기 중".to_string()
+            } else if p.scanning {
+                format!("항목 세는 중… {}개", p.total_items)
+            } else {
+                p.current.file_name().map(name::display).unwrap_or_default()
+            };
+            let pct = task.fraction() * 100.0;
+            ui.add(egui::ProgressBar::new(task.fraction()).text(format!("{pct:.0}%  {text}")));
+        }
+        Some(report) => {
+            ui.label(RichText::new(format!("실패 {}개", report.failed.len())).color(pal.error_fg));
+            for f in report.failed.iter().take(MAX_FAILURES_SHOWN) {
+                let what = f
+                    .path
+                    .file_name()
+                    .map(name::display)
+                    .unwrap_or_else(|| name::display(f.path.as_os_str()));
+                ui.label(format!("{what} — {}", tasks::describe(&f.error)))
+                    .on_hover_text(name::display(f.path.as_os_str()));
+            }
+            let rest = report.failed.len().saturating_sub(MAX_FAILURES_SHOWN);
+            if rest > 0 {
+                ui.label(RichText::new(format!("외 {rest}개")).color(pal.weak_fg));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs `ui` for one frame; the texts it drew that are at least partly
+    /// visible, with the visible part's place and whether that is all.
+    fn texts(
+        ctx: &egui::Context,
+        screen: egui::Vec2,
+        events: Vec<egui::Event>,
+        ui: impl FnMut(&egui::Context),
+    ) -> Vec<(String, egui::Rect, bool)> {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, screen);
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run(input, ui);
+        let shown = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => {
+                let rect = t.visual_bounding_rect();
+                let clip = s.clip_rect.intersect(screen);
+                let text = t.galley.text().to_string();
+                (rect.is_positive() && clip.intersects(rect)).then(|| {
+                    // Half a point: glyph edges are rounded to pixels.
+                    let whole = clip.expand(0.5).contains_rect(rect);
+                    (text, rect.intersect(clip), whole)
+                })
+            }
+            _ => None,
+        });
+        shown.collect()
+    }
+
+    fn styled() -> egui::Context {
+        let ctx = egui::Context::default();
+        super::super::fonts::install(&ctx);
+        theme::install_style(&ctx);
+        ctx
+    }
+
+    /// A window narrower than the dialogs shows them whole (E2E T7: the
+    /// trash question was cut off at both sides at 380).
+    #[test]
+    fn dialogs_fit_a_narrow_window() {
+        let pal = Palette::of(false);
+        let path = || PathBuf::from("/a/휴지통에 못 가는 아주 긴 이름의 파일.txt");
+        let mut trash = TrashFailed {
+            paths: vec![path(); 10],
+            jobs: Vec::new(),
+            stamp: None,
+            just_opened: true,
+        };
+        let mut confirm = confirm();
+        let mut folder = NewFolder::new(0, None);
+        let conflict = Conflict {
+            source: path(),
+            target: path(),
+            source_is_dir: false,
+            target_is_dir: false,
+            source_info: Default::default(),
+            target_info: Default::default(),
+        };
+        let mut rest = false;
+        type Show<'a> = Box<dyn FnMut(&egui::Context) + 'a>;
+        let dialogs: [(&str, &str, Show); 4] = [
+            (
+                "영구 삭제",
+                "그대로 두기",
+                Box::new(|c| {
+                    trash_failed_ui(c, &mut trash, &pal);
+                }),
+            ),
+            (
+                "대상 (폴더와 이름)",
+                "취소",
+                Box::new(|c| {
+                    confirm_ui(c, &mut confirm, &pal);
+                }),
+            ),
+            (
+                "만들기",
+                "취소",
+                Box::new(|c| {
+                    new_folder_ui(c, &mut folder, &pal);
+                }),
+            ),
+            (
+                "덮어쓰기",
+                "작업 취소",
+                Box::new(|c| {
+                    conflict_ui(c, &conflict, &mut rest, &pal);
+                }),
+            ),
+        ];
+        for (one, other, mut show) in dialogs {
+            let ctx = styled();
+            let mut shown = Vec::new();
+            for _ in 0..4 {
+                shown = texts(&ctx, egui::vec2(380.0, 700.0), Vec::new(), &mut show);
+            }
+            for label in [one, other] {
+                assert!(shown.iter().any(|(t, ..)| t == label), "no {label}");
+            }
+            for (text, rect, whole) in &shown {
+                assert!(whole, "{one}: {text} {rect:?}");
+            }
+        }
+    }
+
+    fn failed_job(id: JobId, failures: usize) -> tasks::Task {
+        let failed = (0..failures).map(|i| crate::filesystem::ops::transfer::Failure {
+            path: format!("/s/{id}-{i}.txt").into(),
+            error: crate::filesystem::ops::OpError::AlreadyExists,
+        });
+        tasks::Task {
+            id,
+            kind: tasks::TaskKind::Copy,
+            count: failures,
+            dest: Some(format!("/대상/{}", "긴 폴더 이름/".repeat(20)).into()),
+            stamp: None,
+            started: true,
+            progress: Default::default(),
+            ask: None,
+            cancelling: false,
+            report: Some(crate::filesystem::ops::transfer::Report {
+                failed: failed.collect(),
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// Wherever the list is scrolled, the job at the top shows its title
+    /// row, nothing is drawn under a title row, and its button works.
+    /// Windows E2E Q3: `닫기` scrolled away with a long list.
+    #[test]
+    fn job_title_stays_while_its_failures_scroll() {
+        let pal = Palette::of(false);
+        let ctx = styled();
+        let mut tasks = Tasks::default();
+        tasks.add(failed_job(1, 30));
+        tasks.add(failed_job(2, 30));
+        let screen = egui::vec2(460.0, 260.0);
+        let mut actions = Vec::new();
+        let mut run = |events| {
+            actions.clear();
+            let shown = texts(&ctx, screen, events, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    actions.extend(job_list(ui, &tasks, &pal));
+                });
+            });
+            (shown, actions.clone())
+        };
+        let click = |at: egui::Pos2, pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let middle = egui::pos2(200.0, 130.0);
+        run(vec![egui::Event::PointerMoved(middle)]);
+        let mut dismissed = Vec::new();
+        for _ in 0..120 {
+            run(vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -15.0),
+                modifiers: Modifiers::NONE,
+            }]);
+            let (shown, _) = run(Vec::new());
+            let close: Vec<_> = shown.iter().filter(|(t, ..)| t == "닫기").collect();
+            assert!(!close.is_empty(), "no button: {shown:?}");
+            for (_, button, _) in &close {
+                for (text, rect, _) in shown.iter().filter(|(t, ..)| t.contains(" — ")) {
+                    let apart = rect.top() >= button.bottom() || rect.bottom() <= button.top();
+                    assert!(apart, "{text} under a title row: {rect:?} {button:?}");
+                }
+            }
+            // Between two jobs the first title is being pushed out.
+            let Some((_, button, _)) = close.iter().find(|(.., whole)| *whole) else {
+                continue;
+            };
+            let at = button.center();
+            run(vec![egui::Event::PointerMoved(at), click(at, true)]);
+            let (_, done) = run(vec![click(at, false)]);
+            assert_eq!(done.len(), 1, "{done:?}");
+            if dismissed.last() != done.first() {
+                dismissed.extend(done);
+            }
+            run(vec![egui::Event::PointerMoved(middle)]);
+        }
+        assert_eq!(
+            dismissed,
+            [PanelAction::Dismiss(1), PanelAction::Dismiss(2)],
+            "scrolled through both jobs"
+        );
+    }
 
     #[test]
     fn new_folder_starts_from_the_folder_under_the_cursor() {

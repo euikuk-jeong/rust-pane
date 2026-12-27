@@ -193,7 +193,7 @@ pub fn ui(ctx: &egui::Context, p: &mut Properties, pal: &Palette, base: u64) -> 
     let enter = !first && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
     let mut close = enter;
     let modal = egui::Modal::new(Id::new("properties")).show(ctx, |ui| {
-        ui.set_width(460.0);
+        buttons::dialog_width(ui, 460.0);
         ui.heading("속성");
         ui.add_space(6.0);
         egui::Grid::new("properties-grid")
