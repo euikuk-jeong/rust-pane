@@ -74,7 +74,7 @@ use crate::filesystem::path_input::{self, Resolved};
 use crate::filesystem::sort::SortOrder;
 use crate::filesystem::{self, format, listing, name};
 use crate::platform;
-use crate::platform::file_clipboard;
+use crate::platform::file_clipboard::{self, Pathless};
 use crate::platform::shell::{self, Picked, ShellTarget};
 use clipboard::FileClip;
 use command_line::{CommandEvent, CommandLine};
@@ -2372,8 +2372,38 @@ impl RustPaneApp {
         }
     }
 
+    /// Nothing with a path to paste (Windows): files on a camera or phone
+    /// are copied, anything else gets a word why not.
+    fn paste_pathless(&mut self) {
+        if !file_clipboard::CAN {
+            return;
+        }
+        let found = file_clipboard::take_pathless();
+        let text = clipboard::pathless_text(&found);
+        if let Pathless::Items { items, .. } = found {
+            if self.refuse_into_results(self.active) {
+                return;
+            }
+            let dest = self.panes[self.active].tab().path.clone();
+            let count = items.len();
+            let spec = JobSpec::Receive {
+                items,
+                dest: dest.clone(),
+                policy: Policy::Ask,
+            };
+            self.submit_job(spec, TaskKind::Copy, count, Some(dest), None);
+        }
+        if let Some((text, error)) = text {
+            self.notice = Some(Notice {
+                text: text.into(),
+                error,
+            });
+        }
+    }
+
     fn paste(&mut self) {
         let Some(clip) = self.clip_to_paste() else {
+            self.paste_pathless();
             return;
         };
         if self.refuse_into_results(self.active) {
@@ -2603,7 +2633,7 @@ impl RustPaneApp {
     ) {
         self.recent_popup = None;
         self.drop_replaced_clip();
-        let can_paste = self.clipboard.is_some() || file_clipboard::has_files();
+        let can_paste = self.clipboard.is_some() || file_clipboard::can_paste();
         let tab = self.panes[p].tab_mut();
         // From the keyboard the menu acts like the shortcuts: on the
         // selection, else the cursor entry (review finding: it took the
@@ -2683,7 +2713,7 @@ impl RustPaneApp {
                     tab.view,
                     self.show_hidden,
                     tab.sort,
-                    self.clipboard.is_some() || file_clipboard::has_files(),
+                    self.clipboard.is_some() || file_clipboard::can_paste(),
                 );
                 (
                     ShellTarget::Background(tab.path.clone()),

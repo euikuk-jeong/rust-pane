@@ -63,7 +63,7 @@ pub struct FileInfo {
 }
 
 impl FileInfo {
-    fn of(meta: &Metadata) -> Self {
+    pub(super) fn of(meta: &Metadata) -> Self {
         Self {
             size: meta.is_file().then_some(meta.len()),
             modified: meta.modified().ok(),
@@ -196,18 +196,20 @@ const CHUNK: usize = 1 << 20;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Cancel requested: unwind to the top and stop.
-struct Stop;
+pub(super) struct Stop;
 
-struct Run<'a, O: Observer> {
+/// One running job. [`receive`](super::receive) uses it too, for the
+/// parts that do not read the source from the disk.
+pub(super) struct Run<'a, O: Observer> {
     kind: Kind,
     policy: Policy,
-    obs: &'a mut O,
+    pub(super) obs: &'a mut O,
     /// False only in tests, to force the cross-volume path of move.
     try_rename: bool,
-    progress: Progress,
-    report: Report,
+    pub(super) progress: Progress,
+    pub(super) report: Report,
     /// The current top-level item had no skip and no failure so far.
-    clean: bool,
+    pub(super) clean: bool,
     buf: Vec<u8>,
     /// Each top-level item is copied into its own folder under a
     /// [`copy_name`] ([`duplicate`]).
@@ -218,7 +220,7 @@ struct Run<'a, O: Observer> {
 }
 
 impl<'a, O: Observer> Run<'a, O> {
-    fn new(kind: Kind, policy: Policy, obs: &'a mut O, try_rename: bool) -> Self {
+    pub(super) fn new(kind: Kind, policy: Policy, obs: &'a mut O, try_rename: bool) -> Self {
         Self {
             kind,
             policy,
@@ -233,17 +235,20 @@ impl<'a, O: Observer> Run<'a, O> {
         }
     }
 
+    /// Whether `dest` is a folder; if not, that is reported.
+    pub(super) fn dest_is_dir(&mut self, dest: &Path) -> bool {
+        let error = match fs::metadata(dest) {
+            Ok(m) if m.is_dir() => return true,
+            Ok(_) => io::Error::from(io::ErrorKind::NotADirectory),
+            Err(e) => e,
+        };
+        self.fail(dest, error.into());
+        false
+    }
+
     fn execute(mut self, sources: &[PathBuf], dest: &Path) -> Report {
-        match fs::metadata(dest) {
-            Ok(m) if m.is_dir() => {}
-            Ok(_) => {
-                self.fail(dest, io::Error::from(io::ErrorKind::NotADirectory).into());
-                return self.report;
-            }
-            Err(e) => {
-                self.fail(dest, e.into());
-                return self.report;
-            }
+        if !self.dest_is_dir(dest) {
+            return self.report;
         }
         let Ok(sizes) = self.scan_all(sources) else {
             self.report.cancelled = true;
@@ -372,31 +377,49 @@ impl<'a, O: Observer> Run<'a, O> {
                 source_info: FileInfo::of(&meta),
                 target_info: FileInfo::of(&dst_meta),
             };
-            match self.resolve(&conflict) {
-                Choice::Cancel => return Err(Stop),
-                Choice::Skip => {
-                    self.skip(src);
-                    return Ok(None);
-                }
-                Choice::Overwrite if !conflict.can_overwrite() => {
-                    self.fail(src, OpError::KindMismatch);
-                    return Ok(None);
-                }
-                Choice::Overwrite => overwrite = true,
-                Choice::Rename => {
-                    let parent = dst.parent().unwrap_or(Path::new(""));
-                    let name = dst.file_name().unwrap_or_default().to_os_string();
-                    match unique_name(parent, &name, meta.is_dir()) {
-                        Ok(free) => dst = parent.join(free),
-                        Err(e) => {
-                            self.fail(src, e.into());
-                            return Ok(None);
-                        }
+            match self.clash(&conflict, &mut dst)? {
+                Some(o) => overwrite = o,
+                None => return Ok(None),
+            }
+        }
+        self.place(src, &dst, &meta, overwrite, by_copy)
+    }
+
+    /// Settles `conflict`: whether to replace the target, with `dst` made
+    /// a free name when both are kept. `None`: leave this item, which is
+    /// reported.
+    pub(super) fn clash(
+        &mut self,
+        conflict: &Conflict,
+        dst: &mut PathBuf,
+    ) -> Result<Option<bool>, Stop> {
+        let src = &conflict.source;
+        match self.resolve(conflict) {
+            Choice::Cancel => Err(Stop),
+            Choice::Skip => {
+                self.skip(src);
+                Ok(None)
+            }
+            Choice::Overwrite if !conflict.can_overwrite() => {
+                self.fail(src, OpError::KindMismatch);
+                Ok(None)
+            }
+            Choice::Overwrite => Ok(Some(true)),
+            Choice::Rename => {
+                let parent = dst.parent().unwrap_or(Path::new("")).to_path_buf();
+                let name = dst.file_name().unwrap_or_default().to_os_string();
+                match unique_name(&parent, &name, conflict.source_is_dir) {
+                    Ok(free) => {
+                        *dst = parent.join(free);
+                        Ok(Some(false))
+                    }
+                    Err(e) => {
+                        self.fail(src, e.into());
+                        Ok(None)
                     }
                 }
             }
         }
-        self.place(src, &dst, &meta, overwrite, by_copy)
     }
 
     fn resolve(&mut self, conflict: &Conflict) -> Choice {
@@ -571,8 +594,39 @@ impl<'a, O: Observer> Run<'a, O> {
         meta: &Metadata,
         overwrite: bool,
     ) -> Result<bool, Stop> {
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut options = OpenOptions::new();
+        #[cfg(unix)]
+        {
+            // Born with the source's mode, so a private file is never
+            // readable by others mid-copy. Our handle stays writable.
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            options.mode(meta.permissions().mode() & 0o777);
+        }
+        let input = File::open(src);
+        let modified = meta.modified().ok();
+        let copied = self.write_file(src, dst, overwrite, input, options, modified)?;
+        if copied {
+            // After the rename: a read-only copy could not be renamed over on Windows.
+            let _ = fs::set_permissions(dst, meta.permissions());
+        }
+        Ok(copied)
+    }
+
+    /// Writes what `input` gives to `dst`, by way of a `.part` file made
+    /// with `options`. `src` is only named in the report. Returns whether
+    /// the file is now at `dst`.
+    pub(super) fn write_file(
+        &mut self,
+        src: &Path,
+        dst: &Path,
+        overwrite: bool,
+        input: io::Result<impl Read>,
+        options: OpenOptions,
+        modified: Option<SystemTime>,
+    ) -> Result<bool, Stop> {
         let tmp = temp_path(dst);
-        let written = self.write_copy(src, &tmp, meta);
+        let written = self.write_copy(input, &tmp, options, modified);
         let result = match written {
             Ok(()) if !overwrite && fs::symlink_metadata(dst).is_ok() => {
                 // Appeared while we copied: do not replace what we never asked about.
@@ -590,24 +644,19 @@ impl<'a, O: Observer> Run<'a, O> {
             self.fail(src, e.into());
             return Ok(false);
         }
-        // After the rename: a read-only copy could not be renamed over on Windows.
-        let _ = fs::set_permissions(dst, meta.permissions());
         Ok(true)
     }
 
-    /// Copies the bytes of `src` into new file `tmp`.
-    fn write_copy(&mut self, src: &Path, tmp: &Path, meta: &Metadata) -> Result<(), CopyErr> {
-        let mut input = File::open(src)?;
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            // Born with the source's mode, so a private file is never
-            // readable by others mid-copy. Our handle stays writable.
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            options.mode(meta.permissions().mode() & 0o777);
-        }
-        let mut output = options.open(tmp)?;
+    /// Copies the bytes of `input` into new file `tmp`.
+    fn write_copy(
+        &mut self,
+        input: io::Result<impl Read>,
+        tmp: &Path,
+        mut options: OpenOptions,
+        modified: Option<SystemTime>,
+    ) -> Result<(), CopyErr> {
+        let mut input = input?;
+        let mut output = options.write(true).create_new(true).open(tmp)?;
         if self.buf.is_empty() {
             self.buf = vec![0; CHUNK];
         }
@@ -625,14 +674,14 @@ impl<'a, O: Observer> Run<'a, O> {
             self.progress.done_bytes += n as u64;
             self.obs.progress(&self.progress);
         }
-        if let Ok(modified) = meta.modified() {
+        if let Some(modified) = modified {
             // Best effort: some file systems (FAT on network shares) refuse.
             let _ = output.set_modified(modified);
         }
         Ok(())
     }
 
-    fn item_done(&mut self) {
+    pub(super) fn item_done(&mut self) {
         self.progress.done_items += 1;
         self.obs.progress(&self.progress);
     }
@@ -643,7 +692,7 @@ impl<'a, O: Observer> Run<'a, O> {
         self.item_done();
     }
 
-    fn fail(&mut self, path: &Path, error: OpError) {
+    pub(super) fn fail(&mut self, path: &Path, error: OpError) {
         self.clean = false;
         self.report.failed.push(Failure {
             path: path.to_path_buf(),
