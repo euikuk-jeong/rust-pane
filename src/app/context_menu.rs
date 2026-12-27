@@ -110,7 +110,6 @@ impl Command {
             Command::MultiRename => "Ctrl+M",
             Command::Trash => "F8",
             Command::DeleteForever => "Shift+F8",
-            Command::CopyNames => "{C}+Shift+C",
             Command::CopyPaths => "{C}+{A}+C",
             Command::FolderSize => "{A}+Shift+Enter",
             Command::Properties | Command::FolderProperties if is_mac => "{C}+I",
@@ -124,7 +123,7 @@ impl Command {
             Command::View(ViewMode::Details) => "{C}+1",
             Command::View(ViewMode::List) => "{C}+2",
             Command::View(ViewMode::Thumbnails) => "{C}+3",
-            Command::CopyFolderPath | Command::RevealInFinder => "",
+            Command::CopyNames | Command::CopyFolderPath | Command::RevealInFinder => "",
             Command::OpenWith => "▸",
             Command::ShellMenu => "Shift+우클릭",
         };
@@ -1108,5 +1107,6 @@ mod tests {
         assert_eq!(Properties.shortcut(false), "Alt+Enter");
         assert_eq!(Properties.shortcut(true), "Cmd+I");
         assert_eq!(CopyPaths.shortcut(true), "Cmd+Option+C");
+        assert_eq!(CopyNames.shortcut(false), "");
     }
 }

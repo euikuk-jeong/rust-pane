@@ -1,5 +1,5 @@
 //! The app's file clipboard (`Cmd/Ctrl+C`, `X`, `V`) and the text copies
-//! of names and paths (`Cmd/Ctrl+Shift+C`, `Cmd/Ctrl+Alt+C`). On Windows
+//! of names (menu only) and paths (`Cmd/Ctrl+Alt+C`). On Windows
 //! the files also go to the OS clipboard, for Explorer, and files copied
 //! in Explorer can be pasted ([`crate::platform::file_clipboard`]).
 
@@ -19,8 +19,11 @@ pub struct FileClip {
     pub names: Vec<OsString>,
     set: HashSet<OsString>,
     /// The OS clipboard's sequence number once these files were put
-    /// there (or found there): something newer replaces them.
+    /// there (or found there, or could not be put there): something newer
+    /// replaces them.
     pub system_seq: Option<u32>,
+    /// The OS clipboard holds these files, so Explorer can paste them.
+    pub shared: bool,
     /// Taken from the OS clipboard (copied or cut in another program).
     pub from_system: bool,
 }
@@ -34,18 +37,22 @@ impl FileClip {
             names,
             set,
             system_seq: None,
+            shared: false,
             from_system: false,
         }
     }
 
     /// Files from the OS clipboard: their deepest common folder and the
-    /// paths below it (as items of a search result list). `None` without
-    /// paths or a common folder (different drives).
+    /// paths below it (as items of a search result list). Without a common
+    /// folder (different drives) `parent` is empty and the names are the
+    /// full paths. `None` without paths, or with a drive itself.
     pub fn from_paths(kind: Kind, paths: &[PathBuf]) -> Option<Self> {
-        let first = paths.first()?;
-        let mut parent = first.parent()?.to_path_buf();
+        if paths.iter().any(|p| p.parent().is_none()) {
+            return None;
+        }
+        let mut parent = paths.first()?.parent()?.to_path_buf();
         while !paths.iter().all(|p| p.starts_with(&parent) && p != &parent) {
-            parent = parent.parent()?.to_path_buf();
+            parent = parent.parent().unwrap_or(Path::new("")).to_path_buf();
         }
         let names = paths
             .iter()
@@ -57,6 +64,7 @@ impl FileClip {
             .ok()?;
         let mut clip = Self::new(kind, parent, names);
         clip.from_system = true;
+        clip.shared = true;
         Some(clip)
     }
 
@@ -89,8 +97,23 @@ impl FileClip {
             Kind::Move => "잘라내기",
         };
         let key = if is_mac { "Cmd+V" } else { "Ctrl+V" };
+        let place = if self.shared {
+            "붙여넣을 폴더나 탐색기에서"
+        } else {
+            "붙여넣을 폴더에서"
+        };
+        format!("{verb} {}개 항목 — {place} {key}", self.names.len())
+    }
+
+    /// Said when the OS clipboard did not take the files: Explorer would
+    /// paste what it held before.
+    pub fn not_shared_text(&self) -> String {
+        let verb = match self.kind {
+            Kind::Copy => "복사",
+            Kind::Move => "잘라내기",
+        };
         format!(
-            "{verb} {}개 항목 — 붙여넣을 폴더에서 {key}",
+            "{verb} {}개 항목: 다른 프로그램이 클립보드를 쓰고 있어 탐색기에는 붙여넣을 수 없습니다. 다시 시도하세요",
             self.names.len()
         )
     }
@@ -150,6 +173,36 @@ mod tests {
         assert_eq!(clip.parent, PathBuf::from("/w"));
         assert!(FileClip::from_paths(Kind::Copy, &[]).is_none());
         assert!(FileClip::from_paths(Kind::Copy, &["/".into()]).is_none());
+        assert!(FileClip::from_paths(Kind::Copy, &["/w/a".into(), "/".into()]).is_none());
+    }
+
+    /// Search results in Explorer may lie on several drives.
+    #[test]
+    fn from_os_clipboard_paths_without_a_common_folder() {
+        #[cfg(windows)]
+        let paths: [PathBuf; 2] = [r"C:\a\x.txt".into(), r"D:\y.txt".into()];
+        #[cfg(not(windows))]
+        let paths: [PathBuf; 2] = ["c/a/x.txt".into(), "d/y.txt".into()];
+        let clip = FileClip::from_paths(Kind::Move, &paths).unwrap();
+        assert_eq!(clip.sources(), paths);
+        assert!(!clip.all_in(paths[0].parent().unwrap()));
+        assert!(clip.paste_problem(paths[1].parent().unwrap()).is_none());
+        assert!(clip.cut_names_in(paths[0].parent().unwrap()).is_none());
+    }
+
+    #[test]
+    fn hint_names_explorer_only_when_it_can_paste() {
+        let mut clip = FileClip::new(Kind::Move, "/a".into(), names(&["x", "y"]));
+        assert_eq!(
+            clip.hint(false),
+            "잘라내기 2개 항목 — 붙여넣을 폴더에서 Ctrl+V"
+        );
+        assert!(clip.not_shared_text().starts_with("잘라내기 2개 항목: "));
+        clip.shared = true;
+        assert_eq!(
+            clip.hint(false),
+            "잘라내기 2개 항목 — 붙여넣을 폴더나 탐색기에서 Ctrl+V"
+        );
     }
 
     #[test]

@@ -78,7 +78,8 @@ pub enum Action {
     ClipCut,
     /// `Cmd/Ctrl+V`: copy or move them into this pane's folder.
     ClipPaste,
-    /// `Cmd/Ctrl+Shift+C`: names as text.
+    /// Names as text: the right-click menu only (`Cmd/Ctrl+Shift+C` until
+    /// 0.7.3, too easily taken for copying the files).
     CopyNames,
     /// `Cmd/Ctrl+Alt+C`: full paths as text.
     CopyPaths,
@@ -126,7 +127,6 @@ pub fn clip_action(clip: Clip, m: Modifiers, is_windows: bool) -> Option<Action>
     let shift = only(m, false, true, false);
     match clip {
         Clip::Copy if cmd => Some(Action::ClipCopy),
-        Clip::Copy if only(m, true, true, false) => Some(Action::CopyNames),
         Clip::Copy if only(m, true, false, true) => Some(Action::CopyPaths),
         Clip::Cut if cmd => Some(Action::ClipCut),
         // Windows `Shift+Delete` arrives as cut.
@@ -716,10 +716,7 @@ mod tests {
         for mac in [false, true] {
             let c = cmd(mac);
             assert_eq!(clip_action(Clip::Copy, c, !mac), Some(Action::ClipCopy));
-            assert_eq!(
-                clip_action(Clip::Copy, c | SHIFT, !mac),
-                Some(Action::CopyNames)
-            );
+            assert_eq!(clip_action(Clip::Copy, c | SHIFT, !mac), None);
             assert_eq!(
                 clip_action(Clip::Copy, c | ALT, !mac),
                 Some(Action::CopyPaths)

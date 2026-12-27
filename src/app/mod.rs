@@ -1240,12 +1240,15 @@ impl RustPaneApp {
             JobResult::MultiRenamed(run) => self.multi_renamed(ctx, run),
             JobResult::RenameUndone(undone) => self.rename_undone(ctx, undone),
             JobResult::CutChecked { seq, gone } => {
-                let ours = self.clipboard.as_ref().and_then(|c| c.system_seq) == Some(seq);
+                let clip = self.clipboard.as_ref();
+                let ours = clip.and_then(|c| c.system_seq) == Some(seq);
+                let shared = clip.is_some_and(|c| c.shared);
                 if gone && ours {
                     // Moved elsewhere: nothing left to paste, here or in
                     // Explorer; the lists drop them.
                     self.forget_clip();
-                    if let (true, Some(hwnd)) = (file_clipboard::sequence() == seq, self.hwnd) {
+                    let there = shared && file_clipboard::sequence() == seq;
+                    if let (true, Some(hwnd)) = (there, self.hwnd) {
                         file_clipboard::clear(hwnd);
                     }
                     for p in 0..2 {
@@ -2209,19 +2212,31 @@ impl RustPaneApp {
                 };
                 let mut clip = FileClip::new(kind, tab.path.clone(), names);
                 // Also for Explorer's paste (Windows). If that fails the
-                // app's own paste still works.
+                // app's own paste still works, until something newer comes
+                // to the OS clipboard.
+                let mut failed = false;
                 if let (true, Some(hwnd)) = (file_clipboard::CAN, self.hwnd) {
                     let cut = kind == Kind::Move;
-                    clip.system_seq = file_clipboard::put(hwnd, &clip.sources(), cut).ok();
+                    let put = file_clipboard::put(hwnd, &clip.sources(), cut);
+                    clip.shared = put.is_ok();
+                    failed = put.is_err();
+                    clip.system_seq = Some(put.unwrap_or_else(|_| file_clipboard::sequence()));
                 }
                 // A cut's hint is not a notice: the status bar shows it
                 // while the cut files wait (`status_message`), so it goes
                 // when they do, however that happens (E2E sysclip retest
                 // 2: a notice outlived a cut that Explorer pasted).
-                self.notice = (kind == Kind::Copy).then(|| Notice {
-                    text: clip.hint(IS_MAC),
-                    error: false,
-                });
+                self.notice = if failed {
+                    Some(Notice {
+                        text: clip.not_shared_text(),
+                        error: true,
+                    })
+                } else {
+                    (kind == Kind::Copy).then(|| Notice {
+                        text: clip.hint(IS_MAC),
+                        error: false,
+                    })
+                };
                 self.clipboard = Some(clip);
             }
             Action::ClipPaste => self.paste(),
@@ -2290,7 +2305,8 @@ impl RustPaneApp {
         }
         let seq = file_clipboard::sequence();
         if let Some(c) = &self.clipboard {
-            // Ours is still there, or never went there (put failed).
+            // Ours is still there, or nothing newer came since it could
+            // not be put there.
             if c.system_seq.is_none_or(|s| s == seq) {
                 return Some(c.clone());
             }
@@ -2402,7 +2418,7 @@ impl RustPaneApp {
         if clip.kind == Kind::Move {
             self.forget_clip();
             // As Explorer after a cut is pasted: nothing left to paste.
-            if let (true, Some(hwnd)) = (clip.system_seq.is_some(), self.hwnd) {
+            if let (true, Some(hwnd)) = (clip.shared, self.hwnd) {
                 file_clipboard::clear(hwnd);
             }
         }

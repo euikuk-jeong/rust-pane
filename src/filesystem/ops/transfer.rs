@@ -1428,6 +1428,26 @@ mod tests {
         assert_eq!(tree(&f.dst), ["d/", "d/open"]);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn file_open_elsewhere_is_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = fixture();
+        write(&f.src.join("a"), "a");
+        let mut open = fs::OpenOptions::new();
+        let held = open.read(true).share_mode(0).open(f.src.join("a")).unwrap();
+        let r = run(Kind::Copy, &f, &["a"], Policy::Ask, &mut Script::default());
+        drop(held);
+        assert!(matches!(
+            r.failed[0].error,
+            OpError::Io {
+                kind: io::ErrorKind::ResourceBusy,
+                ..
+            }
+        ));
+        assert!(tree(&f.dst).is_empty());
+    }
+
     #[cfg(unix)]
     #[test]
     fn read_only_destination_fails_cleanly() {

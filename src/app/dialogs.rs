@@ -1070,15 +1070,16 @@ const MAX_FAILURES_SHOWN: usize = 50;
 
 /// The jobs window's content ([`super::jobs_window`]): one block per job,
 /// scrolling in the window. A job's title row, with its buttons, stays at
-/// the top while the job's failures scroll under it.
-pub fn job_list(ui: &mut egui::Ui, tasks: &Tasks, pal: &Palette) -> Vec<PanelAction> {
+/// the top while the job's failures scroll under it. Also returns the
+/// height all of it takes unscrolled.
+pub fn job_list(ui: &mut egui::Ui, tasks: &Tasks, pal: &Palette) -> (Vec<PanelAction>, f32) {
     let mut actions = Vec::new();
     let top = ui.available_rect_before_wrap().top();
     let spacing = ui.spacing();
     let head_height = (ui.text_style_height(&egui::TextStyle::Button)
         + 2.0 * spacing.button_padding.y)
         .max(spacing.interact_size.y);
-    egui::ScrollArea::vertical()
+    let shown = egui::ScrollArea::vertical()
         .auto_shrink([false, true])
         .show(ui, |ui| {
             for (i, task) in tasks.list.iter().enumerate() {
@@ -1106,7 +1107,7 @@ pub fn job_list(ui: &mut egui::Ui, tasks: &Tasks, pal: &Palette) -> Vec<PanelAct
                 job_title(&mut ui.new_child(head), task, pal, &mut actions);
             }
         });
-    actions
+    (actions, shown.content_size.y)
 }
 
 /// Buttons at the right, the title in the room they leave.
@@ -1130,6 +1131,9 @@ fn job_title(ui: &mut egui::Ui, task: &tasks::Task, pal: &Palette, actions: &mut
     });
 }
 
+/// Height of a job's progress bar: just enough for its small text.
+const BAR_HEIGHT: f32 = 16.0;
+
 /// Progress, or what failed.
 fn job_body(ui: &mut egui::Ui, task: &tasks::Task, pal: &Palette) {
     match &task.report {
@@ -1145,7 +1149,9 @@ fn job_body(ui: &mut egui::Ui, task: &tasks::Task, pal: &Palette) {
                 p.current.file_name().map(name::display).unwrap_or_default()
             };
             let pct = task.fraction() * 100.0;
-            ui.add(egui::ProgressBar::new(task.fraction()).text(format!("{pct:.0}%  {text}")));
+            let text = RichText::new(format!("{pct:.0}%  {text}")).small();
+            let bar = egui::ProgressBar::new(task.fraction()).desired_height(BAR_HEIGHT);
+            ui.add(bar.text(text));
         }
         Some(report) => {
             ui.label(RichText::new(format!("실패 {}개", report.failed.len())).color(pal.error_fg));
@@ -1315,7 +1321,7 @@ mod tests {
             actions.clear();
             let shown = texts(&ctx, screen, events, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    actions.extend(job_list(ui, &tasks, &pal));
+                    actions.extend(job_list(ui, &tasks, &pal).0);
                 });
             });
             (shown, actions.clone())
