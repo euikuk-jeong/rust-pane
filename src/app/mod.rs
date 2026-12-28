@@ -348,6 +348,9 @@ impl RustPaneApp {
         };
 
         let s = startup.settings;
+        if s.window.is_some_and(|w| w.maximized) {
+            start_zoomed(cc);
+        }
         ctx.set_theme(theme_preference(s.theme));
         ctx.set_zoom_factor(s.zoom);
         let home = home_dir();
@@ -4230,24 +4233,46 @@ fn window_handle(frame: &eframe::Frame) -> Option<isize> {
     }
 }
 
+/// The main window's `NSView`, from eframe.
+#[cfg(target_os = "macos")]
+fn main_view(
+    window: &impl raw_window_handle::HasWindowHandle,
+) -> Option<std::ptr::NonNull<std::ffi::c_void>> {
+    match window.window_handle().ok()?.as_raw() {
+        raw_window_handle::RawWindowHandle::AppKit(h) => Some(h.ns_view),
+        _ => None,
+    }
+}
+
 /// Whether the main window is zoomed, asked of the OS (macOS only: `None`
 /// elsewhere, where egui keeps its `maximized` up to date).
 fn window_zoomed(frame: &eframe::Frame) -> Option<bool> {
     #[cfg(target_os = "macos")]
     {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        match frame.window_handle().ok()?.as_raw() {
-            // SAFETY: eframe's view of the main window, alive as long as
-            // `frame`; `update` runs on the main thread.
-            RawWindowHandle::AppKit(h) => unsafe { platform::is_window_zoomed(h.ns_view) },
-            _ => None,
-        }
+        // SAFETY: eframe's view of the main window, alive as long as
+        // `frame`; `update` runs on the main thread.
+        main_view(frame).and_then(|v| unsafe { platform::is_window_zoomed(v) })
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = frame;
         None
     }
+}
+
+/// macOS: starts zoomed. Not left to winit, which zooms the window while
+/// it makes it: a title bar's height too high, moved to its place only
+/// later. The window then went back to the wrong place (E2E PR #98).
+/// eframe calls this with the window at its place and still hidden.
+fn start_zoomed(cc: &eframe::CreationContext<'_>) {
+    #[cfg(target_os = "macos")]
+    if let Some(view) = main_view(cc) {
+        // SAFETY: eframe's view of the main window, alive as long as `cc`;
+        // eframe makes the app on the main thread.
+        unsafe { platform::zoom_window(view) };
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = cc;
 }
 
 impl eframe::App for RustPaneApp {

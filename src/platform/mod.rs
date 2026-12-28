@@ -46,6 +46,20 @@ pub unsafe fn is_window_zoomed(ns_view: std::ptr::NonNull<std::ffi::c_void>) -> 
     Some(view.window()?.isZoomed())
 }
 
+/// Zooms the window of `ns_view` if it is not: its place now is the one it
+/// returns to.
+///
+/// # Safety
+/// As [`is_window_zoomed`].
+#[cfg(target_os = "macos")]
+pub unsafe fn zoom_window(ns_view: std::ptr::NonNull<std::ffi::c_void>) {
+    // SAFETY: a live `NSView` on its own thread, says the caller.
+    let view = unsafe { ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
+    if let Some(window) = view.window().filter(|w| !w.isZoomed()) {
+        window.zoom(None);
+    }
+}
+
 /// Size unit base the OS file manager uses: Finder 1000, Explorer 1024.
 pub const SIZE_UNIT_BASE: u64 = if cfg!(target_os = "macos") {
     1000

@@ -21,7 +21,9 @@ fn main() -> eframe::Result {
         .with_title(app::window_title())
         .with_inner_size([geometry.width, geometry.height])
         .with_min_inner_size([800.0, 500.0])
-        .with_maximized(geometry.maximized);
+        // macOS: the app does it, once the window is at its place
+        // (`RustPaneApp::new`).
+        .with_maximized(geometry.maximized && !cfg!(target_os = "macos"));
     if let (Some(x), Some(y)) = (geometry.x, geometry.y) {
         viewport = viewport.with_position([x, y]);
     }
