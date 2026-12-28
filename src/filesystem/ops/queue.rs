@@ -134,20 +134,30 @@ pub const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 /// How often a job waiting for an answer looks at its cancel flag.
 const ANSWER_POLL: Duration = Duration::from_millis(100);
 
+/// Shared by the queue and its worker, one per job.
+#[derive(Default)]
+struct Flags {
+    cancel: AtomicBool,
+    /// Set by whoever deals with the job first: the worker that runs it,
+    /// or the cancel of a job still waiting. The other leaves it alone.
+    taken: AtomicBool,
+}
+
 struct Work {
     id: JobId,
     spec: JobSpec,
-    cancel: Arc<AtomicBool>,
+    flags: Arc<Flags>,
 }
 
 pub struct Queue {
     jobs: Option<Sender<Work>>,
     events: Receiver<Event>,
     answers: Sender<(u64, Answer)>,
-    /// Cancel flags of jobs not yet finished.
-    flags: HashMap<JobId, Arc<AtomicBool>>,
+    /// Flags of jobs not yet finished.
+    flags: HashMap<JobId, Arc<Flags>>,
     next_id: JobId,
-    /// `Finished` events made up for jobs the worker can no longer report.
+    /// `Finished` events made up for jobs the worker does not report: lost
+    /// with it, or cancelled before their turn.
     lost: Vec<Event>,
     worker: Option<JoinHandle<()>>,
 }
@@ -155,6 +165,13 @@ pub struct Queue {
 /// How long closing the app waits for the running job to stop and clean
 /// up its `.part` file. A hung network drive must not keep the app open.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+
+fn cancelled_report() -> Report {
+    Report {
+        cancelled: true,
+        ..Report::default()
+    }
+}
 
 fn lost_report() -> Report {
     Report {
@@ -192,17 +209,17 @@ impl Queue {
     pub fn submit(&mut self, spec: JobSpec) -> JobId {
         let id = self.next_id;
         self.next_id += 1;
-        let cancel = Arc::new(AtomicBool::new(false));
+        let flags = Arc::new(Flags::default());
         let sent = self.jobs.as_ref().is_some_and(|jobs| {
             jobs.send(Work {
                 id,
                 spec,
-                cancel: cancel.clone(),
+                flags: flags.clone(),
             })
             .is_ok()
         });
         if sent {
-            self.flags.insert(id, cancel);
+            self.flags.insert(id, flags);
         } else {
             // Worker gone: the job never runs, but it still finishes.
             self.lost.push(Event::Finished(id, lost_report()));
@@ -210,11 +227,17 @@ impl Queue {
         id
     }
 
-    /// Stops a running job at the next file or chunk, or drops a waiting
-    /// one. Its [`Event::Finished`] still comes.
+    /// Stops a running job at the next file or chunk; its
+    /// [`Event::Finished`] comes then. A waiting job ends at once: the job
+    /// before it may wait for an answer for long (E2E v0.7.5 J5).
     pub fn cancel(&mut self, id: JobId) {
-        if let Some(flag) = self.flags.get(&id) {
-            flag.store(true, Ordering::Relaxed);
+        let Some(flags) = self.flags.get(&id) else {
+            return;
+        };
+        flags.cancel.store(true, Ordering::Relaxed);
+        if !flags.taken.swap(true, Ordering::Relaxed) {
+            self.flags.remove(&id);
+            self.lost.push(Event::Finished(id, cancelled_report()));
         }
     }
 
@@ -253,8 +276,8 @@ impl Drop for Queue {
     /// App closing: cancel everything and give the running job up to
     /// [`SHUTDOWN_WAIT`] to stop and remove its `.part` file.
     fn drop(&mut self) {
-        for flag in self.flags.values() {
-            flag.store(true, Ordering::Relaxed);
+        for flags in self.flags.values() {
+            flags.cancel.store(true, Ordering::Relaxed);
         }
         self.jobs = None;
         let Some(handle) = self.worker.take() else {
@@ -283,18 +306,19 @@ fn worker(
     };
     let mut next_ask = 1;
     for work in jobs {
-        if work.cancel.load(Ordering::Relaxed) {
-            let report = Report {
-                cancelled: true,
-                ..Report::default()
-            };
-            send(Event::Finished(work.id, report));
+        if work.flags.taken.swap(true, Ordering::Relaxed) {
+            // Cancelled while it waited: already reported.
+            continue;
+        }
+        // The app is closing.
+        if work.flags.cancel.load(Ordering::Relaxed) {
+            send(Event::Finished(work.id, cancelled_report()));
             continue;
         }
         send(Event::Started(work.id));
         let mut obs = QueueObserver {
             id: work.id,
-            cancel: &work.cancel,
+            cancel: &work.flags.cancel,
             send: &send,
             answers: &answers,
             next_ask: &mut next_ask,
@@ -612,10 +636,23 @@ mod tests {
         let second = q.submit(copy_spec(&dir, &["later"], Policy::Ask));
         assert_eq!(next_main(&mut q), Event::Started(first));
         assert!(matches!(next_main(&mut q), Event::Conflict { .. }));
+        // The waiting job ends while the first one still asks (macOS E2E
+        // v0.7.5 J5: it stayed until the question was answered).
         q.cancel(second);
+        assert!(matches!(next_main(&mut q), Event::Finished(id, r) if id == second && r.cancelled));
+        assert!(!q.is_idle());
+        // Reported once.
+        q.cancel(second);
+        assert_eq!(q.try_recv(), None);
         q.cancel(first);
         assert!(matches!(next_main(&mut q), Event::Finished(id, r) if id == first && r.cancelled));
-        assert!(matches!(next_main(&mut q), Event::Finished(id, r) if id == second && r.cancelled));
+        // The worker skips the cancelled job and goes on with later ones.
+        fs::write(dir.path().join("src/last"), "z").unwrap();
+        let third = q.submit(copy_spec(&dir, &["last"], Policy::Ask));
+        assert_eq!(next_main(&mut q), Event::Started(third));
+        assert!(
+            matches!(next_main(&mut q), Event::Finished(id, r) if id == third && r.done.len() == 1)
+        );
         assert!(q.is_idle());
         assert_eq!(fs::read_to_string(dir.path().join("dst/x")).unwrap(), "old");
         assert!(!dir.path().join("dst/later").exists());
