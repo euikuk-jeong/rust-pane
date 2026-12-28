@@ -82,8 +82,9 @@ ttf-parser = "0.25"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSFileManager", "NSString", "NSURL"] }
 # `NSView`, `NSWindow`: whether the main window is zoomed, which egui does
-# not tell on macOS while the app runs.
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSResponder", "NSView", "NSWindow", "NSWorkspace"] }
+# not tell on macOS while the app runs. `NSOpenGL`: the drawing area follows
+# a window zoomed at start before the first frame.
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSOpenGL", "NSResponder", "NSView", "NSWindow", "NSWorkspace"] }
 # The main window's view from eframe, for the question above. Already in
 # the tree via eframe/winit. Alternative: `NSApplication.windows` (which of
 # them is the main one is a guess).
