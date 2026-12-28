@@ -29,6 +29,48 @@ pub fn open_with_default_app(path: &Path) -> io::Result<()> {
     imp::open_with_default_app(path)
 }
 
+/// Whether the window of `ns_view` is zoomed (Option + green button, or a
+/// double-click on its title bar). `None`: the view is in no window.
+///
+/// egui does not ask on macOS while the app runs: winit may change the
+/// window's style for the question, which hung windows without a title bar
+/// (egui issue 3494). This only asks.
+///
+/// # Safety
+/// `ns_view` must point to a live `NSView`, and this must be the main
+/// thread.
+#[cfg(target_os = "macos")]
+pub unsafe fn is_window_zoomed(ns_view: std::ptr::NonNull<std::ffi::c_void>) -> Option<bool> {
+    // SAFETY: a live `NSView` on its own thread, says the caller.
+    let view = unsafe { ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
+    Some(view.window()?.isZoomed())
+}
+
+/// Zooms the window of `ns_view` if it is not: its place now is the one it
+/// returns to.
+///
+/// The current OpenGL context follows at once. eframe does that only on the
+/// resize event, which comes after the first frame when the app is just
+/// starting: that frame was drawn stretched (E2E PR #98).
+///
+/// # Safety
+/// As [`is_window_zoomed`].
+#[cfg(target_os = "macos")]
+#[allow(deprecated)] // OpenGL on macOS: what eframe draws with.
+pub unsafe fn zoom_window(ns_view: std::ptr::NonNull<std::ffi::c_void>) {
+    // SAFETY: a live `NSView` on its own thread, says the caller.
+    let view = unsafe { ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
+    if let Some(window) = view.window().filter(|w| !w.isZoomed()) {
+        window.zoom(None);
+        if let (Some(gl), Some(mtm)) = (
+            objc2_app_kit::NSOpenGLContext::currentContext(),
+            objc2::MainThreadMarker::new(),
+        ) {
+            gl.update(mtm);
+        }
+    }
+}
+
 /// Size unit base the OS file manager uses: Finder 1000, Explorer 1024.
 pub const SIZE_UNIT_BASE: u64 = if cfg!(target_os = "macos") {
     1000
