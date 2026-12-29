@@ -7,6 +7,8 @@
 
 ## [Unreleased]
 
+## [0.7.6] - 2026-12-29
+
 ### 추가
 
 - 강조색을 고를 수 있습니다. ⚙ 메뉴의 테마 아래에서 파랑(기본), 청록, 초록,
@@ -524,7 +526,8 @@ Windows 실기기 E2E 검증에서 찾은 문제를 고치고 화면을 다듬�
 - 앱에서 탐색기·Finder로 끌어 내보내기, 우클릭 메뉴, 탭, 미리보기는 다음
   버전에서.
 
-[Unreleased]: https://github.com/euikuk-jeong/rust-pane/compare/v0.7.5...HEAD
+[Unreleased]: https://github.com/euikuk-jeong/rust-pane/compare/v0.7.6...HEAD
+[0.7.6]: https://github.com/euikuk-jeong/rust-pane/compare/v0.7.5...v0.7.6
 [0.7.5]: https://github.com/euikuk-jeong/rust-pane/compare/v0.7.4...v0.7.5
 [0.7.4]: https://github.com/euikuk-jeong/rust-pane/compare/v0.7.3...v0.7.4
 [0.7.3]: https://github.com/euikuk-jeong/rust-pane/compare/v0.7.2...v0.7.3
