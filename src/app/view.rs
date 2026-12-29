@@ -38,7 +38,7 @@ use crate::platform::volumes::{Info, Space};
 pub struct PaneLook {
     /// Details view column widths.
     pub columns: ColumnWidths,
-    /// The active pane (accent outline and cursor).
+    /// The active pane (accent outline, folder tab and cursor).
     pub active: bool,
     /// Thumbnail side in points.
     pub thumbnail_size: f32,
@@ -220,7 +220,8 @@ pub fn pane_ui(
                             drive_tabs(ui, drives, &tab.path, pal, &mut out);
                         }
                         if let Some((infos, active_tab)) = tabs {
-                            out.tab_events = tab_bar::tab_bar(ui, id, infos, active_tab, pal);
+                            out.tab_events =
+                                tab_bar::tab_bar(ui, id, infos, active_tab, active, pal);
                             if !out.tab_events.is_empty() {
                                 out.interacted = true;
                             }
@@ -337,8 +338,8 @@ pub struct DriveTab {
 
 /// A picture of a drive, then one chip per volume; the one holding the
 /// pane's folder is raised (list fill, outline), and its space is at the
-/// right end of the row. Neutral colors: the accent belongs to the active
-/// pane's outline only.
+/// right end of the row. Neutral colors: in the band the accent belongs to
+/// the active pane's folder tab.
 fn drive_tabs(
     ui: &mut Ui,
     drives: &[DriveTab],
@@ -1919,7 +1920,7 @@ mod tests {
     /// The drive row in `width`: its texts with their boxes, its height.
     fn drive_row(width: f32, drives: &[DriveTab], at: &str) -> (Vec<(String, Rect)>, f32) {
         let ctx = egui::Context::default();
-        super::super::theme::install_style(&ctx);
+        super::super::theme::install_style(&ctx, Default::default());
         let pal = Palette::for_visuals(&ctx.style().visuals);
         let mut height = 0.0;
         let mut texts = Vec::new();

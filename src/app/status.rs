@@ -8,7 +8,7 @@ use eframe::egui;
 use super::glyphs::{self, Glyph};
 use super::pane::LoadState;
 use super::theme::Palette;
-use crate::config::Theme;
+use crate::config::{Accent, Theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
@@ -103,6 +103,7 @@ pub fn message(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ViewPrefs {
     pub theme: Theme,
+    pub accent: Accent,
     pub show_hidden: bool,
     pub show_sidebar: bool,
     pub show_drive_tabs: bool,
@@ -150,7 +151,7 @@ pub fn status_bar(
         // is left.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let (resp, chosen) =
-                glyphs::menu_button(ui, Glyph::Gear, pal, |ui| prefs_menu(ui, prefs));
+                glyphs::menu_button(ui, Glyph::Gear, pal, |ui| prefs_menu(ui, prefs, pal));
             resp.on_hover_text("설정");
             out.menu_action = chosen.flatten();
             if prefs.show_hidden {
@@ -203,11 +204,61 @@ fn zone(ui: &mut egui::Ui, w: f32, h: f32, add: impl FnOnce(&mut egui::Ui)) {
     );
 }
 
-fn prefs_menu(ui: &mut egui::Ui, prefs: &mut ViewPrefs) -> Option<MenuAction> {
+fn accent_name(accent: Accent) -> &'static str {
+    match accent {
+        Accent::Blue => "파랑",
+        Accent::Teal => "청록",
+        Accent::Green => "초록",
+        Accent::Violet => "보라",
+        Accent::Magenta => "자홍",
+    }
+}
+
+/// One line: a swatch per accent color, a check mark on the chosen one and
+/// its name (the color alone does not tell).
+fn accent_row(ui: &mut egui::Ui, accent: &mut Accent, pal: &Palette) {
+    ui.horizontal(|ui| {
+        ui.label("강조색");
+        for option in Accent::ALL {
+            if swatch(ui, option, *accent == option, pal).clicked() {
+                *accent = option;
+            }
+        }
+        ui.label(egui::RichText::new(accent_name(*accent)).color(pal.weak_fg));
+    });
+}
+
+fn swatch(ui: &mut egui::Ui, accent: Accent, chosen: bool, pal: &Palette) -> egui::Response {
+    let side = ui.spacing().interact_size.y;
+    let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::click());
+    let name = accent_name(accent);
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, chosen, name)
+    });
+    let radius = egui::CornerRadius::same(6);
+    let own = Palette::of(ui.visuals().dark_mode, accent);
+    // Smaller than its click area; full size under the pointer.
+    let grow = if resp.hovered() { 0.0 } else { 2.0 };
+    ui.painter()
+        .rect_filled(rect.shrink(grow), radius, own.cursor_bg);
+    if chosen {
+        let at = |x: f32, y: f32| rect.center() + egui::vec2(x, y) * side;
+        let check = vec![at(-0.18, 0.01), at(-0.05, 0.14), at(0.19, -0.13)];
+        let stroke = egui::Stroke::new(2.0_f32, own.cursor_fg);
+        ui.painter().add(egui::Shape::line(check, stroke));
+    }
+    if resp.has_focus() {
+        super::buttons::focus_ring(ui, rect.shrink(2.0), radius, pal);
+    }
+    resp.on_hover_text(name)
+}
+
+fn prefs_menu(ui: &mut egui::Ui, prefs: &mut ViewPrefs, pal: &Palette) -> Option<MenuAction> {
     ui.label("테마");
     ui.radio_value(&mut prefs.theme, Theme::System, "시스템 설정 따름");
     ui.radio_value(&mut prefs.theme, Theme::Light, "라이트");
     ui.radio_value(&mut prefs.theme, Theme::Dark, "다크");
+    accent_row(ui, &mut prefs.accent, pal);
     ui.separator();
     ui.checkbox(&mut prefs.show_sidebar, "사이드바")
         .on_hover_text(super::sidebar::TOGGLE_KEYS);
@@ -338,10 +389,11 @@ mod tests {
         hover: Option<egui::Pos2>,
     ) -> Vec<(String, egui::Rect)> {
         let ctx = egui::Context::default();
-        super::super::theme::install_style(&ctx);
+        super::super::theme::install_style(&ctx, Default::default());
         let pal = Palette::for_visuals(&ctx.style().visuals);
         let mut prefs = ViewPrefs {
             theme: Theme::System,
+            accent: Accent::Blue,
             show_hidden: true,
             show_sidebar: true,
             show_drive_tabs: true,
@@ -415,5 +467,57 @@ mod tests {
         let texts = drawn(MIN_WINDOW, &long, None, Some(at));
         let shown = texts.iter().filter(|(t, _)| *t == long).count();
         assert_eq!(shown, 2, "the label and one tooltip");
+    }
+
+    /// A click on each swatch picks its color, and only one is chosen.
+    #[test]
+    fn swatches_pick_the_accent() {
+        let ctx = egui::Context::default();
+        super::super::theme::install_style(&ctx, Accent::Blue);
+        let pal = Palette::for_visuals(&ctx.style().visuals);
+        let mut accent = Accent::Blue;
+        let frame = |events: Vec<egui::Event>, accent: &mut Accent| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 100.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| accent_row(ui, accent, &pal));
+            })
+        };
+        // Center of the swatch of `of`, by its fill.
+        let place = |out: &egui::FullOutput, of: Accent| {
+            let fill = Palette::of(ctx.style().visuals.dark_mode, of).cursor_bg;
+            let mut rects = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == fill => Some(r.rect.center()),
+                _ => None,
+            });
+            rects.next_back().unwrap()
+        };
+        for want in Accent::ALL.into_iter().rev() {
+            let out = frame(vec![], &mut accent);
+            let pos = place(&out, want);
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(vec![egui::Event::PointerMoved(pos)], &mut accent);
+            frame(vec![button(true)], &mut accent);
+            frame(vec![button(false)], &mut accent);
+            assert_eq!(accent, want);
+            let out = frame(vec![], &mut accent);
+            let checks = out
+                .shapes
+                .iter()
+                .filter(|s| matches!(s.shape, egui::Shape::Path(_)))
+                .count();
+            assert_eq!(checks, 1, "one check mark");
+        }
     }
 }

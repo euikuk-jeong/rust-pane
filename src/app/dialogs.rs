@@ -1210,7 +1210,7 @@ mod tests {
     fn styled() -> egui::Context {
         let ctx = egui::Context::default();
         super::super::fonts::install(&ctx);
-        theme::install_style(&ctx);
+        theme::install_style(&ctx, Default::default());
         ctx
     }
 
@@ -1218,7 +1218,7 @@ mod tests {
     /// trash question was cut off at both sides at 380).
     #[test]
     fn dialogs_fit_a_narrow_window() {
-        let pal = Palette::of(false);
+        let pal = Palette::of(false, Default::default());
         let path = || PathBuf::from("/a/휴지통에 못 가는 아주 긴 이름의 파일.txt");
         let mut trash = TrashFailed {
             paths: vec![path(); 10],
@@ -1310,7 +1310,7 @@ mod tests {
     /// Windows E2E Q3: `닫기` scrolled away with a long list.
     #[test]
     fn job_title_stays_while_its_failures_scroll() {
-        let pal = Palette::of(false);
+        let pal = Palette::of(false, Default::default());
         let ctx = styled();
         let mut tasks = Tasks::default();
         tasks.add(failed_job(1, 30));

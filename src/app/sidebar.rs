@@ -338,7 +338,7 @@ mod tests {
     /// Texts of the sidebar at `width`, with their rects.
     fn drawn(width: f32, volume: &str, info: Info) -> Vec<(String, Rect)> {
         let ctx = egui::Context::default();
-        super::super::theme::install_style(&ctx);
+        super::super::theme::install_style(&ctx, Default::default());
         let pal = Palette::for_visuals(&ctx.style().visuals);
         let volumes = [PathBuf::from(volume)];
         let known = HashMap::from([(volumes[0].clone(), info)]);

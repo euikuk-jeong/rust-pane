@@ -125,7 +125,10 @@ mod tests {
 
     #[test]
     fn kinds_have_distinct_looks_in_both_themes() {
-        for pal in [Palette::of(false), Palette::of(true)] {
+        for pal in [
+            Palette::of(false, Default::default()),
+            Palette::of(true, Default::default()),
+        ] {
             let (p, pf) = colors(Kind::Primary, &pal);
             let (s, sf) = colors(Kind::Secondary, &pal);
             let (d, df) = colors(Kind::Danger, &pal);

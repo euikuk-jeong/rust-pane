@@ -31,6 +31,30 @@ pub enum Theme {
     Dark,
 }
 
+/// Accent color of both themes; the values are in `app/theme.rs`. No red
+/// or orange: those mean errors, warnings and permanent actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Accent {
+    #[default]
+    Blue,
+    Teal,
+    Green,
+    Violet,
+    Magenta,
+}
+
+impl Accent {
+    /// In the order of the ⚙ menu.
+    pub const ALL: [Self; 5] = [
+        Self::Blue,
+        Self::Teal,
+        Self::Green,
+        Self::Violet,
+        Self::Magenta,
+    ];
+}
+
 /// UI zoom (`Cmd/Ctrl + +/-/0`) range kept on load.
 pub const ZOOM_RANGE: (f32, f32) = (0.5, 3.0);
 /// Sidebar width drag range in points.
@@ -52,6 +76,7 @@ pub const THUMBNAIL_SIZE_RANGE: (f32, f32) = (64.0, 256.0);
 pub struct Settings {
     pub version: u32,
     pub theme: Theme,
+    pub accent: Accent,
     pub show_hidden: bool,
     pub show_sidebar: bool,
     /// Default: on for Windows, off for macOS (the sidebar lists volumes).
@@ -219,6 +244,7 @@ impl Default for Settings {
         Self {
             version: CURRENT_VERSION,
             theme: Theme::System,
+            accent: Accent::Blue,
             show_hidden: false,
             show_sidebar: true,
             show_drive_tabs: cfg!(windows),
@@ -744,6 +770,7 @@ mod tests {
         use crate::filesystem::sort::SortKey;
         Settings {
             theme: Theme::Dark,
+            accent: Accent::Violet,
             zoom: 1.25,
             sidebar_width: 240.0,
             split: 0.4,
@@ -1079,6 +1106,27 @@ mod tests {
             parse("theme = \"purple\""),
             Err(ConfigError::Parse(_))
         ));
+        assert!(matches!(
+            parse("accent = \"red\""),
+            Err(ConfigError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn accents_round_trip_and_default_to_blue() {
+        // A file from before the setting.
+        let old = parse("theme = \"dark\"\n").unwrap();
+        assert_eq!(old.settings.accent, Accent::Blue);
+        for accent in Accent::ALL {
+            let s = Settings {
+                accent,
+                ..Settings::default()
+            };
+            assert_eq!(parse(&to_toml(&s)).unwrap().settings.accent, accent);
+        }
+        let teal = parse("accent = \"teal\"\n").unwrap();
+        assert_eq!(teal.settings.accent, Accent::Teal);
+        assert!(teal.unknown_keys.is_empty());
     }
 
     #[test]
@@ -1272,6 +1320,7 @@ mod tests {
         let current = Settings::default();
         let s = read_import(&path, &current).unwrap().settings;
         assert_eq!(s.theme, Theme::Dark);
+        assert_eq!(s.accent, Accent::Violet);
         assert_eq!(s.window, None);
         assert!(s.panes.is_empty());
         assert_eq!(s.active_pane, 0);

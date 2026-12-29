@@ -10,6 +10,8 @@ use eframe::egui::{
     Theme, Visuals,
 };
 
+use crate::config::Accent;
+
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
     /// Cursor row fill in the active pane.
@@ -20,7 +22,7 @@ pub struct Palette {
     pub cursor_inactive_bg: Color32,
     pub selected_bg: Color32,
     pub selected_fg: Color32,
-    /// Accent: active pane outline, drop target, dragged edges.
+    /// Accent as a line: active pane outline, drop target, dragged edges.
     pub active_border: Color32,
     /// Inactive pane outline.
     pub pane_border: Color32,
@@ -45,61 +47,113 @@ pub struct Palette {
     pub file_icon: Color32,
 }
 
+/// The part of a [`Palette`] the ⚙ accent color changes.
+struct AccentColors {
+    cursor_bg: Color32,
+    selected_bg: Color32,
+    selected_fg: Color32,
+    active_border: Color32,
+}
+
+/// Every accent has the lightness steps of the blue one, so the contrasts
+/// stay the same (checked in the tests): white on `cursor_bg` and
+/// `selected_fg` on `selected_bg` at least 4.5:1, `active_border` at
+/// least 3:1 on every background.
+fn accent_colors(dark: bool, accent: Accent) -> AccentColors {
+    let [cursor_bg, selected_bg, selected_fg, active_border] = match (accent, dark) {
+        (Accent::Blue, false) => [0x0064E1, 0xD5E5FB, 0x0B3D91, 0x0064E1],
+        (Accent::Blue, true) => [0x0A6CE0, 0x1F3A5F, 0xCFE1FF, 0x2F84F0],
+        (Accent::Teal, false) => [0x007777, 0xC9EBEA, 0x034B4B, 0x007777],
+        (Accent::Teal, true) => [0x047C7C, 0x074141, 0xBCE8E7, 0x099696],
+        (Accent::Green, false) => [0x257A1E, 0xD6E9D4, 0x124E0D, 0x257A1E],
+        (Accent::Green, true) => [0x2C8025, 0x21411E, 0xCEE6CA, 0x4A9743],
+        (Accent::Violet, false) => [0x7D45E8, 0xE6E1FB, 0x50299A, 0x7D45E8],
+        (Accent::Violet, true) => [0x824BEE, 0x3D345C, 0xE1DBFC, 0x956AFE],
+        // Not pink: too close to the red of permanent actions.
+        (Accent::Magenta, false) => [0xB3339F, 0xF5DDEF, 0x751C68, 0xB3339F],
+        (Accent::Magenta, true) => [0xB93AA5, 0x532D4B, 0xF5D7ED, 0xD058BB],
+    }
+    .map(|rgb: u32| {
+        let [_, r, g, b] = rgb.to_be_bytes();
+        Color32::from_rgb(r, g, b)
+    });
+    AccentColors {
+        cursor_bg,
+        selected_bg,
+        selected_fg,
+        active_border,
+    }
+}
+
 impl Palette {
+    /// The palette `visuals` were made from: [`style`] puts
+    /// `active_border`, different in every accent, in the link color.
     pub fn for_visuals(visuals: &Visuals) -> Self {
-        Self::of(visuals.dark_mode)
+        Accent::ALL
+            .into_iter()
+            .map(|accent| Self::of(visuals.dark_mode, accent))
+            .find(|pal| pal.active_border == visuals.hyperlink_color)
+            .unwrap_or_else(|| Self::of(visuals.dark_mode, Accent::default()))
     }
 
-    pub fn of(dark: bool) -> Self {
-        if dark { Self::DARK } else { Self::LIGHT }
+    pub fn of(dark: bool, accent: Accent) -> Self {
+        let colors = accent_colors(dark, accent);
+        if dark {
+            Self::dark(colors)
+        } else {
+            Self::light(colors)
+        }
     }
 
-    const LIGHT: Self = Self {
-        // White on #0064E1 ≈ 5.6:1.
-        cursor_bg: Color32::from_rgb(0x00, 0x64, 0xE1),
-        cursor_fg: Color32::WHITE,
-        cursor_inactive_bg: Color32::from_rgb(0xDC, 0xDC, 0xE1),
-        selected_bg: Color32::from_rgb(0xD5, 0xE5, 0xFB),
-        selected_fg: Color32::from_rgb(0x0B, 0x3D, 0x91),
-        active_border: Color32::from_rgb(0x00, 0x64, 0xE1),
-        pane_border: Color32::from_rgb(0xD6, 0xD6, 0xDB),
-        window_bg: Color32::from_rgb(0xEC, 0xEC, 0xEF),
-        list_bg: Color32::WHITE,
-        band_bg: Color32::from_rgb(0xF3, 0xF3, 0xF6),
-        stripe_bg: Color32::from_rgb(0xF4, 0xF5, 0xF7),
-        text_fg: Color32::from_rgb(0x1D, 0x1D, 0x1F),
-        // #6E6E73 on #F4F5F7 ≈ 4.7:1.
-        hidden_fg: Color32::from_rgb(0x6E, 0x6E, 0x73),
-        weak_fg: Color32::from_rgb(0x6E, 0x6E, 0x73),
-        error_fg: Color32::from_rgb(0xB9, 0x1C, 0x1C),
-        warn_fg: Color32::from_rgb(0xB4, 0x53, 0x09),
-        header_bg: Color32::from_rgb(0xE3, 0xE3, 0xE8),
-        folder_icon: Color32::from_rgb(0x4A, 0xA3, 0xEF),
-        file_icon: Color32::from_rgb(0x9A, 0x9A, 0xA0),
-    };
+    fn light(accent: AccentColors) -> Self {
+        Self {
+            cursor_bg: accent.cursor_bg,
+            cursor_fg: Color32::WHITE,
+            cursor_inactive_bg: Color32::from_rgb(0xDC, 0xDC, 0xE1),
+            selected_bg: accent.selected_bg,
+            selected_fg: accent.selected_fg,
+            active_border: accent.active_border,
+            pane_border: Color32::from_rgb(0xD6, 0xD6, 0xDB),
+            window_bg: Color32::from_rgb(0xEC, 0xEC, 0xEF),
+            list_bg: Color32::WHITE,
+            band_bg: Color32::from_rgb(0xF3, 0xF3, 0xF6),
+            stripe_bg: Color32::from_rgb(0xF4, 0xF5, 0xF7),
+            text_fg: Color32::from_rgb(0x1D, 0x1D, 0x1F),
+            // #6E6E73 on #F4F5F7 ≈ 4.7:1.
+            hidden_fg: Color32::from_rgb(0x6E, 0x6E, 0x73),
+            weak_fg: Color32::from_rgb(0x6E, 0x6E, 0x73),
+            error_fg: Color32::from_rgb(0xB9, 0x1C, 0x1C),
+            warn_fg: Color32::from_rgb(0xB4, 0x53, 0x09),
+            header_bg: Color32::from_rgb(0xE3, 0xE3, 0xE8),
+            folder_icon: Color32::from_rgb(0x4A, 0xA3, 0xEF),
+            file_icon: Color32::from_rgb(0x9A, 0x9A, 0xA0),
+        }
+    }
 
-    const DARK: Self = Self {
-        cursor_bg: Color32::from_rgb(0x0A, 0x6C, 0xE0),
-        cursor_fg: Color32::WHITE,
-        cursor_inactive_bg: Color32::from_rgb(0x3A, 0x3A, 0x3E),
-        selected_bg: Color32::from_rgb(0x1F, 0x3A, 0x5F),
-        selected_fg: Color32::from_rgb(0xCF, 0xE1, 0xFF),
-        active_border: Color32::from_rgb(0x2F, 0x84, 0xF0),
-        pane_border: Color32::from_rgb(0x3A, 0x3A, 0x3E),
-        window_bg: Color32::from_rgb(0x28, 0x28, 0x2B),
-        list_bg: Color32::from_rgb(0x1E, 0x1E, 0x20),
-        band_bg: Color32::from_rgb(0x2A, 0x2A, 0x2D),
-        stripe_bg: Color32::from_rgb(0x24, 0x24, 0x27),
-        text_fg: Color32::from_rgb(0xE8, 0xE8, 0xED),
-        // #98989D on #242427 ≈ 6:1.
-        hidden_fg: Color32::from_rgb(0x98, 0x98, 0x9D),
-        weak_fg: Color32::from_rgb(0x98, 0x98, 0x9D),
-        error_fg: Color32::from_rgb(0xF8, 0x71, 0x71),
-        warn_fg: Color32::from_rgb(0xFB, 0xBF, 0x24),
-        header_bg: Color32::from_rgb(0x3A, 0x3A, 0x3E),
-        folder_icon: Color32::from_rgb(0x5A, 0xAF, 0xF5),
-        file_icon: Color32::from_rgb(0x7C, 0x7C, 0x82),
-    };
+    fn dark(accent: AccentColors) -> Self {
+        Self {
+            cursor_bg: accent.cursor_bg,
+            cursor_fg: Color32::WHITE,
+            cursor_inactive_bg: Color32::from_rgb(0x3A, 0x3A, 0x3E),
+            selected_bg: accent.selected_bg,
+            selected_fg: accent.selected_fg,
+            active_border: accent.active_border,
+            pane_border: Color32::from_rgb(0x3A, 0x3A, 0x3E),
+            window_bg: Color32::from_rgb(0x28, 0x28, 0x2B),
+            list_bg: Color32::from_rgb(0x1E, 0x1E, 0x20),
+            band_bg: Color32::from_rgb(0x2A, 0x2A, 0x2D),
+            stripe_bg: Color32::from_rgb(0x24, 0x24, 0x27),
+            text_fg: Color32::from_rgb(0xE8, 0xE8, 0xED),
+            // #98989D on #242427 ≈ 6:1.
+            hidden_fg: Color32::from_rgb(0x98, 0x98, 0x9D),
+            weak_fg: Color32::from_rgb(0x98, 0x98, 0x9D),
+            error_fg: Color32::from_rgb(0xF8, 0x71, 0x71),
+            warn_fg: Color32::from_rgb(0xFB, 0xBF, 0x24),
+            header_bg: Color32::from_rgb(0x3A, 0x3A, 0x3E),
+            folder_icon: Color32::from_rgb(0x5A, 0xAF, 0xF5),
+            file_icon: Color32::from_rgb(0x7C, 0x7C, 0x82),
+        }
+    }
 }
 
 /// Spacing steps (4-point grid): gaps inside a group, between groups,
@@ -114,10 +168,12 @@ pub const SPACE_L: f32 = 16.0;
 pub const DANGER_FILL: Color32 = Color32::from_rgb(0xB9, 0x1C, 0x1C);
 
 /// Sets sizes, spacing and colors for both themes; `ctx.set_theme` picks
-/// one later.
-pub fn install_style(ctx: &egui::Context) {
+/// one later. Again when the accent changes.
+pub fn install_style(ctx: &egui::Context, accent: Accent) {
     for theme in [Theme::Light, Theme::Dark] {
-        ctx.style_mut_of(theme, |s| style(s, Palette::of(theme == Theme::Dark)));
+        ctx.style_mut_of(theme, |s| {
+            style(s, Palette::of(theme == Theme::Dark, accent))
+        });
     }
 }
 
@@ -149,6 +205,7 @@ fn style(s: &mut Style, pal: Palette) {
     v.window_fill = pal.list_bg;
     v.extreme_bg_color = pal.list_bg;
     v.faint_bg_color = pal.stripe_bg;
+    // `Palette::for_visuals` tells the accent by this one.
     v.hyperlink_color = pal.active_border;
     // Text selection and selected buttons (sidebar, drive tabs).
     v.selection.bg_fill = pal.selected_bg;
@@ -188,4 +245,51 @@ fn style(s: &mut Style, pal: Palette) {
     // accent outline makes the keyboard focus visible (it was a 12% fill
     // change, E2E UI review: "which button is selected").
     w.active.bg_stroke = Stroke::new(2.0_f32, pal.active_border);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WCAG contrast ratio of two opaque colors.
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let luminance = |c: Color32| {
+            let [r, g, b, _] = egui::Rgba::from(c).to_array();
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn every_accent_is_readable_in_both_themes() {
+        for dark in [false, true] {
+            for accent in Accent::ALL {
+                let p = Palette::of(dark, accent);
+                let at_least = |min: f32, what: &str, a, b| {
+                    let got = contrast(a, b);
+                    assert!(got >= min, "{accent:?} dark={dark} {what}: {got}");
+                };
+                at_least(4.5, "cursor text", p.cursor_fg, p.cursor_bg);
+                at_least(4.5, "selected text", p.selected_fg, p.selected_bg);
+                for bg in [p.list_bg, p.stripe_bg, p.band_bg, p.window_bg] {
+                    at_least(3.0, "outline", p.active_border, bg);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn visuals_tell_their_accent() {
+        let ctx = egui::Context::default();
+        for accent in Accent::ALL {
+            install_style(&ctx, accent);
+            for (theme, dark) in [(Theme::Light, false), (Theme::Dark, true)] {
+                let got = Palette::for_visuals(&ctx.style_of(theme).visuals);
+                let want = Palette::of(dark, accent);
+                assert_eq!(got.cursor_bg, want.cursor_bg, "{accent:?} {theme:?}");
+                assert_eq!(got.list_bg, want.list_bg, "{accent:?} {theme:?}");
+            }
+        }
+    }
 }
