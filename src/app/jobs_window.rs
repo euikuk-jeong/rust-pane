@@ -243,7 +243,7 @@ mod tests {
     fn needed(report: Option<crate::filesystem::ops::transfer::Report>) -> f32 {
         let ctx = egui::Context::default();
         super::super::fonts::install(&ctx);
-        super::super::theme::install_style(&ctx);
+        super::super::theme::install_style(&ctx, Default::default());
         let mut tasks = Tasks::default();
         tasks.add(super::super::tasks::Task {
             id: 1,
@@ -267,7 +267,7 @@ mod tests {
                 let frame = egui::Frame::central_panel(&ctx.style());
                 let margin = frame.total_margin().sum().y;
                 egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-                    let pal = Palette::of(false);
+                    let pal = Palette::of(false, Default::default());
                     need = dialogs::job_list(ui, &tasks, &pal).1 + margin;
                 });
             });

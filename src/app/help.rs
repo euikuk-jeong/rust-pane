@@ -442,8 +442,8 @@ mod tests {
     fn table_fits_the_window() {
         let ctx = egui::Context::default();
         super::super::fonts::install(&ctx);
-        theme::install_style(&ctx);
-        let pal = Palette::of(false);
+        theme::install_style(&ctx, Default::default());
+        let pal = Palette::of(false, Default::default());
         for (width, mac) in [
             (380.0, false),
             (380.0, true),

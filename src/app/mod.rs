@@ -60,7 +60,9 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::config::{self, ColumnWidths, PaneSettings, Settings, TabLock, TabSettings, Theme};
+use crate::config::{
+    self, Accent, ColumnWidths, PaneSettings, Settings, TabLock, TabSettings, Theme,
+};
 use crate::filesystem::external::{self, Launch};
 use crate::filesystem::matcher::PatternSet;
 use crate::filesystem::ops::delete::Mode;
@@ -253,6 +255,7 @@ pub struct RustPaneApp {
 
     // Settings (written to the file; see `snapshot`).
     theme: Theme,
+    accent: Accent,
     show_sidebar: bool,
     show_drive_tabs: bool,
     show_tab_bar_always: bool,
@@ -306,7 +309,7 @@ impl RustPaneApp {
         if let Some(w) = fonts::install(ctx) {
             warnings.push(w);
         }
-        theme::install_style(ctx);
+        theme::install_style(ctx, startup.settings.accent);
         // Never overwrite a file we could not read, or one with keys we do
         // not know or could not parse (newer version, hand edits): saving
         // would drop them.
@@ -420,6 +423,7 @@ impl RustPaneApp {
             clip_keys: keys::ClipKeys::default(),
             size_job: None,
             theme: s.theme,
+            accent: s.accent,
             show_sidebar: s.show_sidebar,
             show_drive_tabs: s.show_drive_tabs,
             show_tab_bar_always: s.show_tab_bar_always,
@@ -468,6 +472,7 @@ impl RustPaneApp {
         Settings {
             version: config::CURRENT_VERSION,
             theme: self.theme,
+            accent: self.accent,
             show_hidden: self.show_hidden,
             show_sidebar: self.show_sidebar,
             show_drive_tabs: self.show_drive_tabs,
@@ -623,6 +628,7 @@ impl RustPaneApp {
     fn prefs(&self) -> ViewPrefs {
         ViewPrefs {
             theme: self.theme,
+            accent: self.accent,
             show_hidden: self.show_hidden,
             show_sidebar: self.show_sidebar,
             show_drive_tabs: self.show_drive_tabs,
@@ -636,6 +642,12 @@ impl RustPaneApp {
         if prefs.theme != self.theme {
             self.theme = prefs.theme;
             ctx.set_theme(theme_preference(prefs.theme));
+        }
+        if prefs.accent != self.accent {
+            self.accent = prefs.accent;
+            theme::install_style(ctx, prefs.accent);
+            // This frame is partly drawn in the old color.
+            ctx.request_repaint();
         }
         if prefs.show_hidden != self.show_hidden {
             self.set_show_hidden(prefs.show_hidden);
@@ -3566,6 +3578,7 @@ impl RustPaneApp {
             ctx,
             ViewPrefs {
                 theme: s.theme,
+                accent: s.accent,
                 show_hidden: s.show_hidden,
                 show_sidebar: s.show_sidebar,
                 show_drive_tabs: s.show_drive_tabs,
@@ -4663,7 +4676,7 @@ mod tests {
             let mut out = Vec::new();
             let _ = ctx.run(input(events), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    out = tab_bar::tab_bar(ui, egui::Id::new("t"), &infos, 0, &pal);
+                    out = tab_bar::tab_bar(ui, egui::Id::new("t"), &infos, 0, true, &pal);
                 });
             });
             out
@@ -4755,7 +4768,7 @@ mod tests {
         use crate::filesystem::ops::OpError;
         use crate::filesystem::ops::transfer::{Failure, Progress, Report};
         let ctx = egui::Context::default();
-        theme::install_style(&ctx);
+        theme::install_style(&ctx, Default::default());
         let pal = theme::Palette::for_visuals(&ctx.style().visuals);
         let mut tasks = Tasks::default();
         tasks.add(tasks::Task {

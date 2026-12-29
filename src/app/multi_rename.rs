@@ -636,7 +636,7 @@ mod tests {
             (FIRST_SIZE, Rules::default(), Phase::Edit),
         ] {
             let ctx = egui::Context::default();
-            super::super::theme::install_style(&ctx);
+            super::super::theme::install_style(&ctx, Default::default());
             let pal = Palette::for_visuals(&ctx.style().visuals);
             let mut w = window(&["a.txt", "b.txt"]);
             w.rules = rules;

@@ -80,11 +80,13 @@ pub fn tab_width(width: f32, count: usize) -> f32 {
     ((width - GAP * (count - 1.0)) / count).clamp(MIN_TAB_WIDTH, MAX_TAB_WIDTH)
 }
 
+/// `pane_active`: this is the active pane's bar, its tab is in the accent.
 pub fn tab_bar(
     ui: &mut Ui,
     id: Id,
     tabs: &[TabInfo],
     active: usize,
+    pane_active: bool,
     pal: &Palette,
 ) -> Vec<TabEvent> {
     let mut events = Vec::new();
@@ -123,6 +125,7 @@ pub fn tab_bar(
                             i,
                             info,
                             i == active,
+                            pane_active,
                             width,
                             height,
                             &font,
@@ -174,6 +177,7 @@ fn one_tab(
     i: usize,
     info: &TabInfo,
     is_active: bool,
+    pane_active: bool,
     width: f32,
     height: f32,
     font: &FontId,
@@ -184,10 +188,13 @@ fn one_tab(
     // Not `hovered()`: that turns false while the pointer is on this tab's
     // own `×`, which would then hide the `×` before it can be clicked.
     let hovered = resp.contains_pointer();
-    // On the pane's band: the active tab is raised (list fill, outline);
-    // no accent here, that marks the active pane's outline only.
+    // Like the cursor row: the active tab has the accent fill in the
+    // active pane. In the other pane it is raised (list fill, outline).
+    let on_accent = is_active && pane_active;
     let painter = ui.painter();
-    if is_active {
+    if on_accent {
+        painter.rect_filled(rect, CornerRadius::same(5), pal.cursor_bg);
+    } else if is_active {
         painter.rect(
             rect,
             CornerRadius::same(5),
@@ -198,7 +205,13 @@ fn one_tab(
     } else if hovered {
         painter.rect_filled(rect, CornerRadius::same(5), pal.header_bg);
     }
-    let fg = if is_active { pal.text_fg } else { pal.weak_fg };
+    let fg = if on_accent {
+        pal.cursor_fg
+    } else if is_active {
+        pal.text_fg
+    } else {
+        pal.weak_fg
+    };
 
     let mut left = rect.left() + 8.0;
     if info.lock != LockKind::None {
@@ -209,7 +222,11 @@ fn one_tab(
             size,
             info.lock == LockKind::Free,
             // Quieter than the title, also on the active tab.
-            pal.weak_fg,
+            if on_accent {
+                pal.cursor_fg.lerp_to_gamma(pal.cursor_bg, 0.25)
+            } else {
+                pal.weak_fg
+            },
         );
         left += size + 5.0;
     }
@@ -224,11 +241,20 @@ fn one_tab(
             Vec2::splat(close_size),
         );
         let close = ui.interact(close_rect, bar.with(("tab-close", i)), Sense::CLICK);
+        // On the accent the hovered `×` swaps its colors: a white cross
+        // would vanish on the light hover fill.
+        let (hover_fill, hover_fg) = if on_accent {
+            (pal.cursor_fg, pal.cursor_bg)
+        } else {
+            (pal.header_bg, fg)
+        };
+        let mut cross = fg;
         if close.hovered() {
             ui.painter()
-                .rect_filled(close_rect, CornerRadius::same(4), pal.header_bg);
+                .rect_filled(close_rect, CornerRadius::same(4), hover_fill);
+            cross = hover_fg;
         }
-        paint_cross(ui, close_rect.center(), close_size * 0.28, fg);
+        paint_cross(ui, close_rect.center(), close_size * 0.28, cross);
         close_clicked = close.on_hover_text("탭 닫기 (Cmd/Ctrl+W)").clicked();
         right -= close_size + 2.0;
     }
@@ -270,8 +296,14 @@ fn one_tab(
             } else {
                 rect.left()
             };
+            // The accent line would vanish at the edge of an accent tab.
+            let color = if on_accent {
+                pal.text_fg
+            } else {
+                pal.active_border
+            };
             ui.painter()
-                .vline(x, rect.y_range(), Stroke::new(2.0_f32, pal.active_border));
+                .vline(x, rect.y_range(), Stroke::new(2.0_f32, color));
         }
     }
     // Only a tab drag: `take_payload` drops a payload of another type, so
@@ -294,10 +326,15 @@ fn one_tab(
     if !info.results {
         if resp.dnd_hover_payload::<DragFiles>().is_some() {
             events.push(TabEvent::DropHover(i));
+            let color = if on_accent {
+                pal.cursor_fg
+            } else {
+                pal.active_border
+            };
             ui.painter().rect_stroke(
                 rect.shrink(1.0),
                 CornerRadius::same(4),
-                Stroke::new(2.0_f32, pal.active_border),
+                Stroke::new(2.0_f32, color),
                 StrokeKind::Inside,
             );
         }
@@ -476,7 +513,7 @@ mod tests {
         let mut out = Vec::new();
         let _ = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                out = tab_bar(ui, Id::new("bar"), tabs, active, &pal);
+                out = tab_bar(ui, Id::new("bar"), tabs, active, true, &pal);
             });
         });
         out
@@ -551,6 +588,47 @@ mod tests {
         match got.as_slice() {
             [TabEvent::Activate(i)] => assert!(*i > 0, "scrolled past the first tab"),
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// Fill of tab 1 of 2 (the active one), and the title colors.
+    fn active_tab_look(pane_active: bool, pal: &Palette) -> (Color32, Vec<Color32>) {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0))),
+            ..Default::default()
+        };
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            out = ctx.run(input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    tab_bar(ui, Id::new("bar"), &infos(2), 1, pane_active, pal);
+                });
+            });
+        }
+        let shapes = || out.shapes.iter().map(|s| &s.shape);
+        let width = tab_width(f32::INFINITY, 1);
+        let fill = shapes().find_map(|s| match s {
+            Shape::Rect(r) if (r.rect.width() - width).abs() < 0.5 => Some(r.fill),
+            _ => None,
+        });
+        let titles = shapes().filter_map(|s| match s {
+            Shape::Text(t) => Some(t.fallback_color),
+            _ => None,
+        });
+        (fill.unwrap(), titles.collect())
+    }
+
+    #[test]
+    fn active_tab_has_the_accent_only_in_the_active_pane() {
+        for dark in [false, true] {
+            for accent in crate::config::Accent::ALL {
+                let pal = Palette::of(dark, accent);
+                let on = active_tab_look(true, &pal);
+                assert_eq!(on, (pal.cursor_bg, vec![pal.weak_fg, pal.cursor_fg]));
+                let off = active_tab_look(false, &pal);
+                assert_eq!(off, (pal.list_bg, vec![pal.weak_fg, pal.text_fg]));
+            }
         }
     }
 }

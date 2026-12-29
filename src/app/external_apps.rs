@@ -372,7 +372,7 @@ mod tests {
     #[test]
     fn fits_the_smallest_window() {
         let ctx = egui::Context::default();
-        super::super::theme::install_style(&ctx);
+        super::super::theme::install_style(&ctx, Default::default());
         let pal = Palette::for_visuals(&ctx.style().visuals);
         let mut e = Editor::new(&ExternalApps::default());
         for _ in 0..30 {
